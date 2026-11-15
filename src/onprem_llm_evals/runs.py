@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,24 @@ IGNORED_PATHS = {"environment.server.manifest.started_at"}
 MISSING = object()
 
 
+@dataclass(frozen=True)
+class KnownBlock:
+    """Stands in for a block's fields when the other run has it as unknown."""
+
+    fields: int
+
+
+def _is_unknown(value: Any) -> bool:
+    return isinstance(value, dict) and value.keys() == {"unknown"}
+
+
 def flatten(value: Any, path: str) -> dict[str, Any]:
-    """Map each leaf to a dotted path, indexing lists like `argv[3]`."""
-    if isinstance(value, dict) and value:
+    """Map each leaf to a dotted path, indexing lists like `argv[3]`.
+
+    An `{"unknown": reason}` block is one leaf, so it lines up against the
+    whole block it replaces.
+    """
+    if isinstance(value, dict) and value and not _is_unknown(value):
         leaves: dict[str, Any] = {}
         for key, child in value.items():
             leaves.update(flatten(child, f"{path}.{key}"))
@@ -38,6 +54,8 @@ def compared_leaves(record: dict[str, Any]) -> dict[str, Any]:
 
 def differences(a: dict[str, Any], b: dict[str, Any]) -> list[tuple[str, Any, Any]]:
     left, right = compared_leaves(a), compared_leaves(b)
+    _fold_under_unknown(left, right)
+    _fold_under_unknown(right, left)
     paths = sorted(left.keys() | right.keys())
     return [
         (path, left.get(path, MISSING), right.get(path, MISSING))
@@ -46,8 +64,23 @@ def differences(a: dict[str, Any], b: dict[str, Any]) -> list[tuple[str, Any, An
     ]
 
 
+def _fold_under_unknown(leaves: dict[str, Any], other: dict[str, Any]) -> None:
+    for path, value in other.items():
+        if not _is_unknown(value):
+            continue
+        below = [p for p in leaves if p.startswith((path + ".", path + "["))]
+        if below:
+            for p in below:
+                del leaves[p]
+            leaves[path] = KnownBlock(len(below))
+
+
 def _show(value: Any) -> str:
-    return "<missing>" if value is MISSING else json.dumps(value, ensure_ascii=False)
+    if value is MISSING:
+        return "<missing>"
+    if isinstance(value, KnownBlock):
+        return f"<{value.fields} known fields>"
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _summary(record: dict[str, Any]) -> tuple[str, str, str, str, str]:

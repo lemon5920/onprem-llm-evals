@@ -121,7 +121,7 @@ uv run runs list
 uv run runs diff <run_id_a> <run_id_b>
 ```
 
-`runs list` 依時間列出每次執行的 `run_id`、開始時間、模型、引擎與是否串流。`runs diff` 只比對 `environment` 與 `workload`，不比對 `run_id`、時間戳與 `results`，每個不同的欄位印一行路徑與兩邊的值，兩次執行設定相同時印出 `identical`。有差異時結束碼為 1。
+`runs list` 依時間列出每次執行的 `run_id`、開始時間、模型、引擎與是否串流。`runs diff` 只比對 `environment` 與 `workload`，不比對 `run_id`、時間戳與 `results`，每個不同的欄位印一行路徑與兩邊的值，兩次執行設定相同時印出 `identical`。一邊的整塊欄位是未知時，該塊只印一行。有差異時結束碼為 1。
 
 `run.json` 的欄位：
 

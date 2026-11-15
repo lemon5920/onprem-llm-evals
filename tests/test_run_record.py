@@ -245,6 +245,19 @@ def test_diff_shows_server_launch_argument_change_after_restart(workspace, capsy
     ]
 
 
+def test_diff_against_unknown_manifest_is_one_line(workspace, capsys):
+    _, _, a = run_chat(workspace)
+    (workspace / "manifest.json").unlink()
+    _, _, b = run_chat(workspace)
+    capsys.readouterr()
+
+    runs.main(["--runs-dir", str(workspace / "runs"), "diff", a, b])
+
+    (line,) = capsys.readouterr().out.splitlines()[1:]
+    assert line.startswith("environment.server.manifest: <")
+    assert line.endswith('known fields> -> {"unknown": "manifest file not found"}')
+
+
 def test_list_shows_model_engine_and_stream_mode(workspace, capsys):
     _, _, a = run_chat(workspace)
     (workspace / "manifest.json").unlink()
