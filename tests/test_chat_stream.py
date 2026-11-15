@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 
 from onprem_llm_evals.chat import ChatRequest, call
@@ -24,16 +26,20 @@ def _pieces(body: bytes, points: list[int]) -> list[bytes]:
     return [body[a:b] for a, b in zip(bounds, bounds[1:])]
 
 
-def _client(pieces: list[bytes]) -> httpx.Client:
+def _client(pieces: list[bytes]) -> httpx.AsyncClient:
+    async def body():
+        for piece in pieces:
+            yield piece
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/chat/completions"
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            content=iter(pieces),
+            content=body(),
         )
 
-    return httpx.Client(
+    return httpx.AsyncClient(
         base_url="http://test/v1", transport=httpx.MockTransport(handler)
     )
 
@@ -48,7 +54,7 @@ REQUEST = ChatRequest(
 
 
 def test_stream_yields_text_and_chunk_count_from_raw_bytes():
-    result = call(_client(_pieces(SSE_BODY, SPLIT_POINTS)), REQUEST, Tracer())
+    result = asyncio.run(call(_client(_pieces(SSE_BODY, SPLIT_POINTS)), REQUEST, Tracer()))
 
     assert result.error is None
     assert result.content == "Hello, 世界"
@@ -59,6 +65,6 @@ def test_stream_yields_text_and_chunk_count_from_raw_bytes():
 def test_event_without_trailing_blank_line_is_dropped():
     body = 'data: {"choices":[{"delta":{"content":"a"}}]}\n\ndata: {"choices":[{"delta":{"content":"b"}}]}\n'.encode()
 
-    result = call(_client([body]), REQUEST, Tracer())
+    result = asyncio.run(call(_client([body]), REQUEST, Tracer()))
 
     assert result.content == "a"

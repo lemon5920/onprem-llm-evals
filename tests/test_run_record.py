@@ -64,7 +64,7 @@ def server(max_model_len: int = 8192, served_model: str = MODEL):
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            content=iter([(sse + "data: [DONE]\n\n").encode()]),
+            content=(sse + "data: [DONE]\n\n").encode(),
         )
 
     return httpx.MockTransport(handler)

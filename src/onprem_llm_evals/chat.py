@@ -1,14 +1,16 @@
 """Call an OpenAI-compatible /chat/completions endpoint with raw HTTP.
 
 Each invocation is one run: it writes `runs/<run_id>/run.json` and
-`runs/<run_id>/trace.jsonl`.
+`runs/<run_id>/trace.jsonl`. `call` is the only request path in the package;
+the load generator runs many of them concurrently on one event loop.
 """
 
 import argparse
+import asyncio
 import json
 import sys
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterable, AsyncIterator, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypedDict
 
@@ -23,7 +25,7 @@ from onprem_llm_evals.run_record import (
     new_run_dir,
     write_run,
 )
-from onprem_llm_evals.trace import Span, Tracer, mark_error
+from onprem_llm_evals.trace import AttributeValue, Span, Tracer, mark_error
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
 DEFAULT_MODEL = "mlx-community/Qwen2.5-7B-Instruct-4bit"
@@ -42,6 +44,8 @@ class ChatRequest:
     max_tokens: int
     temperature: float
     stream: bool
+    # Extra body fields such as `seed` or vLLM's `ignore_eos`, sent as given.
+    options: dict[str, Any] = field(default_factory=dict)
 
     def parameters(self) -> dict[str, Any]:
         """The request body except the messages."""
@@ -49,6 +53,7 @@ class ChatRequest:
             "model": self.model,
             "max_tokens": self.max_tokens,
             "temperature": self.temperature,
+            **self.options,
             "stream": self.stream,
         }
         if self.stream:
@@ -74,89 +79,130 @@ class ChatChunk:
 
 @dataclass(frozen=True)
 class CallResult:
+    """One request's outcome and timing.
+
+    `sent_ns` is on the tracer's clock (since the run's origin) and marks the
+    instant just before the request is handed to the connection pool. Every
+    other time is nanoseconds since `sent_ns`.
+    """
+
     trace_id: str
     error: str | None
     content: str
     finish_reason: str | None
     usage: Usage | None
     chunks: int | None
+    sent_ns: int
+    ended_ns: int
+    text_chunk_ns: tuple[int, ...]
+    connect_ns: int | None
 
 
 class EndpointError(Exception):
     pass
 
 
-def call(
-    client: httpx.Client,
+async def call(
+    client: httpx.AsyncClient,
     request: ChatRequest,
     tracer: Tracer,
-    on_text: Callable[[str], None] = lambda text: None,
+    on_text: Callable[[str], None] | None = None,
+    attributes: dict[str, AttributeValue] | None = None,
 ) -> CallResult:
     """Send one chat request as one trace: a root span with two children.
 
     `http.response_headers` covers sending the request until the status line
     and headers arrive; `http.response_body` covers reading the body. When
     streaming, each server-sent event becomes a `chunk` event on the body span.
+    A TCP connect made for this request becomes an `http.connect` span.
     """
-    with tracer.span(
-        "chat.completions", attributes=_request_attributes(client, request)
-    ) as root:
+    http_request = client.build_request("POST", "/chat/completions", json=request.body())
+    connect: dict[str, int] = {}
+
+    async def watch_connect(name: str, info: dict[str, Any]) -> None:
+        if name == "connection.connect_tcp.started":
+            connect["start"] = tracer.now_ns()
+        elif name == "connection.connect_tcp.complete":
+            connect["end"] = tracer.now_ns()
+
+    http_request.extensions["trace"] = watch_connect
+    span_attributes = {**_request_attributes(client, request), **(attributes or {})}
+    with tracer.span("chat.completions", attributes=span_attributes) as root:
+        chunks = 0
+        content: list[str] = []
+        text_chunk_ns: list[int] = []
+        finish_reason = None
+        usage = None
+        error = None
         try:
             if request.stream:
-                chunks = 0
-                content: list[str] = []
-                finish_reason = None
-                usage = None
-                for chunk in _stream(client, request, tracer, root):
+                async for chunk, arrived_ns in _stream(client, http_request, tracer, root):
                     chunks += 1
-                    content.append(chunk.content)
-                    on_text(chunk.content)
+                    if chunk.content:
+                        text_chunk_ns.append(arrived_ns - root.start_ns)
+                        content.append(chunk.content)
+                        if on_text:
+                            on_text(chunk.content)
                     finish_reason = chunk.finish_reason or finish_reason
                     usage = chunk.usage or usage
-                result = CallResult(
-                    root.trace_id, None, "".join(content), finish_reason, usage, chunks
-                )
             else:
-                result = _complete(client, request, tracer, root)
-        except (EndpointError, httpx.HTTPError, ValueError, KeyError) as error:
-            mark_error(root, error)
-            return CallResult(root.trace_id, str(error), "", None, None, None)
-        root.attributes.update(_response_attributes(result))
+                text, finish_reason, usage = await _complete(
+                    client, http_request, tracer, root
+                )
+                content.append(text)
+        except (EndpointError, httpx.HTTPError, ValueError, KeyError) as caught:
+            mark_error(root, caught)
+            error = str(caught)
+        ended_ns = tracer.now_ns() - root.start_ns
+        if "end" in connect:
+            tracer.record_span("http.connect", root, connect["start"], connect["end"])
+        result = CallResult(
+            trace_id=root.trace_id,
+            error=error,
+            content="" if error else "".join(content),
+            finish_reason=None if error else finish_reason,
+            usage=None if error else usage,
+            chunks=chunks if request.stream and not error else None,
+            sent_ns=root.start_ns,
+            ended_ns=ended_ns,
+            text_chunk_ns=tuple(text_chunk_ns),
+            connect_ns=connect["end"] - connect["start"] if "end" in connect else None,
+        )
+        if not error:
+            root.attributes.update(_response_attributes(result))
         return result
 
 
-def _complete(
-    client: httpx.Client, request: ChatRequest, tracer: Tracer, root: Span
-) -> CallResult:
-    response = _send(client, request, tracer, root)
+async def _complete(
+    client: httpx.AsyncClient, http_request: httpx.Request, tracer: Tracer, root: Span
+) -> tuple[str, str | None, Usage | None]:
+    response = await _send(client, http_request, tracer, root)
     try:
         with tracer.span("http.response_body", root):
-            response.read()
+            await response.aread()
     finally:
-        response.close()
+        await response.aclose()
     _raise_for_status(response)
     data = response.json()
     choice = data["choices"][0]
-    return CallResult(
-        trace_id=root.trace_id,
-        error=None,
-        content=choice["message"]["content"],
-        finish_reason=choice.get("finish_reason"),
-        usage=_parse_usage(data.get("usage")),
-        chunks=None,
+    return (
+        choice["message"]["content"],
+        choice.get("finish_reason"),
+        _parse_usage(data.get("usage")),
     )
 
 
-def _stream(
-    client: httpx.Client, request: ChatRequest, tracer: Tracer, root: Span
-) -> Iterator[ChatChunk]:
-    response = _send(client, request, tracer, root)
+async def _stream(
+    client: httpx.AsyncClient, http_request: httpx.Request, tracer: Tracer, root: Span
+) -> AsyncIterator[tuple[ChatChunk, int]]:
+    response = await _send(client, http_request, tracer, root)
     try:
         with tracer.span("http.response_body", root) as body:
             if response.is_error:
-                response.read()
+                await response.aread()
                 _raise_for_status(response)
-            for index, data in enumerate(iter_sse_data(response.iter_lines())):
+            index = 0
+            async for data in iter_sse_data(response.aiter_lines()):
                 arrived_ns = tracer.now_ns()
                 chunk = _parse_chunk(json.loads(data))
                 tracer.event(
@@ -171,22 +217,22 @@ def _stream(
                         "has_usage": chunk.usage is not None,
                     },
                 )
-                yield chunk
+                index += 1
+                yield chunk, arrived_ns
     finally:
-        response.close()
+        await response.aclose()
 
 
-def _send(
-    client: httpx.Client, request: ChatRequest, tracer: Tracer, root: Span
+async def _send(
+    client: httpx.AsyncClient, http_request: httpx.Request, tracer: Tracer, root: Span
 ) -> httpx.Response:
-    http_request = client.build_request("POST", "/chat/completions", json=request.body())
     with tracer.span("http.response_headers", root):
-        response = client.send(http_request, stream=True)
+        response = await client.send(http_request, stream=True)
     root.attributes["http.response.status_code"] = response.status_code
     return response
 
 
-def iter_sse_data(lines: Iterable[str]) -> Iterator[str]:
+async def iter_sse_data(lines: AsyncIterable[str]) -> AsyncIterator[str]:
     """Yield the data payload of each server-sent event until `[DONE]`.
 
     Follows the WHATWG event-stream rules that matter here: an event ends at a
@@ -194,7 +240,7 @@ def iter_sse_data(lines: Iterable[str]) -> Iterator[str]:
     `:` are comments, and an event cut off without its blank line is dropped.
     """
     buffer: list[str] = []
-    for line in lines:
+    async for line in lines:
         if line == "":
             if buffer:
                 data = "\n".join(buffer)
@@ -205,8 +251,8 @@ def iter_sse_data(lines: Iterable[str]) -> Iterator[str]:
             continue
         if line.startswith(":"):
             continue
-        field, _, value = line.partition(":")
-        if field == "data":
+        name, _, value = line.partition(":")
+        if name == "data":
             buffer.append(value.removeprefix(" "))
 
 
@@ -240,7 +286,9 @@ def _raise_for_status(response: httpx.Response) -> None:
         )
 
 
-def _request_attributes(client: httpx.Client, request: ChatRequest) -> dict[str, Any]:
+def _request_attributes(
+    client: httpx.AsyncClient, request: ChatRequest
+) -> dict[str, AttributeValue]:
     return {
         "gen_ai.operation.name": "chat",
         "gen_ai.request.model": request.model,
@@ -251,7 +299,7 @@ def _request_attributes(client: httpx.Client, request: ChatRequest) -> dict[str,
     }
 
 
-def _response_attributes(result: CallResult) -> dict[str, Any]:
+def _response_attributes(result: CallResult) -> dict[str, AttributeValue]:
     return {
         "gen_ai.response.finish_reason": result.finish_reason,
         "gen_ai.usage.input_tokens": result.usage.prompt_tokens if result.usage else None,
@@ -264,11 +312,11 @@ def _port(url: httpx.URL) -> int:
     return url.port or (443 if url.scheme == "https" else 80)
 
 
-def describe_endpoint(client: httpx.Client) -> dict[str, Any]:
+async def describe_endpoint(client: httpx.AsyncClient) -> dict[str, Any]:
     """Facts the server reports about itself over HTTP."""
     endpoint: dict[str, Any] = {"port": _port(client.base_url)}
     try:
-        response = client.get("/models")
+        response = await client.get("/models")
         _raise_for_status(response)
         endpoint["models"] = [
             {key: entry.get(key) for key in ("id", "root", "owned_by", "max_model_len")}
@@ -278,7 +326,7 @@ def describe_endpoint(client: httpx.Client) -> dict[str, Any]:
         endpoint["models"] = unknown(f"GET /models failed: {error}")
     # vLLM serves its version at the server root, outside the /v1 prefix.
     try:
-        response = client.get(client.base_url.join("/version"))
+        response = await client.get(client.base_url.join("/version"))
         _raise_for_status(response)
         endpoint["version"] = response.json()["version"]
     except (EndpointError, httpx.HTTPError, ValueError, KeyError) as error:
@@ -286,11 +334,11 @@ def describe_endpoint(client: httpx.Client) -> dict[str, Any]:
     return endpoint
 
 
-def describe_server(
-    client: httpx.Client, manifest_path: Path
+async def describe_server(
+    client: httpx.AsyncClient, manifest_path: Path
 ) -> tuple[dict[str, Any], str | None]:
     """Server facts for the run record, and a warning when the manifest is unusable."""
-    endpoint = describe_endpoint(client)
+    endpoint = await describe_endpoint(client)
     models = endpoint["models"] if isinstance(endpoint["models"], list) else None
     try:
         manifest = server_manifest.load(
@@ -306,8 +354,20 @@ def describe_server(
     return {"endpoint": endpoint, "manifest": manifest}, warning
 
 
+def request_result(result: CallResult) -> dict[str, Any]:
+    """The run record entry every command writes for a request."""
+    return {
+        "trace_id": result.trace_id,
+        "error": result.error,
+        "finish_reason": result.finish_reason,
+        "prompt_tokens": result.usage.prompt_tokens if result.usage else None,
+        "completion_tokens": result.usage.completion_tokens if result.usage else None,
+        "chunks": result.chunks,
+    }
+
+
 def main(
-    argv: list[str] | None = None, transport: httpx.BaseTransport | None = None
+    argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | None = None
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
@@ -321,7 +381,10 @@ def main(
         "--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH
     )
     args = parser.parse_args(argv)
+    return asyncio.run(_run(args, transport))
 
+
+async def _run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
     tracer = Tracer()
     request = ChatRequest(
         model=args.model,
@@ -331,11 +394,13 @@ def main(
         stream=args.stream,
     )
     timeout = httpx.Timeout(300.0, connect=10.0)
-    with httpx.Client(base_url=args.base_url, timeout=timeout, transport=transport) as client:
-        server, warning = describe_server(client, args.server_manifest)
+    async with httpx.AsyncClient(
+        base_url=args.base_url, timeout=timeout, transport=transport
+    ) as client:
+        server, warning = await describe_server(client, args.server_manifest)
         if warning:
             print(warning, file=sys.stderr)
-        result = call(
+        result = await call(
             client, request, tracer, lambda text: print(text, end="", flush=True)
         )
 
@@ -362,18 +427,7 @@ def main(
             "request": request.parameters(),
             "prompt": {"source": "inline", "messages": request.messages},
         },
-        "results": {
-            "requests": [
-                {
-                    "trace_id": result.trace_id,
-                    "error": result.error,
-                    "finish_reason": result.finish_reason,
-                    "prompt_tokens": result.usage.prompt_tokens if result.usage else None,
-                    "completion_tokens": result.usage.completion_tokens if result.usage else None,
-                    "chunks": result.chunks,
-                }
-            ]
-        },
+        "results": {"requests": [request_result(result)]},
     }
     run_id, run_dir = new_run_dir(args.runs_dir, tracer)
     record = {"run_id": run_id, **record}

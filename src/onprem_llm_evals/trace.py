@@ -85,6 +85,19 @@ class Tracer:
         finally:
             span.end_ns = self.now_ns()
 
+    def record_span(self, name: str, parent: Span, start_ns: int, end_ns: int) -> None:
+        """Add a finished child span whose times were observed elsewhere."""
+        self.spans.append(
+            Span(
+                trace_id=parent.trace_id,
+                span_id=secrets.token_hex(8),
+                parent_id=parent.span_id,
+                name=name,
+                start_ns=start_ns,
+                end_ns=end_ns,
+            )
+        )
+
     def event(
         self,
         span: Span,
