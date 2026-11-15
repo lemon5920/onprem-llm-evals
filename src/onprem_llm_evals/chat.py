@@ -238,15 +238,22 @@ async def iter_sse_data(lines: AsyncIterable[str]) -> AsyncIterator[str]:
     Follows the WHATWG event-stream rules that matter here: an event ends at a
     blank line, multiple `data:` lines join with newlines, lines starting with
     `:` are comments, and an event cut off without its blank line is dropped.
+    Lines after `[DONE]` are read and discarded: a response closed before its
+    body ends cannot return its connection to the pool, so the next request
+    would pay for a new connection inside its TTFT.
     """
     buffer: list[str] = []
+    done = False
     async for line in lines:
+        if done:
+            continue
         if line == "":
             if buffer:
                 data = "\n".join(buffer)
                 buffer = []
                 if data == "[DONE]":
-                    return
+                    done = True
+                    continue
                 yield data
             continue
         if line.startswith(":"):
