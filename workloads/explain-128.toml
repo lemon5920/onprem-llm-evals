@@ -1,8 +1,9 @@
 # Eight technical questions of similar length, each asking for a long answer.
 # With ignore_eos every request generates exactly max_tokens tokens on vLLM;
 # an engine that ignores the field still meets max_tokens because each
-# question asks for far more than 128 tokens of text.
-description = "Eight ~130-token technical questions, 128 output tokens each."
+# question asks for far more than 128 tokens of text. With the Qwen2.5 chat
+# template and the unique prefix, a request has 149-166 prompt tokens.
+description = "Eight technical questions of 108-125 tokens, 128 output tokens each."
 max_tokens = 128
 # Prefix each user message with a random tag so no two requests share a
 # prompt prefix beyond the chat template, and every TTFT includes a full
