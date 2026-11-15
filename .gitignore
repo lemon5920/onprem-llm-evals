@@ -7,10 +7,12 @@ dist/
 # Inference engine environments, created by scripts/install-vllm-metal.sh
 .engines/
 
-# Model weights, downloaded corpora, run logs
+# Model weights, downloaded corpora, run logs, run records, server manifests
 models/
 *.safetensors
 *.gguf
 *.log
+runs/
+.server/
 
 .env
