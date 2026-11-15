@@ -45,7 +45,7 @@
 
 | 元件 | 職責 | 狀態 |
 | --- | --- | --- |
-| 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 未開始 |
+| 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 進行中：M1 Pro 上的 vLLM-Metal 可用，SGLang 與 CUDA 未開始 |
 | run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 未開始 |
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 未開始 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 未開始 |
@@ -55,4 +55,72 @@
 
 ## 用法
 
-目前沒有可執行的程式。第一個可執行的指令加入後，這一節會列出安裝與執行步驟。
+需求是 macOS 15 以上的 Apple Silicon Mac，並已安裝 [uv](https://docs.astral.sh/uv/)。
+
+### 安裝
+
+```bash
+uv sync
+scripts/install-vllm-metal.sh
+```
+
+`uv sync` 在 `.venv` 建立 client 的環境（Python 3.12），執行期相依只有 `httpx`。
+
+`install-vllm-metal.sh` 把引擎裝進 repo 內的 `.engines/vllm-metal`，與 client 的環境分開。vLLM-Metal、vLLM 與 Torch 的版本寫死在腳本裡，其餘相依以腳本中的日期為準解析。每次執行都會重建這個環境，重跑得到同樣的結果。腳本不使用 Homebrew，也不改動全域的 Python 或 shell 設定。
+
+### 啟動
+
+```bash
+scripts/serve-vllm-metal.sh
+```
+
+Server 在前景執行，預設模型是 `mlx-community/Qwen2.5-7B-Instruct-4bit`，聽 `127.0.0.1:8000`，`--max-model-len` 為 8192。終端機出現 `Application startup complete` 即可呼叫。第一次啟動會從 Hugging Face 下載權重到 `~/.cache/huggingface/hub`，設定 `HF_HOME` 可改變位置。重裝引擎後的第一次啟動較慢，在 M1 Pro 上約兩分鐘才可呼叫。
+
+可用旗標覆寫參數，`--` 之後的參數原樣交給 `vllm serve`：
+
+```bash
+scripts/serve-vllm-metal.sh --port 8001 --max-model-len 4096 -- --gpu-memory-utilization 0.8
+```
+
+確認模型已載入：
+
+```bash
+curl -s http://127.0.0.1:8000/v1/models
+```
+
+### 呼叫
+
+```bash
+uv run chat --prompt "What is unified memory?"
+uv run chat --stream --prompt "What is unified memory?"
+```
+
+非串流呼叫印出回答，以及 `usage` 的 prompt 與 completion token 數。串流呼叫逐段印出文字，結束時印出收到的 chunk 數。Client 以 `httpx` 直接送出 HTTP 請求並自行解析 SSE，不使用 `openai` SDK。
+
+| 旗標 | 預設值 |
+| --- | --- |
+| `--base-url` | `http://127.0.0.1:8000/v1` |
+| `--model` | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
+| `--prompt` | 一句英文問題 |
+| `--max-tokens` | 256 |
+| `--temperature` | 0.0 |
+| `--stream` | 關閉 |
+
+### 停止
+
+在執行 server 的終端機按 Control-C。Server 若在背景執行，送出同樣的 SIGINT 給監聽 port 的程序，再確認 port 已釋放：
+
+```bash
+kill -INT $(lsof -nP -tiTCP:8000 -sTCP:LISTEN)
+lsof -nP -iTCP:8000 -sTCP:LISTEN || echo "port 8000 free"
+```
+
+API server 收到 SIGINT 後會一併結束 EngineCore 子程序。
+
+### 測試
+
+```bash
+uv run pytest
+```
+
+單元測試以固定的位元組序列驗證 SSE 解析，不需要啟動 server。
