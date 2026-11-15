@@ -47,7 +47,7 @@
 | --- | --- | --- |
 | 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 進行中：M1 Pro 上的 vLLM-Metal 可用，SGLang 與 CUDA 未開始 |
 | run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出與比對；伺服器硬體偵測只支援 macOS |
-| 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
+| 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 進行中：`sweep` 以 closed loop 掃描併發數，已用行程內的假 server 驗證，尚未在真實 server 上完成掃描；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 未開始 |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 未開始 |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 未開始 |
