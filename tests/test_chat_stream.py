@@ -68,3 +68,15 @@ def test_event_without_trailing_blank_line_is_dropped():
     result = asyncio.run(call(_client([body]), REQUEST, Tracer()))
 
     assert result.content == "a"
+
+
+def test_error_without_a_message_is_still_recorded_as_an_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("", request=request)
+
+    client = httpx.AsyncClient(base_url="http://test/v1", transport=httpx.MockTransport(handler))
+
+    result = asyncio.run(call(client, REQUEST, Tracer()))
+
+    assert result.error == "ReadTimeout"
+    assert result.usage is None

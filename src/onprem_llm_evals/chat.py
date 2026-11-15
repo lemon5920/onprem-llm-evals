@@ -152,23 +152,24 @@ async def call(
                 content.append(text)
         except (EndpointError, httpx.HTTPError, ValueError, KeyError) as caught:
             mark_error(root, caught)
-            error = str(caught)
+            # Timeouts and dropped connections can have an empty message.
+            error = f"{type(caught).__name__}: {caught}" if str(caught) else type(caught).__name__
         ended_ns = tracer.now_ns() - root.start_ns
         if "end" in connect:
             tracer.record_span("http.connect", root, connect["start"], connect["end"])
         result = CallResult(
             trace_id=root.trace_id,
             error=error,
-            content="" if error else "".join(content),
-            finish_reason=None if error else finish_reason,
-            usage=None if error else usage,
-            chunks=chunks if request.stream and not error else None,
+            content="".join(content) if error is None else "",
+            finish_reason=finish_reason if error is None else None,
+            usage=usage if error is None else None,
+            chunks=chunks if request.stream and error is None else None,
             sent_ns=root.start_ns,
             ended_ns=ended_ns,
             text_chunk_ns=tuple(text_chunk_ns),
             connect_ns=connect["end"] - connect["start"] if "end" in connect else None,
         )
-        if not error:
+        if error is None:
             root.attributes.update(_response_attributes(result))
         return result
 
