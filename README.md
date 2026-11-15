@@ -182,9 +182,9 @@ uv run sweep --concurrency 1,2,4,8,16 --repeats 5 --requests-per-worker 8
 | `--base-url` | `http://127.0.0.1:8000/v1` |
 | `--runs-dir` | `runs` |
 | `--server-manifest` | `.server/manifest.json` |
-| `--min-free-memory` | 15 |
+| `--min-free-memory` | 0（不檢查） |
 
-每次執行開始前讀取可用記憶體百分比（與 `memory_pressure` 印出的值相同），低於 `--min-free-memory` 時停止掃描，結束碼為 3。有請求失敗時結束碼為 1。
+`--min-free-memory` 大於 0 時，每次執行開始前讀取可用記憶體百分比（與 `memory_pressure` 印出的值相同），低於該值就停止掃描，結束碼為 3。vLLM-Metal 在第一個請求時就占用整個 KV cache pool，之後可用記憶體會一直維持在低檔，這是預期的現象，不代表執行無效。判斷執行期間是否發生換頁要看 `SWAP_MB`（swap 用量的增加）。有請求失敗時結束碼為 1。
 
 #### 負載模式
 

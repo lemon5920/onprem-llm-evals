@@ -239,8 +239,8 @@ def main(
     parser.add_argument(
         "--min-free-memory",
         type=int,
-        default=15,
-        help="stop before a run when system free memory is below this percent",
+        default=0,
+        help="stop before a run when system free memory is below this percent; 0 turns the check off",
     )
     args = parser.parse_args(argv)
     try:
