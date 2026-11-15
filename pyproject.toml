@@ -9,6 +9,7 @@ dependencies = ["httpx>=0.28"]
 [project.scripts]
 chat = "onprem_llm_evals.chat:main"
 runs = "onprem_llm_evals.runs:main"
+sweep = "onprem_llm_evals.sweep:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

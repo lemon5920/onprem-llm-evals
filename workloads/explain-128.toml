@@ -1,0 +1,111 @@
+# Eight technical questions of similar length, each asking for a long answer.
+# With ignore_eos every request generates exactly max_tokens tokens on vLLM;
+# an engine that ignores the field still meets max_tokens because each
+# question asks for far more than 128 tokens of text.
+description = "Eight ~130-token technical questions, 128 output tokens each."
+max_tokens = 128
+# Prefix each user message with a random tag so no two requests share a
+# prompt prefix beyond the chat template, and every TTFT includes a full
+# prefill instead of a prefix-cache hit.
+unique_prefix = true
+
+[sampling]
+temperature = 0.0
+seed = 20261115
+ignore_eos = true
+
+[[prompts]]
+text = """
+Explain in detail how a write-ahead log lets a relational database recover
+after a crash. Cover what is written to the log before a page is modified,
+how checkpoints limit the amount of log that has to be replayed, what the
+redo and undo phases each do during recovery, and why group commit improves
+throughput on disks with high fsync latency. Use a concrete example with two
+concurrent transactions, one committed and one in progress at the moment of
+the crash, and walk through the state of the log and the data pages step by
+step until the database is consistent again.
+"""
+
+[[prompts]]
+text = """
+Explain in detail how the TCP congestion control algorithm CUBIC decides how
+fast a sender may transmit. Cover slow start, the cubic window growth
+function and its inflection point, how packet loss and duplicate
+acknowledgements change the window, and why CUBIC behaves more fairly than
+Reno on long fat networks. Use a concrete example of a single flow on a
+link with a 100 millisecond round trip time, and walk through how the
+congestion window evolves over the first few seconds, including one loss
+event and the recovery that follows it, step by step.
+"""
+
+[[prompts]]
+text = """
+Explain in detail how a garbage collector based on generational copying
+manages memory in a managed runtime. Cover how objects are allocated in the
+nursery, what a minor collection copies and why most objects die young, how
+the write barrier and remembered set track pointers from old to young
+objects, and when objects are promoted to the old generation. Use a concrete
+example of a web server handling a burst of requests, and walk through what
+happens to request-scoped objects and to a long-lived cache across several
+collections, step by step.
+"""
+
+[[prompts]]
+text = """
+Explain in detail how the Raft consensus algorithm keeps a replicated log
+consistent across a cluster of five servers. Cover leader election with
+randomized timeouts, how the leader replicates entries and decides that an
+entry is committed, what the log matching property guarantees, and how a
+follower with a divergent log is brought back in line. Use a concrete
+example in which the leader crashes after replicating an entry to only two
+followers, and walk through the election that follows and the fate of that
+entry, step by step.
+"""
+
+[[prompts]]
+text = """
+Explain in detail how a modern CPU executes instructions out of order while
+still presenting a sequential programming model. Cover register renaming,
+the reorder buffer, reservation stations, how branch prediction feeds the
+pipeline, and what happens on a misprediction. Use a concrete example of a
+short loop that sums an array with a load that misses in the cache, and walk
+through which instructions can proceed, which must wait, and how results are
+retired in program order once the missing value finally arrives from
+memory, step by step.
+"""
+
+[[prompts]]
+text = """
+Explain in detail how a log-structured merge tree stores and retrieves keys
+in a storage engine such as RocksDB. Cover the memtable and its write-ahead
+log, how memtables are flushed into sorted string tables, how leveled
+compaction merges tables and bounds read amplification, and how bloom
+filters avoid unnecessary disk reads. Use a concrete example of a workload
+that overwrites the same small set of keys many times, and walk through how
+the data moves from memory to disk and across levels over time, step by
+step.
+"""
+
+[[prompts]]
+text = """
+Explain in detail how public key infrastructure lets a browser decide that
+it is talking to the real server for a domain. Cover the TLS handshake,
+how the server certificate chain is built and validated up to a trusted
+root, what the signatures in each certificate prove, and how revocation is
+checked with OCSP stapling. Use a concrete example of a browser connecting
+to a site whose certificate was issued by an intermediate authority, and
+walk through every check the browser performs before it sends the first
+HTTP request, step by step.
+"""
+
+[[prompts]]
+text = """
+Explain in detail how a Linux process scheduler shares CPU time between many
+runnable tasks. Cover the completely fair scheduler's virtual runtime, how
+the red-black tree orders tasks, how nice values change the weight of a
+task, and how the scheduler balances load across cores. Use a concrete
+example of a machine with two cores running one CPU-bound batch job and
+three interactive shells that wake up briefly, and walk through how each
+task's virtual runtime changes and which task runs next over a few
+scheduling periods, step by step.
+"""
