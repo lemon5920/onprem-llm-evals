@@ -1,6 +1,7 @@
 import httpx
 
-from onprem_llm_evals.chat import ChatRequest, stream
+from onprem_llm_evals.chat import ChatRequest, call
+from onprem_llm_evals.trace import Tracer
 
 # A vLLM-style stream with the awkward parts real servers produce: a comment
 # line, CRLF endings, and a role-only first chunk. It is cut into pieces that
@@ -42,20 +43,22 @@ REQUEST = ChatRequest(
     messages=[{"role": "user", "content": "hi"}],
     max_tokens=8,
     temperature=0.0,
+    stream=True,
 )
 
 
 def test_stream_yields_text_and_chunk_count_from_raw_bytes():
-    chunks = list(stream(_client(_pieces(SSE_BODY, SPLIT_POINTS)), REQUEST))
+    result = call(_client(_pieces(SSE_BODY, SPLIT_POINTS)), REQUEST, Tracer())
 
-    assert "".join(chunk.content for chunk in chunks) == "Hello, 世界"
-    assert len(chunks) == 5
-    assert chunks[-1].finish_reason == "stop"
+    assert result.error is None
+    assert result.content == "Hello, 世界"
+    assert result.chunks == 5
+    assert result.finish_reason == "stop"
 
 
 def test_event_without_trailing_blank_line_is_dropped():
     body = 'data: {"choices":[{"delta":{"content":"a"}}]}\n\ndata: {"choices":[{"delta":{"content":"b"}}]}\n'.encode()
 
-    chunks = list(stream(_client([body]), REQUEST))
+    result = call(_client([body]), REQUEST, Tracer())
 
-    assert [chunk.content for chunk in chunks] == ["a"]
+    assert result.content == "a"

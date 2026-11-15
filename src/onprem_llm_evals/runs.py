@@ -1,0 +1,114 @@
+"""List recorded runs and compare the settings of two runs."""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from onprem_llm_evals.run_record import DEFAULT_RUNS_DIR, RUN_FILE, read_run
+
+COMPARED_SECTIONS = ("environment", "workload")
+# Timestamps that differ between otherwise identical setups.
+IGNORED_PATHS = {"environment.server.manifest.started_at"}
+MISSING = object()
+
+
+def flatten(value: Any, path: str) -> dict[str, Any]:
+    """Map each leaf to a dotted path, indexing lists like `argv[3]`."""
+    if isinstance(value, dict) and value:
+        leaves: dict[str, Any] = {}
+        for key, child in value.items():
+            leaves.update(flatten(child, f"{path}.{key}"))
+        return leaves
+    if isinstance(value, list) and value:
+        leaves = {}
+        for index, child in enumerate(value):
+            leaves.update(flatten(child, f"{path}[{index}]"))
+        return leaves
+    return {path: value}
+
+
+def compared_leaves(record: dict[str, Any]) -> dict[str, Any]:
+    leaves: dict[str, Any] = {}
+    for section in COMPARED_SECTIONS:
+        leaves.update(flatten(record.get(section, MISSING), section))
+    return {path: value for path, value in leaves.items() if path not in IGNORED_PATHS}
+
+
+def differences(a: dict[str, Any], b: dict[str, Any]) -> list[tuple[str, Any, Any]]:
+    left, right = compared_leaves(a), compared_leaves(b)
+    paths = sorted(left.keys() | right.keys())
+    return [
+        (path, left.get(path, MISSING), right.get(path, MISSING))
+        for path in paths
+        if left.get(path, MISSING) != right.get(path, MISSING)
+    ]
+
+
+def _show(value: Any) -> str:
+    return "<missing>" if value is MISSING else json.dumps(value, ensure_ascii=False)
+
+
+def _summary(record: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    workload = record.get("workload", {}).get("request", {})
+    manifest = record.get("environment", {}).get("server", {}).get("manifest", {})
+    engine = manifest.get("engine")
+    engine_text = f"{engine['name']} {engine['version']}" if engine else "unknown"
+    return (
+        record.get("run_id", "?"),
+        record.get("started_at", "?"),
+        str(workload.get("model", "?")),
+        engine_text,
+        "stream" if workload.get("stream") else "no-stream",
+    )
+
+
+def list_runs(runs_dir: Path) -> int:
+    run_files = sorted(runs_dir.glob(f"*/{RUN_FILE}"))
+    if not run_files:
+        print(f"no runs in {runs_dir}")
+        return 0
+    rows = [("RUN_ID", "STARTED_AT", "MODEL", "ENGINE", "STREAM")]
+    rows += [_summary(read_run(path.parent)) for path in run_files]
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)]
+    for row in rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)) + "  " + row[-1])
+    return 0
+
+
+def diff_runs(runs_dir: Path, a: str, b: str) -> int:
+    found = differences(read_run(runs_dir / a), read_run(runs_dir / b))
+    if not found:
+        print(f"identical: {a} and {b} have the same environment and workload")
+        return 0
+    print(f"{len(found)} field(s) differ between {a} and {b}:")
+    for path, left, right in found:
+        print(f"{path}: {_show(left)} -> {_show(right)}")
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="list runs, oldest first")
+    diff = commands.add_parser(
+        "diff",
+        help="show environment and workload fields that differ; exit 1 if any",
+    )
+    diff.add_argument("run_a")
+    diff.add_argument("run_b")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "list":
+            return list_runs(args.runs_dir)
+        return diff_runs(args.runs_dir, args.run_a, args.run_b)
+    except FileNotFoundError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
