@@ -46,6 +46,27 @@ def describe_os() -> dict[str, Any]:
     }
 
 
+def power_source() -> str | dict[str, str]:
+    """`ac` or `battery`, from the line pmset prints first."""
+    if sys.platform != "darwin":
+        return unknown(f"power probe not implemented for {sys.platform}")
+    output = _run(["pmset", "-g", "ps"])
+    first_line = output.splitlines()[0] if output else ""
+    if "'AC Power'" in first_line:
+        return "ac"
+    if "'Battery Power'" in first_line:
+        return "battery"
+    return unknown(f"unrecognized pmset output: {first_line!r}")
+
+
+def memory_free_percent() -> int | dict[str, str]:
+    """System-wide free memory, the figure `memory_pressure` prints last."""
+    if sys.platform != "darwin":
+        return unknown(f"memory probe not implemented for {sys.platform}")
+    level = _sysctl("kern.memorystatus_level")
+    return int(level) if level else unknown("sysctl kern.memorystatus_level failed")
+
+
 def _sysctl(name: str) -> str | None:
     return _run(["sysctl", "-n", name])
 

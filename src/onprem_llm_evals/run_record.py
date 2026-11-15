@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from onprem_llm_evals.host import describe_hardware, describe_os
+from onprem_llm_evals.host import describe_hardware, describe_os, power_source
 from onprem_llm_evals.trace import Tracer
 
 SCHEMA_VERSION = 1
@@ -33,6 +33,7 @@ def describe_client() -> dict[str, Any]:
             for name in ("onprem-llm-evals", "httpx")
         },
         "git": _git_state(),
+        "power_source": power_source(),
     }
 
 
@@ -58,6 +59,13 @@ def _git_state() -> dict[str, Any]:
     return {"commit": commit, "dirty": None if status is None else status != ""}
 
 
+def time_ordered_id(wall_ns: int) -> str:
+    """`20261115T134042864Z-3fa9c1`: UTC start time to the millisecond, then random hex."""
+    stamp = datetime.fromtimestamp(wall_ns / 1e9, tz=UTC)
+    prefix = stamp.strftime("%Y%m%dT%H%M%S") + f"{stamp.microsecond // 1000:03d}Z"
+    return f"{prefix}-{secrets.token_hex(3)}"
+
+
 def new_run_dir(runs_dir: Path, tracer: Tracer) -> tuple[str, Path]:
     """Create a fresh run directory named by start time plus a random suffix.
 
@@ -65,10 +73,8 @@ def new_run_dir(runs_dir: Path, tracer: Tracer) -> tuple[str, Path]:
     turns the unlikely collision into a retry instead of an overwrite.
     """
     runs_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.fromtimestamp(tracer.origin_wall_ns / 1e9, tz=UTC)
-    prefix = stamp.strftime("%Y%m%dT%H%M%S") + f"{stamp.microsecond // 1000:03d}Z"
     while True:
-        run_id = f"{prefix}-{secrets.token_hex(3)}"
+        run_id = time_ordered_id(tracer.origin_wall_ns)
         path = runs_dir / run_id
         try:
             path.mkdir()
