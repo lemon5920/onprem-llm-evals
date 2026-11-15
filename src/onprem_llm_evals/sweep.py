@@ -18,7 +18,7 @@ import httpx
 from onprem_llm_evals import server_manifest
 from onprem_llm_evals import workload as workloads
 from onprem_llm_evals.chat import DEFAULT_BASE_URL, DEFAULT_MODEL, describe_server
-from onprem_llm_evals.host import memory_free_percent, power_source
+from onprem_llm_evals.host import memory_free_percent, power_source, swap_usage
 from onprem_llm_evals.load import LoadSpec, request_metrics, run_closed_loop, summarize
 from onprem_llm_evals.run_record import (
     DEFAULT_RUNS_DIR,
@@ -36,7 +36,7 @@ STOPPED_LOW_MEMORY = 3
 ROW_FORMAT = (
     "{run_id:<27} {concurrency:>4} {repeat:>3} {n:>4} {failed:>4} {conn:>4} "
     "{ttft_p50:>9} {ttft_p95:>9} {itl_p50:>8} {decode_p50:>8} {e2e_p50:>8} "
-    "{throughput:>8}  {mem:>7}  {out_tokens:<9} {finish}"
+    "{throughput:>8}  {mem:>7} {swap:>8}  {out_tokens:<9} {finish}"
 )
 HEADER = ROW_FORMAT.format(
     run_id="RUN_ID",
@@ -52,6 +52,7 @@ HEADER = ROW_FORMAT.format(
     e2e_p50="E2E_P50",
     throughput="TPUT",
     mem="MEM%",
+    swap="SWAP_MB",
     out_tokens="OUT_TOK",
     finish="FINISH",
 )
@@ -66,6 +67,15 @@ SPREAD_METRICS = (
 
 def _fmt(value: float | None, digits: int = 1) -> str:
     return "-" if value is None else f"{value:.{digits}f}"
+
+
+def swap_growth_mb(record: dict[str, Any]) -> float | None:
+    """Swap used at the end of the run minus at the start."""
+    start = record["observations"]["start"]["swap"]
+    end = record["observations"]["end"]["swap"]
+    if "used_mb" not in start or "used_mb" not in end:
+        return None
+    return end["used_mb"] - start["used_mb"]
 
 
 def format_row(record: dict[str, Any]) -> str:
@@ -92,6 +102,7 @@ def format_row(record: dict[str, Any]) -> str:
         e2e_p50=_fmt(summary["e2e_tokens_per_s"]["p50"]),
         throughput=_fmt(summary["throughput_tokens_per_s"]),
         mem=mem,
+        swap=_fmt(swap_growth_mb(record), 0),
         out_tokens=f"{tokens['min']}-{tokens['max']}" if tokens else "-",
         finish=",".join(f"{k}={v}" for k, v in summary["finish_reasons"].items()) or "-",
     )
@@ -127,6 +138,8 @@ def format_summary(records: list[dict[str, Any]]) -> list[str]:
             if isinstance(v, int)
         ]
         parts.append(f"mem_free_min {min(frees)}%" if frees else "mem_free_min unknown")
+        growth = [g for g in (swap_growth_mb(r) for r in runs) if g is not None]
+        parts.append(f"swap_growth_max {max(growth):+.0f} MB" if growth else "swap_growth_max unknown")
         failed = sum(s["failed"] for s in summaries)
         parts.append(f"failed {failed}")
         lines.append("  ".join(parts))
@@ -141,7 +154,7 @@ async def run_once(
     transport: httpx.AsyncBaseTransport | None,
 ) -> tuple[dict[str, Any], str | None]:
     tracer = Tracer()
-    memory_at_start = memory_free_percent()
+    host_at_start = {"memory_free_percent": memory_free_percent(), "swap": swap_usage()}
     client_environment = describe_client()
     limits = httpx.Limits(
         max_connections=spec.concurrency, max_keepalive_connections=spec.concurrency
@@ -155,8 +168,12 @@ async def run_once(
         server, warning = await describe_server(client, args.server_manifest)
         load_run = await run_closed_loop(client, workload, args.model, spec, tracer)
     observations = {
-        "start": {"memory_free_percent": memory_at_start},
-        "end": {"memory_free_percent": memory_free_percent(), "power_source": power_source()},
+        "start": host_at_start,
+        "end": {
+            "memory_free_percent": memory_free_percent(),
+            "swap": swap_usage(),
+            "power_source": power_source(),
+        },
     }
 
     measured = [request_metrics(s, load_run.measure_start_ns) for s in load_run.measured]

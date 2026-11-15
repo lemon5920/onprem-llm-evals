@@ -5,6 +5,7 @@ Python, which does not have the client's dependencies.
 """
 
 import platform
+import re
 import subprocess
 import sys
 from typing import Any
@@ -65,6 +66,22 @@ def memory_free_percent() -> int | dict[str, str]:
         return unknown(f"memory probe not implemented for {sys.platform}")
     level = _sysctl("kern.memorystatus_level")
     return int(level) if level else unknown("sysctl kern.memorystatus_level failed")
+
+
+def swap_usage() -> dict[str, Any]:
+    """Swap file size and use. A rise during a run means the run paged."""
+    if sys.platform != "darwin":
+        return unknown(f"swap probe not implemented for {sys.platform}")
+    text = _sysctl("vm.swapusage")
+    return parse_swapusage(text) if text else unknown("sysctl vm.swapusage failed")
+
+
+def parse_swapusage(text: str) -> dict[str, Any]:
+    """Parse `total = 13312.00M  used = 12241.88M  free = 1070.12M  (encrypted)`."""
+    fields = dict(re.findall(r"(\w+) = ([\d.]+)M", text))
+    if not {"total", "used"} <= fields.keys():
+        return unknown(f"unrecognized vm.swapusage: {text!r}")
+    return {"total_mb": float(fields["total"]), "used_mb": float(fields["used"])}
 
 
 def _sysctl(name: str) -> str | None:

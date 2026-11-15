@@ -251,7 +251,7 @@ Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workloa
 
 百分位數用 nearest-rank：把 n 個值排序，取第 `ceil(p/100 × n)` 個。n 小時 p95 等於最大值或第二大的值，所以表格會印出 n。
 
-`observations` 記錄執行開始與結束時的可用記憶體百分比，以及結束時的電源。這些是觀察值，`runs diff` 不比對。`sweep` 記錄掃描識別碼 `id`、重複序號 `repeat`、重複次數與併發數清單，同一次掃描的執行有相同的 `id`。這些也不在 `environment` 或 `workload` 中，所以同一個併發數的兩次重複，`runs diff` 印出 `identical`；同一次掃描中兩個不同併發數的執行，`runs diff` 只印出 `workload.load.concurrency` 一行。
+`observations` 記錄執行開始與結束時的可用記憶體百分比與 swap 用量（`vm.swapusage` 的 `total_mb` 與 `used_mb`），以及結束時的電源。可用記憶體低只代表記憶體被占用，swap 用量上升才代表執行期間發生了換頁，這樣的執行量到的不只是引擎。這些是觀察值，`runs diff` 不比對。`sweep` 記錄掃描識別碼 `id`、重複序號 `repeat`、重複次數與併發數清單，同一次掃描的執行有相同的 `id`。這些也不在 `environment` 或 `workload` 中，所以同一個併發數的兩次重複，`runs diff` 印出 `identical`；同一次掃描中兩個不同併發數的執行，`runs diff` 只印出 `workload.load.concurrency` 一行。
 
 #### 輸出
 
@@ -266,9 +266,10 @@ Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workloa
 | `DEC_P50`、`E2E_P50` | decode 速率與端到端速率的 p50，tokens/s |
 | `TPUT` | 整體吞吐量，tokens/s |
 | `MEM%` | 執行開始與結束時的可用記憶體百分比 |
+| `SWAP_MB` | 執行結束與開始時 swap 用量的差，MB |
 | `OUT_TOK`、`FINISH` | `completion_tokens` 的範圍、`finish_reason` 分布 |
 
-最後每個併發數印一行重複之間的差異：TTFT p50、TTFT p95、decode p50 與吞吐量各印出中位數、最小到最大，以及 `(最大 − 最小) ÷ 中位數` 的百分比。兩個併發數的差距小於這個範圍時，不能判定差距來自併發數。
+最後每個併發數印一行重複之間的差異：TTFT p50、TTFT p95、decode p50 與吞吐量各印出中位數、最小到最大，以及 `(最大 − 最小) ÷ 中位數` 的百分比，另外印出最低的可用記憶體百分比與最大的 swap 增加量。兩個併發數的差距小於這個範圍時，不能判定差距來自併發數。
 
 ### 停止
 
