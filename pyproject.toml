@@ -1,0 +1,17 @@
+[project]
+name = "onprem-llm-evals"
+version = "0.1.0"
+description = "Test bench for on-prem LLM inference, RAG retrieval, and agents."
+readme = "README.md"
+requires-python = "==3.12.*"
+dependencies = ["httpx>=0.28"]
+
+[project.scripts]
+chat = "onprem_llm_evals.chat:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

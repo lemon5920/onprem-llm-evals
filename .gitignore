@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+
+# Inference engine environments, created by scripts/install-vllm-metal.sh
+.engines/
+
+# Model weights, downloaded corpora, run logs
+models/
+*.safetensors
+*.gguf
+*.log
+
+.env
