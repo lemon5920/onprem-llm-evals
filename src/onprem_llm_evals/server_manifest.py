@@ -27,6 +27,12 @@ class EngineSpec:
     engine: str
     backend: str
     packages: tuple[str, ...]
+    # The launch flag whose value the engine reports as `max_model_len` in
+    # GET /v1/models.
+    max_len_flag: str
+    # Environment variables with these prefixes select the engine's runtime,
+    # so the manifest records them next to argv.
+    env_prefixes: tuple[str, ...]
 
 
 # Keyed by the serve script that launches the engine. The first package is the
@@ -36,6 +42,15 @@ ENGINES = {
         engine="vllm",
         backend="mlx",
         packages=("vllm", "vllm-metal", "mlx", "mlx-lm", "torch", "transformers"),
+        max_len_flag="--max-model-len",
+        env_prefixes=("VLLM_METAL_",),
+    ),
+    "sglang": EngineSpec(
+        engine="sglang",
+        backend="mlx",
+        packages=("sglang", "mlx", "mlx-lm", "torch", "transformers"),
+        max_len_flag="--context-length",
+        env_prefixes=("SGLANG_USE_MLX", "SGLANG_MLX_"),
     ),
 }
 
@@ -50,9 +65,17 @@ def build(engine_key: str, model: str, argv: list[str]) -> dict[str, Any]:
         "backend": {"name": spec.backend, "version": packages.get(spec.backend)},
         "packages": packages,
         "model": {"id": model, "snapshot": _model_snapshot(model, argv)},
-        "launch": {"argv": argv},
+        "launch": {"argv": argv, "env": _runtime_env(spec.env_prefixes)},
         "hardware": describe_hardware(),
         "os": describe_os(),
+    }
+
+
+def _runtime_env(prefixes: tuple[str, ...]) -> dict[str, str]:
+    return {
+        name: value
+        for name, value in sorted(os.environ.items())
+        if name.startswith(prefixes)
     }
 
 
@@ -100,14 +123,23 @@ def load(
         raise ManifestRejected(
             f"manifest model {model_id!r} is not served; endpoint serves {sorted(served)}"
         )
-    manifest_len = flag_value(argv, "--max-model-len")
+    engine = manifest.get("engine", {}).get("name")
+    spec = engine_spec(engine)
+    if spec is None:
+        raise ManifestRejected(f"manifest engine {engine!r} is not a known engine")
+    manifest_len = flag_value(argv, spec.max_len_flag)
     served_len = served[model_id].get("max_model_len")
     if manifest_len is not None and served_len is not None and int(manifest_len) != served_len:
         raise ManifestRejected(
-            f"manifest --max-model-len {manifest_len} does not match "
+            f"manifest {spec.max_len_flag} {manifest_len} does not match "
             f"endpoint max_model_len {served_len}"
         )
     return manifest
+
+
+def engine_spec(engine: str | None) -> EngineSpec | None:
+    """The spec whose engine name a manifest records in `engine.name`."""
+    return next((spec for spec in ENGINES.values() if spec.engine == engine), None)
 
 
 def flag_value(argv: list[str], flag: str) -> str | None:

@@ -4,7 +4,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from onprem_llm_evals import chat, runs
+from onprem_llm_evals import chat, runs, server_manifest
 
 MODEL = "org/model-4bit"
 PORT = 8000
@@ -203,6 +203,61 @@ def test_stale_manifest_is_rejected_with_reason(workspace, capsys, flags, transp
 
     assert reason in capsys.readouterr().err
     assert reason in record["environment"]["server"]["manifest"]["unknown"]
+
+
+SGLANG_MANIFEST = {
+    **MANIFEST,
+    "engine": {"name": "sglang", "version": "0.5.24"},
+    "packages": {"sglang": "0.5.24"},
+    "launch": {
+        "argv": [
+            "python", "-m", "sglang.launch_server", "--model-path", MODEL,
+            "--port", str(PORT), "--context-length", "8192",
+        ],
+        "env": {"SGLANG_USE_MLX": "1"},
+    },
+}
+
+
+def test_sglang_manifest_checks_context_length_against_max_model_len(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(SGLANG_MANIFEST))
+    served = [{"id": MODEL, "max_model_len": 8192}]
+
+    assert server_manifest.load(path, port=PORT, served_models=served) == SGLANG_MANIFEST
+    with pytest.raises(server_manifest.ManifestRejected, match="--context-length 8192 does not match endpoint max_model_len 32768"):
+        server_manifest.load(path, port=PORT, served_models=[{"id": MODEL, "max_model_len": 32768}])
+
+
+def test_vllm_manifest_ignores_sglang_length_flag(tmp_path):
+    manifest = json.loads(json.dumps(MANIFEST))
+    manifest["launch"]["argv"] += ["--context-length", "4096"]
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest))
+
+    loaded = server_manifest.load(path, port=PORT, served_models=[{"id": MODEL, "max_model_len": 8192}])
+
+    assert loaded == manifest
+
+
+def test_manifest_of_unknown_engine_is_rejected(tmp_path):
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({**MANIFEST, "engine": {"name": "other", "version": "1"}}))
+
+    with pytest.raises(server_manifest.ManifestRejected, match="engine 'other' is not a known engine"):
+        server_manifest.load(path, port=PORT, served_models=[{"id": MODEL, "max_model_len": 8192}])
+
+
+def test_build_records_runtime_environment_variables(monkeypatch):
+    monkeypatch.setenv("SGLANG_USE_MLX", "1")
+    monkeypatch.setenv("SGLANG_MLX_FUSE_SWIGLU", "0")
+    monkeypatch.setenv("SGLANG_API_KEY", "secret")
+
+    manifest = server_manifest.build("sglang", MODEL, ["python", "-m", "sglang.launch_server"])
+
+    assert manifest["launch"]["env"] == {"SGLANG_MLX_FUSE_SWIGLU": "0", "SGLANG_USE_MLX": "1"}
+    assert manifest["engine"]["name"] == "sglang"
+    assert manifest["backend"]["name"] == "mlx"
 
 
 def test_diff_lists_only_the_changed_request_parameter(workspace, capsys):
