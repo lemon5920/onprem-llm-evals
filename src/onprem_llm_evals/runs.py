@@ -1,4 +1,4 @@
-"""List recorded runs and compare the settings of two runs."""
+"""List recorded runs, compare the settings of two runs, and compare two sweeps."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from onprem_llm_evals import compare
 from onprem_llm_evals.run_record import DEFAULT_RUNS_DIR, RUN_FILE, read_run
 
 COMPARED_SECTIONS = ("environment", "workload")
@@ -75,7 +76,7 @@ def _fold_under_unknown(leaves: dict[str, Any], other: dict[str, Any]) -> None:
             leaves[path] = KnownBlock(len(below))
 
 
-def _show(value: Any) -> str:
+def show_value(value: Any) -> str:
     if value is MISSING:
         return "<missing>"
     if isinstance(value, KnownBlock):
@@ -117,7 +118,7 @@ def diff_runs(runs_dir: Path, a: str, b: str) -> int:
         return 0
     print(f"{len(found)} field(s) differ between {a} and {b}:")
     for path, left, right in found:
-        print(f"{path}: {_show(left)} -> {_show(right)}")
+        print(f"{path}: {show_value(left)} -> {show_value(right)}")
     return 1
 
 
@@ -132,13 +133,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     diff.add_argument("run_a")
     diff.add_argument("run_b")
+    sweeps = commands.add_parser(
+        "compare",
+        help="show two sweeps' metrics per concurrency level side by side, "
+        "then the run record fields that differ",
+    )
+    sweeps.add_argument("sweep_a")
+    sweeps.add_argument("sweep_b")
     args = parser.parse_args(argv)
 
     try:
         if args.command == "list":
             return list_runs(args.runs_dir)
+        if args.command == "compare":
+            for line in compare.compare(args.runs_dir, args.sweep_a, args.sweep_b):
+                print(line)
+            return 0
         return diff_runs(args.runs_dir, args.run_a, args.run_b)
-    except FileNotFoundError as error:
+    except (FileNotFoundError, compare.SweepNotFound) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
