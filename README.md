@@ -45,8 +45,8 @@
 
 | 元件 | 職責 | 狀態 |
 | --- | --- | --- |
-| 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 進行中：M1 Pro 上的 vLLM-Metal 可用，SGLang 與 CUDA 未開始 |
-| run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出與比對；伺服器硬體偵測只支援 macOS |
+| 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 進行中：M1 Pro 上的 vLLM-Metal 與 SGLang（MLX runtime）可用，CUDA 未開始 |
+| run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測只支援 macOS |
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 未開始 |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 未開始 |
@@ -62,11 +62,14 @@
 ```bash
 uv sync
 scripts/install-vllm-metal.sh
+scripts/install-sglang.sh
 ```
 
 `uv sync` 在 `.venv` 建立 client 的環境（Python 3.12），執行期相依只有 `httpx`。
 
 `install-vllm-metal.sh` 把引擎裝進 repo 內的 `.engines/vllm-metal`，與 client 的環境分開。vLLM-Metal、vLLM 與 Torch 的版本寫死在腳本裡，其餘相依以腳本中的日期為準解析。每次執行都會重建這個環境，重跑得到同樣的結果。腳本不使用 Homebrew，也不改動全域的 Python 或 shell 設定。
+
+`install-sglang.sh` 依 SGLang 的 [Apple Metal 文件](https://docs.sglang.io/docs/hardware-platforms/apple_metal)從原始碼安裝：原始碼 clone 在 `.engines/sglang-src`，固定在腳本寫死的 commit（2026-11-26 的 `main`），換上 `python/pyproject_other.toml` 後以 editable 模式安裝 `all_mps` extra 到 `.engines/sglang`（Python 3.12）。`mlx` 與 `mlx-lm` 指定為與 `.engines/vllm-metal` 相同的版本，兩個引擎的 MLX runtime 一致；Torch 與 transformers 依 SGLang 的要求（`torch==2.13.0`、`transformers==5.19.0`），與 vLLM-Metal 環境不同。其餘相依以腳本中的日期為準解析。每次執行都會把 clone 重設到該 commit 並重建環境。腳本不建置 SGLang 選用的 sgl-kernel Metal kernel，也不建置只供部分多模態模型使用的 Rust 擴充，所以不需要 Xcode 或 Rust toolchain。
 
 ### 啟動
 
@@ -83,6 +86,19 @@ scripts/serve-vllm-metal.sh --port 8001 --max-model-len 4096 -- --gpu-memory-uti
 ```
 
 腳本在啟動引擎前寫出 server manifest，預設位置是 `.server/manifest.json`，可用 `--manifest` 改變。Manifest 記錄 client 無法從 API 得知的事實，由引擎環境內的 Python 寫出，所以套件版本就是實際執行的版本。Server 在另一台機器時，把這個檔案複製到 client 端，以 `chat --server-manifest` 指定。
+
+SGLang 以 MLX runtime 啟動：
+
+```bash
+scripts/serve-sglang.sh
+scripts/serve-sglang.sh --port 8001 --context-length 4096 -- --disable-overlap-schedule
+```
+
+預設模型、host 與 port 與 `serve-vllm-metal.sh` 相同，`--context-length` 預設 8192，與 vLLM 的 `--max-model-len` 相同，所以兩個引擎的 `/v1/models` 回報同樣的 `max_model_len`。腳本設定 `SGLANG_USE_MLX=1`（未設定時 SGLang 改用 `torch.mps`），並依文件加上 `--disable-decode-cuda-graph` 與 `--disable-prefill-cuda-graph`，`--` 之後的參數原樣交給 `python -m sglang.launch_server`。終端機出現 `The server is fired up and ready to roll!` 即可呼叫；`/v1/models` 在 server 自己的暖機請求結束前就會回應，所以以 `/v1/models` 判斷就緒時，先送一個請求再開始量測。在 M1 Pro 上，安裝後第一次啟動約 85 秒，之後約 40 秒。
+
+SGLang 文件說明 overlap scheduling 預設開啟，可用 `--disable-overlap-schedule` 關閉。以下是在這台 M1 Pro 上從啟動 log 觀察到、文件未說明的行為：KV cache pool 依啟動時的可用記憶體自動決定大小，所以每次啟動的 pool 大小不同；prefix cache（radix cache）預設開啟，`unique_prefix` 的 workload 每個請求仍會命中 chat template 的 24 到 26 個 token；併發請求合併成同一批 decode（log 中的 `#running-req` 等於併發數）。
+
+`/v1/models` 的 `max_model_len` 在 vLLM 是 `--max-model-len`，在 SGLang 是 `--context-length`（未指定時取模型 `config.json` 的值）。SGLang 沒有 `GET /version`，所以 run record 的 `environment.server.endpoint.version` 記為未知，引擎版本見 manifest。
 
 確認模型已載入：
 
@@ -119,7 +135,10 @@ uv run chat --stream --prompt "What is unified memory?"
 ```bash
 uv run runs list
 uv run runs diff <run_id_a> <run_id_b>
+uv run runs compare <sweep_id_a> <sweep_id_b>
 ```
+
+`--runs-dir` 要放在子指令之前，例如 `uv run runs --runs-dir X diff a b`。
 
 `runs list` 依時間列出每次執行的 `run_id`、開始時間、模型、引擎與是否串流。`runs diff` 只比對 `environment` 與 `workload`，不比對 `run_id`、時間戳與 `results`，每個不同的欄位印一行路徑與兩邊的值，兩次執行設定相同時印出 `identical`。一邊的整塊欄位是未知時，該塊只印一行。有差異時結束碼為 1。
 
@@ -144,10 +163,11 @@ Server manifest 的欄位：
 | `schema_version`、`started_at` | 格式版本、啟動時間（UTC） |
 | `engine`、`backend`、`packages` | 引擎名稱與版本、運算後端名稱與版本、相關套件的版本 |
 | `model.id`、`model.snapshot` | 模型 id，以及本機 Hugging Face 快取中的 revision、`quantization` 與 `torch_dtype` |
-| `launch.argv` | 完整的啟動指令，執行檔記為 `vllm`，不含本機路徑 |
+| `launch.argv` | 完整的啟動指令，執行檔記為 `vllm` 或 `python`，不含本機路徑 |
+| `launch.env` | 選擇引擎 runtime 的環境變數：vLLM-Metal 的 `VLLM_METAL_*`，SGLang 的 `SGLANG_USE_MLX` 與 `SGLANG_MLX_*` |
 | `hardware`、`os` | Server 所在機器的硬體與作業系統 |
 
-Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 server：`launch.argv` 的 `--port` 必須等於連線的 port，`model.id` 必須出現在 `/v1/models`，`--max-model-len` 必須等於 `/v1/models` 回報的 `max_model_len`。檔案不存在、無法解析或任一項不符時，manifest 記為未知並附上原因，終端機印出警告。
+Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 server：`launch.argv` 的 `--port` 必須等於連線的 port，`model.id` 必須出現在 `/v1/models`，引擎的長度旗標（vLLM 的 `--max-model-len`、SGLang 的 `--context-length`）必須等於 `/v1/models` 回報的 `max_model_len`。`engine.name` 不是已知引擎時也視為不符。檔案不存在、無法解析或任一項不符時，manifest 記為未知並附上原因，終端機印出警告。
 
 `trace.jsonl` 每行是一個 span，欄位是 `trace_id`、`span_id`、`parent_id`、`name`、`start_time`、`end_time`、`start_ns`、`end_ns`、`status`、`attributes` 與 `events`。一個請求是一棵 span 樹：
 
@@ -212,7 +232,7 @@ ignore_eos = true
 text = "..."
 ```
 
-`[sampling]` 中 `temperature` 以外的欄位原樣放進請求內容。`ignore_eos` 是 vLLM 的擴充欄位，讓每個請求都產生剛好 `max_tokens` 個 token。`unique_prefix = true` 時，每個請求的 user message 前面加上一段隨機標籤，兩個請求共用的前綴只剩 chat template，所以 TTFT 量到的是完整的 prefill，而不是 prefix cache 命中。Worker `w` 的第 `k` 個量測請求使用第 `(w × 每個 worker 的請求數 + k) mod prompts 數` 個 prompt。
+`[sampling]` 中 `temperature` 以外的欄位原樣放進請求內容。`ignore_eos` 是 vLLM 與 SGLang 都接受的擴充欄位，讓每個請求都產生剛好 `max_tokens` 個 token。`unique_prefix = true` 時，每個請求的 user message 前面加上一段隨機標籤，兩個請求共用的前綴只剩 chat template，所以 TTFT 量到的是完整的 prefill，而不是 prefix cache 命中。Worker `w` 的第 `k` 個量測請求使用第 `(w × 每個 worker 的請求數 + k) mod prompts 數` 個 prompt。
 
 Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workload.content`（解析後的內容）記錄 workload，以 `workload.load` 記錄負載模式、併發數、每個 worker 的請求數與暖機請求數。
 
@@ -271,6 +291,51 @@ Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workloa
 
 最後每個併發數印一行重複之間的差異：TTFT p50、TTFT p95、decode p50 與吞吐量各印出中位數、最小到最大，以及 `(最大 − 最小) ÷ 中位數` 的百分比，另外印出最低的可用記憶體百分比與最大的 swap 增加量。兩個併發數的差距小於這個範圍時，不能判定差距來自併發數。
 
+#### 比較兩次掃描
+
+```bash
+uv run runs compare <sweep_id_a> <sweep_id_b>
+```
+
+`sweep_id` 是 `sweep` 開頭印出的 `sweep_id`。輸出分三段：
+
+1. 兩邊各一段標頭：引擎與版本、運算後端與版本、模型、啟動指令（含 `launch.env`），取自嵌入的 manifest；以及執行數、失敗請求數與最大的 swap 增加量。
+2. 每個併發數一組列：兩邊各有哪些重複，以及 TTFT p50、TTFT p95、decode p50 與吞吐量的中位數與最小到最大，最後一欄是 B 的中位數除以 A 的中位數。只有一邊有的併發數或重複標為 `missing`，不會略過。
+3. 兩次掃描的 run record 差異：把併發數與重複序號相同的兩筆執行配對，以 `runs diff` 的規則比對 `environment` 與 `workload`，每個不同的欄位印一行；只在部分配對中不同的欄位附上 `(k of n pairs)`。看這一段即可確認兩次掃描除了 server 以外是否還有其他差異（workload 雜湊、負載設定、client 環境、電源）。
+
+以下節錄 vLLM-Metal 與 SGLang 各一次預設掃描的比較（M1 Pro，2026-11-26）：
+
+```
+A: sweep 20261126T110221730Z-de7691
+   engine: vllm 0.33.0+cpu  backend: mlx 0.32.4
+   model: mlx-community/Qwen2.5-7B-Instruct-4bit
+   launch: vllm serve mlx-community/Qwen2.5-7B-Instruct-4bit --host 127.0.0.1 --port 8000 --max-model-len 8192
+   runs: 12  failed requests: 0  swap_growth_max: +0 MB
+B: sweep 20261126T111406033Z-2fd6e6
+   engine: sglang 0.5.24.dev2349+g870375452  backend: mlx 0.32.4
+   model: mlx-community/Qwen2.5-7B-Instruct-4bit
+   launch: SGLANG_USE_MLX=1 python -m sglang.launch_server --model-path mlx-community/Qwen2.5-7B-Instruct-4bit --host 127.0.0.1 --port 8000 --context-length 8192 --disable-decode-cuda-graph --disable-prefill-cuda-graph
+   runs: 12  failed requests: 0  swap_growth_max: +2304 MB
+
+Per concurrency level: median over repeats [min-max], B/A = ratio of medians
+CONC  METRIC              A                       B                       B/A
+1     repeats             1,2,3                   1,2,3
+      ttft_p50 (ms)       607.4 [606.9-609.3]     635.0 [631.1-635.1]     1.05
+      ttft_p95 (ms)       616.6 [613.4-618.5]     637.6 [637.5-641.0]     1.03
+      decode_p50 (tok/s)  35.6 [35.6-35.6]        38.9 [38.6-39.0]        1.09
+      throughput (tok/s)  30.7 [30.6-30.7]        33.1 [32.6-33.1]        1.08
+...
+
+Run record differences (environment and workload, runs paired by concurrency and repeat)
+24 field(s) differ across 12 run pairs:
+environment.server.endpoint.models[0].owned_by: "vllm" -> "sglang"
+environment.server.endpoint.version: "0.33.0" -> {"unknown": "GET /version failed: ..."}
+environment.server.manifest.engine.name: "vllm" -> "sglang"
+...
+```
+
+路徑依字串排序，所以 `argv[10]` 排在 `argv[1]` 之前。
+
 ### 停止
 
 在執行 server 的終端機按 Control-C。Server 若在背景執行，送出同樣的 SIGINT 給監聽 port 的程序，再確認 port 已釋放：
@@ -280,7 +345,7 @@ kill -INT $(lsof -nP -tiTCP:8000 -sTCP:LISTEN)
 lsof -nP -iTCP:8000 -sTCP:LISTEN || echo "port 8000 free"
 ```
 
-API server 收到 SIGINT 後會一併結束 EngineCore 子程序。
+vLLM 的 API server 收到 SIGINT 後會一併結束 EngineCore 子程序；SGLang 的 server 也會一併結束 scheduler 與 detokenizer 子程序。
 
 ### 測試
 
@@ -288,6 +353,6 @@ API server 收到 SIGINT 後會一併結束 EngineCore 子程序。
 uv run pytest
 ```
 
-單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、`runs list` 與 `runs diff` 的輸出、workload 解析，以及指標與百分位數的算法，不需要啟動 server。
+單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析，以及指標與百分位數的算法，不需要啟動 server。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
