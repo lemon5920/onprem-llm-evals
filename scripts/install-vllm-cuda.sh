@@ -31,11 +31,13 @@ uv venv "$ENGINE_ENV" --clear --python 3.12 --seed
 echo "=== Installing vLLM $VLLM_VERSION"
 uv pip install --python "$PY" --exclude-newer "$EXCLUDE_NEWER" "vllm==$VLLM_VERSION"
 
+"$REPO_ROOT/scripts/install-flashinfer-kernels.sh" "$ENGINE_ENV"
+
 echo "=== Installed"
 "$PY" -I -c '
 from importlib.metadata import version
 import torch
-for name in ("vllm", "torch", "flashinfer-python", "transformers"):
+for name in ("vllm", "torch", "flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache", "transformers"):
     print(f"{name}=={version(name)}")
 print(f"torch.version.cuda={torch.version.cuda}  cuda_available={torch.cuda.is_available()}")
 '

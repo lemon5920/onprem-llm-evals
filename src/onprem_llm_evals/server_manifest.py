@@ -90,14 +90,20 @@ ENGINES = {
     "vllm-cuda": EngineSpec(
         engine="vllm",
         backend=CUDA,
-        packages=("vllm", "torch", "flashinfer-python", "transformers"),
+        packages=(
+            "vllm", "torch", "flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache",
+            "transformers",
+        ),
         max_len_flag="--max-model-len",
         env_prefixes=("CUDA_VISIBLE_DEVICES", "VLLM_ATTENTION_BACKEND"),
     ),
     "sglang-cuda": EngineSpec(
         engine="sglang",
         backend=CUDA,
-        packages=("sglang", "sglang-kernel", "torch", "flashinfer-python", "transformers"),
+        packages=(
+            "sglang", "sglang-kernel", "torch", "flashinfer-python", "flashinfer-cubin",
+            "flashinfer-jit-cache", "transformers",
+        ),
         max_len_flag="--context-length",
         env_prefixes=("CUDA_VISIBLE_DEVICES", "SGLANG_ATTENTION_BACKEND"),
     ),

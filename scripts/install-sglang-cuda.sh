@@ -47,11 +47,13 @@ echo "=== Installing SGLang"
 SGLANG_BUILD_RUST_EXTS=none uv pip install --python "$PY" --exclude-newer "$EXCLUDE_NEWER" \
   -e "$SOURCE_DIR/python"
 
+"$REPO_ROOT/scripts/install-flashinfer-kernels.sh" "$ENGINE_ENV"
+
 echo "=== Installed"
 "$PY" -I -c '
 from importlib.metadata import version
 import torch
-for name in ("sglang", "sglang-kernel", "torch", "flashinfer-python", "transformers"):
+for name in ("sglang", "sglang-kernel", "torch", "flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache", "transformers"):
     print(f"{name}=={version(name)}")
 print(f"torch.version.cuda={torch.version.cuda}  cuda_available={torch.cuda.is_available()}")
 '
