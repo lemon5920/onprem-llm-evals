@@ -42,7 +42,8 @@ probe_dir="$(mktemp -d)"
 printf '#include <vector>\nint main() { return std::vector<int>{0}[0]; }\n' >"$probe_dir/probe.cu"
 if ! "$NVCC" -std=c++20 "$probe_dir/probe.cu" -o "$probe_dir/probe" >"$probe_dir/log" 2>&1; then
   cat "$probe_dir/log" >&2
-  echo "error: $NVCC cannot compile C++; install the CUDA toolkit and the g++ that matches gcc ($(gcc -dumpversion 2>/dev/null || echo 'gcc missing')), e.g. sudo apt-get install g++-12" >&2
+  gcc_major="$(gcc -dumpversion 2>/dev/null | cut -d. -f1)"
+  echo "error: $NVCC cannot compile C++; install the CUDA toolkit and the g++ matching gcc, e.g. sudo apt-get install g++-${gcc_major:-<gcc version>}" >&2
   rm -rf "$probe_dir"; exit 1
 fi
 rm -rf "$probe_dir"
