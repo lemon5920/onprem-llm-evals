@@ -4,10 +4,12 @@ Standard library only: the serve script runs this module with the engine's
 Python, which does not have the client's dependencies.
 """
 
+import os
 import platform
 import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 
@@ -16,8 +18,14 @@ def unknown(reason: str) -> dict[str, str]:
 
 
 def describe_hardware() -> dict[str, Any]:
-    if sys.platform != "darwin":
-        return unknown(f"hardware probe not implemented for {sys.platform}")
+    if sys.platform == "darwin":
+        return _mac_hardware()
+    if sys.platform == "linux":
+        return _linux_hardware()
+    return unknown(f"hardware probe not implemented for {sys.platform}")
+
+
+def _mac_hardware() -> dict[str, Any]:
     memory = _sysctl("hw.memsize")
     performance_cores = _sysctl("hw.perflevel0.physicalcpu")
     efficiency_cores = _sysctl("hw.perflevel1.physicalcpu")
@@ -29,6 +37,78 @@ def describe_hardware() -> dict[str, Any]:
         "gpu_cores": _apple_gpu_cores(),
         "memory_bytes": int(memory) if memory else None,
     }
+
+
+def _linux_hardware() -> dict[str, Any]:
+    return {
+        "cpu": _proc_field("/proc/cpuinfo", "model name"),
+        "cpu_count": os.cpu_count(),
+        "memory_bytes": _meminfo_bytes("MemTotal"),
+        "nvidia": describe_nvidia(),
+    }
+
+
+def describe_nvidia() -> dict[str, Any]:
+    """GPUs, driver, and the newest CUDA version the driver supports."""
+    gpus = _run(
+        ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]
+    )
+    details = _run(["nvidia-smi", "-q"])
+    if gpus is None or details is None:
+        return unknown("nvidia-smi not found or failed")
+    return parse_nvidia_smi(gpus, details)
+
+
+def parse_nvidia_smi(gpus_csv: str, details: str) -> dict[str, Any]:
+    """Parse `nvidia-smi --query-gpu=name,memory.total` CSV and `nvidia-smi -q`."""
+    fields = dict(
+        (key.strip(), value.strip())
+        for key, _, value in (line.partition(":") for line in details.splitlines())
+        if key.strip() in {"Driver Version", "CUDA Version"}
+    )
+    return {
+        "driver_version": fields.get("Driver Version"),
+        "cuda_version": fields.get("CUDA Version"),
+        "gpus": [
+            {"name": name.strip(), "memory_mib": int(memory)}
+            for name, memory in (line.rsplit(",", 1) for line in gpus_csv.splitlines() if line.strip())
+        ],
+    }
+
+
+def describe_accelerator(hardware: dict[str, Any]) -> str:
+    """One line naming what runs the model, for report headers."""
+    if "unknown" in hardware:
+        return f"unknown ({hardware['unknown']})"
+    if "chip" in hardware:
+        memory = _gib(hardware.get("memory_bytes"))
+        return f"{hardware['chip']}, {memory} unified memory"
+    nvidia = hardware.get("nvidia", {})
+    if "gpus" in nvidia and nvidia["gpus"]:
+        gpus = ", ".join(f"{gpu['name']} {gpu['memory_mib']} MiB" for gpu in nvidia["gpus"])
+        return f"{gpus} (driver {nvidia['driver_version']}, CUDA {nvidia['cuda_version']})"
+    return f"{hardware.get('cpu')}, {hardware.get('cpu_count')} CPUs, {_gib(hardware.get('memory_bytes'))}, no NVIDIA GPU"
+
+
+def _gib(value: int | None) -> str:
+    return "? GiB" if value is None else f"{value / 2**30:.0f} GiB"
+
+
+def _proc_field(path: str, name: str) -> str | None:
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        key, _, value = line.partition(":")
+        if key.strip() == name:
+            return value.strip()
+    return None
+
+
+def _meminfo_bytes(name: str) -> int | None:
+    value = _proc_field("/proc/meminfo", name)
+    return int(value.split()[0]) * 1024 if value else None
 
 
 def describe_os() -> dict[str, Any]:
