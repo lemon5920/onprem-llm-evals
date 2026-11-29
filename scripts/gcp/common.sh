@@ -12,7 +12,7 @@ INSTANCE="llm-evals-g2"
 MACHINE_TYPE="g2-standard-8"
 ACCELERATOR="type=nvidia-l4,count=1"
 # Tried in order when a zone has no L4 capacity.
-ZONES=(asia-east1-a asia-east1-b asia-east1-c)
+ZONES=(us-central1-a us-central1-b us-central1-c)
 BOOT_DISK_SIZE="100GB"
 BOOT_DISK_TYPE="pd-balanced"
 # Deep Learning VM with the NVIDIA 580 driver and CUDA 12.9, pinned to one

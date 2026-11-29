@@ -13,9 +13,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 DEFAULT_LOG = Path(".gcp/usage.tsv")
-# On-demand prices in asia-east1, read from cloud.google.com/compute/all-pricing
-# on 2026-11-29. The g2-standard-8 price includes its one L4 GPU.
-MACHINE_USD_PER_HOUR = 0.988411576
+# On-demand prices in us-central1 (Iowa), the region in scripts/gcp/common.sh,
+# read from cloud.google.com/compute/all-pricing on 2026-11-29. The
+# g2-standard-8 price includes its one L4 GPU.
+MACHINE_USD_PER_HOUR = 0.853624312
 DISK_USD_PER_GIB_HOUR = 0.000136986
 # scripts/gcp/common.sh BOOT_DISK_SIZE.
 DISK_GIB = 100
