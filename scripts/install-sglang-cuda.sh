@@ -27,6 +27,25 @@ if ! nvidia-smi >/dev/null; then
   echo "error: nvidia-smi failed; the NVIDIA driver is not working" >&2
   exit 1
 fi
+# SGLang compiles some kernels at startup with the system CUDA toolkit's nvcc,
+# which hands host code to the C++ compiler matching gcc. Check that the pair
+# works now rather than when the server starts.
+# Same lookup order as SGLang: CUDA_HOME or CUDA_PATH, nvcc on PATH, /usr/local/cuda.
+if [[ -n "${CUDA_HOME:-${CUDA_PATH:-}}" ]]; then
+  NVCC="${CUDA_HOME:-$CUDA_PATH}/bin/nvcc"
+elif command -v nvcc >/dev/null; then
+  NVCC="$(command -v nvcc)"
+else
+  NVCC="/usr/local/cuda/bin/nvcc"
+fi
+probe_dir="$(mktemp -d)"
+printf '#include <vector>\nint main() { return std::vector<int>{0}[0]; }\n' >"$probe_dir/probe.cu"
+if ! "$NVCC" -std=c++20 "$probe_dir/probe.cu" -o "$probe_dir/probe" >"$probe_dir/log" 2>&1; then
+  cat "$probe_dir/log" >&2
+  echo "error: $NVCC cannot compile C++; install the CUDA toolkit and the g++ that matches gcc ($(gcc -dumpversion 2>/dev/null || echo 'gcc missing')), e.g. sudo apt-get install g++-12" >&2
+  rm -rf "$probe_dir"; exit 1
+fi
+rm -rf "$probe_dir"
 
 echo "=== Checking out SGLang $SGLANG_COMMIT in $SOURCE_DIR"
 if [[ ! -d "$SOURCE_DIR/.git" ]]; then
