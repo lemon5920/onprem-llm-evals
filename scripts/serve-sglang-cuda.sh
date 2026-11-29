@@ -45,5 +45,10 @@ args=(-m sglang.launch_server --model-path "$MODEL" --host "$HOST" --port "$PORT
 PYTHONPATH="$REPO_ROOT/src" "$PY" -m onprem_llm_evals.server_manifest \
   --engine sglang-cuda --model "$MODEL" --out "$MANIFEST" -- python "${args[@]}"
 
+# SGLang compiles some kernels (e.g. RoPE) at startup with ninja, which comes
+# with the environment, and the nvcc of the system CUDA toolkit (CUDA_HOME,
+# else nvcc on PATH, else /usr/local/cuda).
+export PATH="$REPO_ROOT/.engines/sglang-cuda/bin:$PATH"
+
 echo "+ $PY ${args[*]}" >&2
 exec "$PY" "${args[@]}"
