@@ -260,6 +260,42 @@ def test_build_records_runtime_environment_variables(monkeypatch):
     assert manifest["backend"]["name"] == "mlx"
 
 
+def test_cuda_build_records_cuda_backend_and_no_api_keys(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("VLLM_API_KEY", "secret")
+    monkeypatch.setenv("SGLANG_API_KEY", "secret")
+    monkeypatch.setattr(server_manifest, "_torch_cuda_version", lambda: "13.0")
+
+    for key in ("vllm-cuda", "sglang-cuda"):
+        manifest = server_manifest.build(key, MODEL, ["python", "--port", "8000"])
+
+        assert manifest["launch"]["env"] == {"CUDA_VISIBLE_DEVICES": "0"}
+    assert manifest["engine"]["name"] == "sglang"
+    assert manifest["backend"] == {"name": "cuda", "version": "13.0"}
+
+
+def test_cuda_version_is_read_from_torch_version_file():
+    text = "__version__ = '2.14.0+cu130'\ncuda: Optional[str] = '13.0'\nhip: Optional[str] = None\n"
+
+    assert server_manifest.parse_torch_cuda_version(text) == "13.0"
+    assert server_manifest.parse_torch_cuda_version("cuda: Optional[str] = None\n") is None
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "label"),
+    [
+        ({"revision": "r", "quantization": None, "torch_dtype": "bfloat16"}, "unquantized, config dtype bfloat16"),
+        (
+            {"revision": "r", "quantization": {"bits": 4, "group_size": 128, "quant_method": "awq"}, "torch_dtype": "float16"},
+            "awq 4-bit (group size 128), config dtype float16",
+        ),
+        ({"unknown": "not in cache"}, "unknown (not in cache)"),
+    ],
+)
+def test_weights_are_described_by_quantization_and_dtype(snapshot, label):
+    assert server_manifest.describe_weights(snapshot) == label
+
+
 def test_diff_lists_only_the_changed_request_parameter(workspace, capsys):
     _, _, a = run_chat(workspace, "--max-tokens", "64")
     _, _, b = run_chat(workspace, "--max-tokens", "128")

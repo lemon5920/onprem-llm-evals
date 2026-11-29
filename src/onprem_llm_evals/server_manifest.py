@@ -10,7 +10,9 @@ import argparse
 import importlib.metadata
 import json
 import os
+import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,34 +25,81 @@ DEFAULT_PATH = Path(".server/manifest.json")
 
 
 @dataclass(frozen=True)
+class Backend:
+    """The runtime that executes the model's kernels."""
+
+    name: str
+    # Reads the backend's version from the engine's environment.
+    version: Callable[[], str | None]
+
+
+def _torch_cuda_version() -> str | None:
+    """The CUDA runtime Torch was built against (`torch.version.cuda`).
+
+    Read from torch/version.py instead of importing Torch, which would take
+    seconds and initialize CUDA before the engine does.
+    """
+    try:
+        path = importlib.metadata.distribution("torch").locate_file("torch/version.py")
+        text = Path(str(path)).read_text()
+    except (importlib.metadata.PackageNotFoundError, OSError):
+        return None
+    return parse_torch_cuda_version(text)
+
+
+def parse_torch_cuda_version(version_py: str) -> str | None:
+    match = re.search(r"^cuda\b[^=\n]*=\s*['\"]([^'\"]+)['\"]", version_py, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+MLX = Backend("mlx", lambda: _package_version("mlx"))
+CUDA = Backend("cuda", lambda: _torch_cuda_version())
+
+
+@dataclass(frozen=True)
 class EngineSpec:
     engine: str
-    backend: str
+    backend: Backend
     packages: tuple[str, ...]
     # The launch flag whose value the engine reports as `max_model_len` in
     # GET /v1/models.
     max_len_flag: str
     # Environment variables with these prefixes select the engine's runtime,
-    # so the manifest records them next to argv.
+    # so the manifest records them next to argv. Kept narrow so that no API
+    # key variable (VLLM_API_KEY, SGLANG_API_KEY) can match.
     env_prefixes: tuple[str, ...]
 
 
 # Keyed by the serve script that launches the engine. The first package is the
-# engine itself; the backend's version is the package of the same name.
+# engine itself.
 ENGINES = {
     "vllm-metal": EngineSpec(
         engine="vllm",
-        backend="mlx",
+        backend=MLX,
         packages=("vllm", "vllm-metal", "mlx", "mlx-lm", "torch", "transformers"),
         max_len_flag="--max-model-len",
         env_prefixes=("VLLM_METAL_",),
     ),
     "sglang": EngineSpec(
         engine="sglang",
-        backend="mlx",
+        backend=MLX,
         packages=("sglang", "mlx", "mlx-lm", "torch", "transformers"),
         max_len_flag="--context-length",
         env_prefixes=("SGLANG_USE_MLX", "SGLANG_MLX_"),
+    ),
+    "vllm-cuda": EngineSpec(
+        engine="vllm",
+        backend=CUDA,
+        packages=("vllm", "torch", "flashinfer-python", "transformers"),
+        max_len_flag="--max-model-len",
+        env_prefixes=("CUDA_VISIBLE_DEVICES", "VLLM_ATTENTION_BACKEND"),
+    ),
+    "sglang-cuda": EngineSpec(
+        engine="sglang",
+        backend=CUDA,
+        packages=("sglang", "sglang-kernel", "torch", "flashinfer-python", "transformers"),
+        max_len_flag="--context-length",
+        env_prefixes=("CUDA_VISIBLE_DEVICES", "SGLANG_ATTENTION_BACKEND"),
     ),
 }
 
@@ -62,7 +111,7 @@ def build(engine_key: str, model: str, argv: list[str]) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "started_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
         "engine": {"name": spec.engine, "version": packages[spec.engine]},
-        "backend": {"name": spec.backend, "version": packages.get(spec.backend)},
+        "backend": {"name": spec.backend.name, "version": spec.backend.version()},
         "packages": packages,
         "model": {"id": model, "snapshot": _model_snapshot(model, argv)},
         "launch": {"argv": argv, "env": _runtime_env(spec.env_prefixes)},
@@ -191,8 +240,26 @@ def _read_config(path: Path, *, revision: str | None) -> dict[str, Any]:
     return {
         "revision": revision,
         "quantization": config.get("quantization") or config.get("quantization_config"),
-        "torch_dtype": config.get("torch_dtype"),
+        "torch_dtype": config.get("torch_dtype") or config.get("dtype"),
     }
+
+
+def describe_weights(snapshot: dict[str, Any]) -> str:
+    """One line naming the weights' quantization and stored dtype, for report headers.
+
+    MLX checkpoints record `quantization` without a method; Hugging Face
+    quantized checkpoints record `quantization_config.quant_method`.
+    """
+    if "unknown" in snapshot:
+        return f"unknown ({snapshot['unknown']})"
+    quantization = snapshot.get("quantization")
+    dtype = snapshot.get("torch_dtype")
+    if not quantization:
+        return f"unquantized, config dtype {dtype}"
+    method = quantization.get("quant_method", "mlx")
+    bits = quantization.get("bits")
+    group = quantization.get("group_size")
+    return f"{method} {bits}-bit (group size {group}), config dtype {dtype}"
 
 
 def _hf_hub_cache() -> Path:
