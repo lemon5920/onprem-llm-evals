@@ -10,6 +10,7 @@ if [[ -z "$zone" ]]; then
   echo "error: $INSTANCE does not exist; run scripts/gcp/create.sh" >&2
   exit 1
 fi
+log_pending_stop "$zone"
 gc compute instances start "$INSTANCE" --zone="$zone"
 log_event start "$zone" "$(instance_field "$zone" lastStartTimestamp)"
 gc compute instances list --filter="name=($INSTANCE)"

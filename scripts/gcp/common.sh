@@ -52,3 +52,14 @@ log_event() {
   printf '%s\t%s\t%s\t%s\n' "$utc" "$event" "$INSTANCE" "$zone" >>"$USAGE_LOG"
   echo "logged: $utc $event" >&2
 }
+
+# Log the last stop if the VM is stopped but the stop may not be logged: the
+# max-run-duration limit stops it without stop.sh. Run before a start or a
+# delete, so the stopped time is never counted as running. log_event skips a
+# stop that stop.sh already logged.
+log_pending_stop() {
+  local zone="$1" stopped_at
+  [[ "$(instance_field "$zone" status)" == "TERMINATED" ]] || return 0
+  stopped_at="$(instance_field "$zone" lastStopTimestamp)"
+  [[ -z "$stopped_at" ]] || log_event stop "$zone" "$stopped_at"
+}
