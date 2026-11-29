@@ -15,4 +15,7 @@ models/
 runs/
 .server/
 
+# GCP VM start and stop log, written by scripts/gcp/*.sh
+.gcp/
+
 .env
