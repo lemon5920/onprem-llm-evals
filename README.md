@@ -45,8 +45,8 @@
 
 | 元件 | 職責 | 狀態 |
 | --- | --- | --- |
-| 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 進行中：M1 Pro 上的 vLLM-Metal 與 SGLang（MLX runtime）可用，CUDA 未開始 |
-| run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測只支援 macOS |
+| 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 可用：M1 Pro 上的 vLLM-Metal 與 SGLang（MLX runtime），以及 GCP G2（L4）上的 vLLM 與 SGLang（CUDA） |
+| run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測支援 macOS 與 Linux（含 NVIDIA GPU） |
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 未開始 |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 未開始 |
@@ -154,18 +154,18 @@ uv run runs compare <sweep_id_a> <sweep_id_b>
 | `workload.prompt` | `chat` 的 prompt 來源與內容，來源只有 `inline`（`--prompt`） |
 | `results.requests[]` | 每個請求的 `trace_id`、`error`、`finish_reason`、prompt 與 completion token 數、串流時的 chunk 數 |
 
-查不到的值不填預設值。整塊查不到時記為 `{"unknown": "<原因>"}`，例如非 macOS 的硬體、無法連線時的 endpoint，或不可用的 manifest。紀錄不含主機名稱、使用者名稱、client 連線的 IP 與憑證。
+查不到的值不填預設值。整塊查不到時記為 `{"unknown": "<原因>"}`，例如不是 macOS 或 Linux 的硬體、無法連線時的 endpoint，或不可用的 manifest。紀錄不含主機名稱、使用者名稱、client 連線的 IP 與憑證。
 
 Server manifest 的欄位：
 
 | 欄位 | 內容 |
 | --- | --- |
 | `schema_version`、`started_at` | 格式版本、啟動時間（UTC） |
-| `engine`、`backend`、`packages` | 引擎名稱與版本、運算後端名稱與版本、相關套件的版本 |
+| `engine`、`backend`、`packages` | 引擎名稱與版本、運算後端名稱與版本（`mlx` 與 MLX 版本，或 `cuda` 與 Torch 編譯時的 CUDA 版本）、相關套件的版本 |
 | `model.id`、`model.snapshot` | 模型 id，以及本機 Hugging Face 快取中的 revision、`quantization` 與 `torch_dtype` |
 | `launch.argv` | 完整的啟動指令，執行檔記為 `vllm` 或 `python`，不含本機路徑 |
-| `launch.env` | 選擇引擎 runtime 的環境變數：vLLM-Metal 的 `VLLM_METAL_*`，SGLang 的 `SGLANG_USE_MLX` 與 `SGLANG_MLX_*` |
-| `hardware`、`os` | Server 所在機器的硬體與作業系統 |
+| `launch.env` | 選擇引擎 runtime 的環境變數：vLLM-Metal 的 `VLLM_METAL_*`，SGLang 的 `SGLANG_USE_MLX` 與 `SGLANG_MLX_*`；CUDA 上的 `CUDA_VISIBLE_DEVICES` 與 `VLLM_ATTENTION_BACKEND` 或 `SGLANG_ATTENTION_BACKEND` |
+| `hardware`、`os` | Server 所在機器的硬體與作業系統。macOS 記晶片與統一記憶體；Linux 記 CPU、記憶體，以及 `nvidia-smi` 回報的驅動版本、CUDA 版本、GPU 型號與 VRAM |
 
 Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 server：`launch.argv` 的 `--port` 必須等於連線的 port，`model.id` 必須出現在 `/v1/models`，引擎的長度旗標（vLLM 的 `--max-model-len`、SGLang 的 `--context-length`）必須等於 `/v1/models` 回報的 `max_model_len`。`engine.name` 不是已知引擎時也視為不符。檔案不存在、無法解析或任一項不符時，manifest 記為未知並附上原因，終端機印出警告。
 
@@ -299,7 +299,7 @@ uv run runs compare <sweep_id_a> <sweep_id_b>
 
 `sweep_id` 是 `sweep` 開頭印出的 `sweep_id`。輸出分三段：
 
-1. 兩邊各一段標頭：引擎與版本、運算後端與版本、模型、啟動指令（含 `launch.env`），取自嵌入的 manifest；以及執行數、失敗請求數與最大的 swap 增加量。
+1. 兩邊各一段標頭：server 的硬體（晶片與記憶體，或 GPU 型號、VRAM、驅動與 CUDA 版本）、引擎與版本、運算後端與版本、模型、權重格式（量化方式與位元數，或未量化與 config 的 dtype）、啟動指令（含 `launch.env`），取自嵌入的 manifest；client 所在機器的硬體，取自 run record；以及執行數、失敗請求數與最大的 swap 增加量。舊的 run 沒有記錄的欄位印 `not recorded`。
 2. 每個併發數一組列：兩邊各有哪些重複，以及 TTFT p50、TTFT p95、decode p50 與吞吐量的中位數與最小到最大，最後一欄是 B 的中位數除以 A 的中位數。只有一邊有的併發數或重複標為 `missing`，不會略過。
 3. 兩次掃描的 run record 差異：把併發數與重複序號相同的兩筆執行配對，以 `runs diff` 的規則比對 `environment` 與 `workload`，每個不同的欄位印一行；只在部分配對中不同的欄位附上 `(k of n pairs)`。看這一段即可確認兩次掃描除了 server 以外是否還有其他差異（workload 雜湊、負載設定、client 環境、電源）。
 
@@ -307,14 +307,20 @@ uv run runs compare <sweep_id_a> <sweep_id_b>
 
 ```
 A: sweep 20261126T110221730Z-de7691
+   hardware: Apple M1 Pro, 32 GiB unified memory
    engine: vllm 0.33.0+cpu  backend: mlx 0.32.4
    model: mlx-community/Qwen2.5-7B-Instruct-4bit
+   weights: mlx 4-bit (group size 64), config dtype bfloat16
    launch: vllm serve mlx-community/Qwen2.5-7B-Instruct-4bit --host 127.0.0.1 --port 8000 --max-model-len 8192
+   client: Apple M1 Pro, 32 GiB unified memory
    runs: 12  failed requests: 0  swap_growth_max: +0 MB
 B: sweep 20261126T111406033Z-2fd6e6
+   hardware: Apple M1 Pro, 32 GiB unified memory
    engine: sglang 0.5.24.dev2349+g870375452  backend: mlx 0.32.4
    model: mlx-community/Qwen2.5-7B-Instruct-4bit
+   weights: mlx 4-bit (group size 64), config dtype bfloat16
    launch: SGLANG_USE_MLX=1 python -m sglang.launch_server --model-path mlx-community/Qwen2.5-7B-Instruct-4bit --host 127.0.0.1 --port 8000 --context-length 8192 --disable-decode-cuda-graph --disable-prefill-cuda-graph
+   client: Apple M1 Pro, 32 GiB unified memory
    runs: 12  failed requests: 0  swap_growth_max: +2304 MB
 
 Per concurrency level: median over repeats [min-max], B/A = ratio of medians
@@ -347,12 +353,150 @@ lsof -nP -iTCP:8000 -sTCP:LISTEN || echo "port 8000 free"
 
 vLLM 的 API server 收到 SIGINT 後會一併結束 EngineCore 子程序；SGLang 的 server 也會一併結束 scheduler 與 detokenizer 子程序。
 
+### GCP G2
+
+在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
+
+#### 前置條件
+
+- 已安裝並登入 [gcloud CLI](https://cloud.google.com/sdk/docs/install)，帳號在目標專案有建立 VM 的權限，專案已啟用 Compute Engine API。
+- 專案的 `GPUS_ALL_REGIONS` 與 us-central1 的 `NVIDIA_L4_GPUS` 配額至少 1。
+- VM 需要外部 IP：下載套件與權重要連外，SSH 也經由外部 IP。組織政策 `constraints/compute.vmExternalIpAccess` 禁止外部 IP 時，建立會失敗並印出這條限制，需要先為這台執行個體（`llm-evals-g2`，zone 為下面三個之一）開例外。
+- 專案的防火牆允許 SSH（tcp:22）連入，例如 `default` 網路的 `default-allow-ssh`。腳本不開放其他 port。
+
+專案與帳號只從環境變數讀取，每個 `gcloud` 呼叫都明確帶 `--project` 與 `--account`，不讀 `gcloud config` 的預設值。沒設定時腳本報錯結束，結束碼為 2：
+
+```bash
+export GCP_PROJECT=<project-id>
+export GCP_ACCOUNT=<account-email>
+```
+
+#### VM 的規格
+
+固定在 `scripts/gcp/common.sh`：
+
+| 項目 | 值 |
+| --- | --- |
+| 執行個體名稱 | `llm-evals-g2` |
+| 機型 | `g2-standard-8`（8 vCPU、32 GB 記憶體、1 顆 L4），隨需（非 Spot） |
+| Zone | 依序嘗試 `us-central1-a`、`us-central1-b`、`us-central1-c`（Iowa），只有在缺貨時才換下一個 |
+| 開機磁碟 | 100 GB `pd-balanced` |
+| 映像檔 | Deep Learning VM `common-cu129-ubuntu-2204-nvidia-580-v20261125`（專案 `deeplearning-platform-release`），固定映像檔名稱而不是 family |
+| 執行時間上限 | `--max-run-duration=6h`，到時自動停機（`STOP`，不刪除） |
+| 服務帳號 | 無（`--no-service-account --no-scopes`） |
+| SSH 金鑰 | `block-project-ssh-keys=TRUE`，`gcloud compute ssh` 把金鑰寫進這台執行個體的 metadata，不寫進專案的 metadata |
+
+#### 腳本
+
+```bash
+scripts/gcp/create.sh     # 建立並啟動；已存在時什麼都不做
+scripts/gcp/push.sh       # 把 HEAD 送到 VM 的 ~/onprem-llm-evals，並安裝 uv
+scripts/gcp/ssh.sh        # 互動式 SSH
+scripts/gcp/ssh.sh -- nvidia-smi
+scripts/gcp/ssh.sh --tunnel   # 本機 127.0.0.1:8000 轉到 VM 的 127.0.0.1:8000
+scripts/gcp/pull.sh       # 把 VM 的 runs/ 與 server manifest 拷回本機
+scripts/gcp/stop.sh       # 停機
+scripts/gcp/start.sh      # 再次啟動
+scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都不做
+```
+
+`push.sh` 以 git bundle 經 SSH 傳送 HEAD，VM 不需要 GitHub 憑證，VM 上的 run record 記錄的 commit 與本機相同。未 commit 的修改不會送出。VM 上被忽略的目錄（`.engines`、`runs`、`.server`）保留。
+
+`pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`。
+
+第一次執行 `gcloud compute ssh` 時，`gcloud` 會在本機產生 `~/.ssh/google_compute_engine` 金鑰。
+
+#### 在 VM 上安裝與啟動引擎
+
+```bash
+scripts/gcp/ssh.sh
+cd onprem-llm-evals
+export PATH="$HOME/.local/bin:$PATH"
+sudo apt-get install -y g++-"$(gcc -dumpversion | cut -d. -f1)"
+scripts/install-vllm-cuda.sh
+scripts/install-sglang-cuda.sh
+uv sync
+```
+
+`install-vllm-cuda.sh` 把 PyPI 上的 vLLM 0.33.0（與 Mac 的 vLLM-Metal 同版）裝進 `.engines/vllm-cuda`。`install-sglang-cuda.sh` 從原始碼安裝 SGLang，commit 與 `install-sglang.sh` 相同，但用 `python/pyproject.toml`（CUDA 的相依），裝進 `.engines/sglang-cuda`。兩者都是 Python 3.12，以腳本中的日期解析未固定版本的相依，每次執行都重建環境。兩者固定的 Torch 都是 CUDA 13.0 版，所以 NVIDIA 驅動要支援 CUDA 13.0。
+
+兩個安裝腳本最後都執行 `install-flashinfer-kernels.sh`，從 FlashInfer 的 wheel 索引（`flashinfer.ai/whl`）安裝與 `flashinfer-python` 同版的預先編譯 kernel：`flashinfer-cubin`、`flashinfer-jit-cache`，以及本機 GPU 架構的 jit-cache wheel（L4 是 `sm89`）。這與 `vllm download-kernels` 裝的相同。少了它們，FlashInfer 會在第一次使用時編譯 kernel，vLLM 0.33.0 啟動時會因找不到 `ninja` 而失敗。
+
+SGLang 啟動時另外以系統 CUDA toolkit 的 `nvcc`（`CUDA_HOME`，否則 `PATH` 上的 `nvcc`，否則 `/usr/local/cuda`）與環境內的 `ninja` 編譯部分 kernel（例如 RoPE），所以需要 C++ 編譯器。Deep Learning VM 映像檔只有 `gcc` 沒有 `g++`，上面的 `apt-get` 補上與 `gcc` 同版的 `g++`；`install-sglang-cuda.sh` 開始時先用 `nvcc` 編譯一個小程式，失敗就印出這個指令並結束。映像檔的 CUDA toolkit 是 12.9，而 Torch 是 CUDA 13.0 版；SGLang 的這些 kernel 只連結 CUDA runtime，不連結 Torch。
+
+```bash
+scripts/serve-vllm-cuda.sh
+scripts/serve-vllm-cuda.sh --model Qwen/Qwen2.5-7B-Instruct-AWQ
+scripts/serve-sglang-cuda.sh
+scripts/serve-sglang-cuda.sh --model Qwen/Qwen2.5-7B-Instruct-AWQ
+```
+
+預設模型是 `Qwen/Qwen2.5-7B-Instruct`（bf16），聽 `127.0.0.1:8000`，長度上限 8192，其餘用引擎的預設值。腳本先下載權重，再寫 server manifest，所以 manifest 記得到權重的 revision 與量化格式。一次只啟動一個 server。
+
+Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA 版本；`hardware` 是 CPU、記憶體，以及 `nvidia-smi` 回報的驅動版本、驅動支援的 CUDA 版本、每顆 GPU 的型號與 VRAM（MiB）；`launch.env` 只記 `CUDA_VISIBLE_DEVICES` 與選擇 attention backend 的變數。
+
+#### 量測
+
+在 VM 內量測，排除網路延遲：
+
+```bash
+uv run sweep --model Qwen/Qwen2.5-7B-Instruct
+```
+
+從 Mac 經 SSH 通道量測，取得含網路的數字。VM 在 us-central1，從台灣量測時 TTFT 包含跨太平洋的來回時間，引用這些數字時要一併註明 VM 的區域。先拷回 manifest，再在另一個終端機開通道：
+
+```bash
+scripts/gcp/pull.sh
+scripts/gcp/ssh.sh --tunnel
+uv run sweep --model Qwen/Qwen2.5-7B-Instruct --server-manifest .server/gcp-manifest.json
+```
+
+量完以 `scripts/gcp/pull.sh` 拷回 VM 上的 run，再用 `runs compare` 比較。表頭的 `hardware`、`backend`、`weights` 與 `client` 幾列標明兩邊的硬體、運算後端、權重的量化格式，以及從哪台機器量測。
+
+#### 2026-11-29 的結果
+
+`workloads/explain-128.toml` 的預設掃描，每格是三次重複的中位數。VM 在 us-central1-c（Iowa）；「Mac 經通道」一列從台灣的 M1 Pro 經 SSH 通道量測，TTFT 含跨太平洋的網路往返。六次掃描都沒有失敗的請求，每個請求都輸出 128 個 token，`finish_reason` 都是 `length`。
+
+| 引擎 | 權重 | 量測位置 | sweep | TTFT p50 併發 1 / 8（ms） | decode p50 併發 1 / 8（tok/s） | 吞吐量 併發 1 / 8（tok/s） |
+| --- | --- | --- | --- | --- | --- | --- |
+| vLLM 0.33.0 | bf16 | VM 內 | `4f1f7d` | 81.9 / 371.6 | 17.7 / 17.1 | 17.6 / 130.7 |
+| vLLM 0.33.0 | bf16 | Mac 經通道（VM 在 us-central1） | `7b4b7a` | 339.5 / 513.5 | 17.7 / 17.0 | 17.0 / 128.1 |
+| vLLM 0.33.0 | AWQ 4-bit | VM 內 | `c9c348` | 56.5 / 359.8 | 53.0 / 51.2 | 52.2 / 360.0 |
+| SGLang `870375452` | bf16 | VM 內 | `9759bd` | 92.1 / 363.7 | 17.8 / 17.1 | 17.7 / 131.4 |
+| SGLang `870375452` | bf16 | Mac 經通道（VM 在 us-central1） | `32b15f` | 422.4 / 549.4 | 18.1 / 17.1 | 17.1 / 128.1 |
+| SGLang `870375452` | AWQ 4-bit | VM 內 | `601146` | 60.2 / 355.4 | 53.5 / 51.1 | 52.6 / 357.2 |
+
+同一種權重下兩個引擎的 decode 與吞吐量差距在 1% 以內；AWQ 的 decode 約為 bf16 的 3 倍。Mac（M1 Pro，MLX 4-bit）與 G2 的權重格式不同（MLX 4-bit group 64 對 AWQ 4-bit group 128），比較時要一併說明。在 VM 內量測時，`MEM%` 與 `SWAP_MB` 記為 `unknown`：client 的可用記憶體與 swap 目前只在 macOS 上量。
+
+#### 計費與關機
+
+- VM 在 `RUNNING` 時，機器（含 GPU）與磁碟都計費。2026-11-29 us-central1 隨需價格：`g2-standard-8` 每小時 US$0.853624312，`pd-balanced` 每 GiB 每小時 US$0.000136986（100 GB 約每小時 US$0.0137）。
+- 停機（`TERMINATED`）後機器不計費，**開機磁碟照常計費**，直到刪除。外部 IP 只在執行時配置。
+- 不用時立即停機，並確認狀態是 `TERMINATED`：
+
+```bash
+scripts/gcp/stop.sh
+gcloud compute instances list --project="$GCP_PROJECT" --account="$GCP_ACCOUNT"
+```
+
+- 不再需要時刪除，磁碟費用才會停止。刪除也會移除 VM 上安裝的引擎與下載的權重：
+
+```bash
+scripts/gcp/delete.sh
+```
+
+`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。`stop.sh` 讀的是 GCP 的 `lastStopTimestamp`，所以因執行時間上限自動停機時，再跑一次 `stop.sh` 也會補記。累計時數與估算費用：
+
+```bash
+uv run python -m onprem_llm_evals.gcp_usage
+```
+
 ### 測試
 
 ```bash
 uv run pytest
 ```
 
-單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析，以及指標與百分位數的算法，不需要啟動 server。
+單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
