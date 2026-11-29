@@ -1,6 +1,12 @@
+import os
+import shutil
+import subprocess
 from datetime import datetime
+from pathlib import Path
 
 from onprem_llm_evals import gcp_usage
+
+REPO = Path(__file__).resolve().parent.parent
 
 LOG = (
     "2026-11-29T01:00:00+00:00\tstart\tvm\tus-central1-a\n"
@@ -39,4 +45,59 @@ def test_disk_billing_ends_at_delete():
 
     assert gcp_usage.report(events, NOW)[4] == (
         "disk:    100 GiB x 4.000 h x US$0.000136986/GiB-h = US$0.05"
+    )
+
+
+STUB_GCLOUD = """#!/usr/bin/env bash
+case "$*" in
+  *"value(zone.basename())"*) echo us-central1-c ;;
+  *"value(status)"*) echo TERMINATED ;;
+  *"value(lastStopTimestamp)"*) echo 2026-11-29T11:24:08.123-08:00 ;;
+  *"value(lastStartTimestamp)"*) echo 2026-11-29T18:00:00.000-08:00 ;;
+esac
+"""
+
+
+def test_start_logs_an_unlogged_auto_stop_so_the_stopped_time_is_not_billed(tmp_path):
+    # The VM stopped itself at 19:24 UTC (max run duration) and nobody ran
+    # stop.sh; start.sh at 02:00 must log that stop before its own start.
+    shutil.copytree(REPO / "scripts" / "gcp", tmp_path / "scripts" / "gcp")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gcloud").write_text(STUB_GCLOUD)
+    (bin_dir / "gcloud").chmod(0o755)
+    log = tmp_path / ".gcp" / "usage.tsv"
+    log.parent.mkdir()
+    log.write_text("2026-11-29T13:24:08+00:00\tstart\tllm-evals-g2\tus-central1-c\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GCP_PROJECT": "test-project",
+        "GCP_ACCOUNT": "test-account",
+    }
+
+    subprocess.run(
+        ["bash", str(tmp_path / "scripts" / "gcp" / "start.sh")],
+        env=env, check=True, capture_output=True,
+    )
+
+    lines = gcp_usage.report(
+        gcp_usage.parse(log.read_text()), datetime.fromisoformat("2026-11-30T03:00:00+00:00")
+    )
+    assert lines[1].split() == ["2026-11-29T13:24:08+00:00", "2026-11-29T19:24:08+00:00", "6.000"]
+    assert lines[2].split() == ["2026-11-30T02:00:00+00:00", "still", "running", "1.000"]
+
+
+def test_disk_is_billed_for_each_creation_to_deletion_span():
+    log = LOG + (
+        "2026-11-29T05:00:00+00:00\tdelete\tvm\tus-central1-a\n"
+        "2026-11-29T08:00:00+00:00\tstart\tvm\tus-central1-b\n"
+        "2026-11-29T09:00:00+00:00\tstop\tvm\tus-central1-b\n"
+    )
+
+    lines = gcp_usage.report(gcp_usage.parse(log), NOW)
+
+    # 01:00-05:00 for the first disk, 08:00-11:00 (now) for the second.
+    assert lines[5] == (
+        "disk:    100 GiB x 7.000 h x US$0.000136986/GiB-h = US$0.10 (disk still exists)"
     )

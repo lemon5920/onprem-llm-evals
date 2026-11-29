@@ -485,7 +485,7 @@ gcloud compute instances list --project="$GCP_PROJECT" --account="$GCP_ACCOUNT"
 scripts/gcp/delete.sh
 ```
 
-`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。`stop.sh` 讀的是 GCP 的 `lastStopTimestamp`，所以因執行時間上限自動停機時，再跑一次 `stop.sh` 也會補記。累計時數與估算費用：
+`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。停機時間讀的是 GCP 的 `lastStopTimestamp`。因執行時間上限自動停機時沒有人執行 `stop.sh`，所以 `start.sh` 與 `delete.sh` 在動作前，若 VM 是 `TERMINATED`，會先補記這次停機；再跑一次 `stop.sh` 也會補記。已記過的停機不會重複寫入，停機期間不會算成執行時數。磁碟以每顆開機磁碟從建立（刪除後的第一筆紀錄）到刪除的時數加總計費，最後一顆尚未刪除時算到現在。累計時數與估算費用：
 
 ```bash
 uv run python -m onprem_llm_evals.gcp_usage
