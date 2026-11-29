@@ -2,8 +2,9 @@
 
 Each line of the log is `<UTC time>\t<event>\t<instance>\t<zone>`, where the
 event is `start`, `stop`, or `delete` and the time is the one GCP recorded.
-The machine is billed from each start to the next stop; the boot disk from the
-first start (creation) to deletion, whether the VM runs or not.
+The machine is billed from each start to the next stop. Each boot disk is billed
+from its creation to its deletion, whether the VM runs or not; creation is the
+first event after the previous deletion, the start that create.sh logs.
 """
 
 import argparse
@@ -67,11 +68,21 @@ def running(events: list[Event], now: datetime) -> list[Interval]:
     return intervals
 
 
-def disk(events: list[Event], now: datetime) -> Interval | None:
-    if not events:
-        return None
-    deleted = next((e.at for e in events if e.kind == "delete"), None)
-    return Interval(events[0].at, deleted or now, open=deleted is None)
+def disks(events: list[Event], now: datetime) -> list[Interval]:
+    """Creation-to-deletion spans, one per boot disk. The last runs until now
+    when it has no deletion yet."""
+    spans = []
+    created: datetime | None = None
+    for event in events:
+        if event.kind == "delete":
+            if created is not None:
+                spans.append(Interval(created, event.at, open=False))
+            created = None
+        elif created is None:
+            created = event.at
+    if created is not None:
+        spans.append(Interval(created, now, open=True))
+    return spans
 
 
 def report(events: list[Event], now: datetime) -> list[str]:
@@ -85,12 +96,12 @@ def report(events: list[Event], now: datetime) -> list[str]:
         f"machine: {machine_hours:.3f} h x US${MACHINE_USD_PER_HOUR}/h = "
         f"US${machine_hours * MACHINE_USD_PER_HOUR:.2f}"
     )
-    disk_interval = disk(events, now)
-    disk_hours = disk_interval.hours if disk_interval else 0.0
+    disk_spans = disks(events, now)
+    disk_hours = sum(span.hours for span in disk_spans)
     disk_cost = disk_hours * DISK_GIB * DISK_USD_PER_GIB_HOUR
     lines.append(
         f"disk:    {DISK_GIB} GiB x {disk_hours:.3f} h x US${DISK_USD_PER_GIB_HOUR}/GiB-h = "
-        f"US${disk_cost:.2f}" + (" (disk still exists)" if disk_interval and disk_interval.open else "")
+        f"US${disk_cost:.2f}" + (" (disk still exists)" if disk_spans and disk_spans[-1].open else "")
     )
     lines.append(f"total:   US${machine_hours * MACHINE_USD_PER_HOUR + disk_cost:.2f}")
     if intervals and intervals[-1].open:
