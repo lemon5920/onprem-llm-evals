@@ -15,10 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from onprem_llm_evals import runs
+from onprem_llm_evals.host import describe_accelerator
+from onprem_llm_evals.server_manifest import describe_weights
 from onprem_llm_evals.run_record import RUN_FILE, read_run
 from onprem_llm_evals.sweep import SPREAD_METRICS, swap_growth_mb
 
 MISSING_TEXT = "missing"
+NOT_RECORDED = {"unknown": "not recorded"}
 
 
 class SweepNotFound(Exception):
@@ -42,7 +45,7 @@ def _key(record: dict[str, Any]) -> tuple[int, int]:
 
 
 def describe_server(records: list[dict[str, Any]]) -> list[str]:
-    """Engine, backend, model, and launch command from the embedded manifest."""
+    """Hardware, engine, backend, weights, and launch command from the embedded manifest."""
     manifests = [r["environment"]["server"]["manifest"] for r in records]
     manifest = manifests[0]
     if "unknown" in manifest:
@@ -52,15 +55,22 @@ def describe_server(records: list[dict[str, Any]]) -> list[str]:
     env = " ".join(f"{name}={value}" for name, value in launch.get("env", {}).items())
     command = shlex.join(launch["argv"])
     lines = [
+        f"hardware: {describe_accelerator(manifest.get('hardware', NOT_RECORDED))}",
         f"engine: {engine['name']} {engine['version']}  "
         f"backend: {backend['name']} {backend['version']}",
         f"model: {manifest['model']['id']}",
+        f"weights: {describe_weights(manifest['model'].get('snapshot', NOT_RECORDED))}",
         f"launch: {env + ' ' if env else ''}{command}",
     ]
     distinct = {json.dumps(m, sort_keys=True) for m in manifests}
     if len(distinct) > 1:
         lines.append(f"warning: runs of this sweep embed {len(distinct)} different manifests")
     return lines
+
+
+def _client_hardware(records: list[dict[str, Any]]) -> str:
+    """The machine the sweep measured from: the server's own host, or a remote one."""
+    return describe_accelerator(records[0]["environment"]["client"].get("hardware", NOT_RECORDED))
 
 
 def _stats(values: list[float]) -> tuple[float, float, float] | None:
@@ -166,6 +176,7 @@ def compare(runs_dir: Path, sweep_a: str, sweep_b: str) -> list[str]:
     for name, sweep_id, records in (("A", sweep_a, a), ("B", sweep_b, b)):
         lines.append(f"{name}: sweep {sweep_id}")
         lines += [f"   {line}" for line in describe_server(records)]
+        lines.append(f"   client: {_client_hardware(records)}")
         lines.append(f"   {_observations(records)}")
     lines.append("")
     lines.append("Per concurrency level: median over repeats [min-max], B/A = ratio of medians")

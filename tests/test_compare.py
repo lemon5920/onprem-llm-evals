@@ -6,14 +6,29 @@ import pytest
 from onprem_llm_evals import runs
 
 MODEL = "org/model-4bit"
+MAC = {"chip": "Apple M1 Pro", "memory_bytes": 32 * 2**30}
+L4 = {
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 8,
+    "memory_bytes": 32 * 2**30,
+    "nvidia": {
+        "driver_version": "580.95.05",
+        "cuda_version": "13.0",
+        "gpus": [{"name": "NVIDIA L4", "memory_mib": 23034}],
+    },
+}
 VLLM = {
     "schema_version": 1,
     "started_at": "2026-11-26T00:00:00.000+00:00",
     "engine": {"name": "vllm", "version": "0.33.0+cpu"},
     "backend": {"name": "mlx", "version": "0.32.4"},
     "packages": {"vllm": "0.33.0+cpu", "torch": "2.16.0"},
-    "model": {"id": MODEL},
+    "model": {
+        "id": MODEL,
+        "snapshot": {"revision": "r1", "quantization": {"group_size": 64, "bits": 4}, "torch_dtype": "bfloat16"},
+    },
     "launch": {"argv": ["vllm", "serve", MODEL, "--port", "8000"], "env": {}},
+    "hardware": MAC,
 }
 SGLANG = {
     **VLLM,
@@ -36,6 +51,7 @@ def write_run(
     ttft: float,
     throughput: float,
     power: str = "ac",
+    client: dict = MAC,
 ) -> None:
     run_id = f"{sweep_id}-c{level}-r{repeat}"
     record = {
@@ -45,7 +61,7 @@ def write_run(
         "started_at": "2026-11-26T00:00:00.000+00:00",
         "sweep": {"id": sweep_id, "repeat": repeat, "repeats": 3, "concurrency_levels": [1, 2]},
         "environment": {
-            "client": {"python": "3.12.8", "power_source": power},
+            "client": {"python": "3.12.8", "power_source": power, "hardware": client},
             "server": {"endpoint": {"port": 8000}, "manifest": manifest},
         },
         "workload": {
@@ -99,14 +115,19 @@ def section(lines: list[str], title: str) -> list[str]:
 def test_header_names_each_side_server_from_the_manifest(runs_dir, capsys):
     lines = compare_output(runs_dir, capsys)
 
-    assert lines[0] == "A: sweep A"
-    assert lines[1].split() == ["engine:", "vllm", "0.33.0+cpu", "backend:", "mlx", "0.32.4"]
-    assert lines[2].strip() == f"model: {MODEL}"
-    assert lines[3].strip() == f"launch: vllm serve {MODEL} --port 8000"
-    assert lines[4].strip() == "runs: 6  failed requests: 0  swap_growth_max: +3 MB"
-    assert lines[5] == "B: sweep B"
-    assert lines[6].split()[:3] == ["engine:", "sglang", "0.5.24"]
-    assert lines[8].strip() == (
+    assert [line.strip() for line in lines[:7]] == [
+        "A: sweep A",
+        "hardware: Apple M1 Pro, 32 GiB unified memory",
+        "engine: vllm 0.33.0+cpu  backend: mlx 0.32.4",
+        f"model: {MODEL}",
+        "weights: mlx 4-bit (group size 64), config dtype bfloat16",
+        f"launch: vllm serve {MODEL} --port 8000",
+        "client: Apple M1 Pro, 32 GiB unified memory",
+    ]
+    assert lines[7].strip() == "runs: 6  failed requests: 0  swap_growth_max: +3 MB"
+    assert lines[8] == "B: sweep B"
+    assert lines[10].split()[:3] == ["engine:", "sglang", "0.5.24"]
+    assert lines[13].strip() == (
         f"launch: SGLANG_USE_MLX=1 python -m sglang.launch_server --model-path {MODEL} --port 8000"
     )
 
@@ -176,6 +197,53 @@ def test_identical_settings_say_identical(tmp_path, capsys):
     lines = compare_output(tmp_path, capsys)
 
     assert lines[-1] == "identical: all 1 run pairs have the same environment and workload"
+
+
+CUDA_VLLM = {
+    **VLLM,
+    "engine": {"name": "vllm", "version": "0.33.0"},
+    "backend": {"name": "cuda", "version": "13.0"},
+    "model": {
+        "id": "org/model-AWQ",
+        "snapshot": {
+            "revision": "r2",
+            "quantization": {"bits": 4, "group_size": 128, "quant_method": "awq", "version": "gemm"},
+            "torch_dtype": "float16",
+        },
+    },
+    "hardware": L4,
+}
+
+
+def test_header_names_hardware_backend_and_weights_of_a_cuda_server(tmp_path, capsys):
+    write_run(tmp_path, "A", VLLM, 1, 1, 100.0, 20.0)
+    write_run(tmp_path, "B", CUDA_VLLM, 1, 1, 50.0, 40.0, client=MAC)
+    write_run(tmp_path, "C", CUDA_VLLM, 1, 1, 40.0, 45.0, client=L4)
+
+    lines = compare_output(tmp_path, capsys, "B", "C")
+
+    assert [line.strip() for line in lines[:7]] == [
+        "A: sweep B",
+        "hardware: NVIDIA L4 23034 MiB (driver 580.95.05, CUDA 13.0)",
+        "engine: vllm 0.33.0  backend: cuda 13.0",
+        "model: org/model-AWQ",
+        "weights: awq 4-bit (group size 128), config dtype float16",
+        "launch: vllm serve org/model-4bit --port 8000",
+        "client: Apple M1 Pro, 32 GiB unified memory",
+    ]
+    assert lines[9].strip() == "hardware: NVIDIA L4 23034 MiB (driver 580.95.05, CUDA 13.0)"
+    assert lines[14].strip() == "client: NVIDIA L4 23034 MiB (driver 580.95.05, CUDA 13.0)"
+
+
+def test_header_says_which_parts_of_the_manifest_were_not_recorded(tmp_path, capsys):
+    bare = {key: value for key, value in VLLM.items() if key != "hardware"}
+    bare["model"] = {"id": MODEL}
+    write_run(tmp_path, "A", bare, 1, 1, 100.0, 20.0)
+
+    lines = compare_output(tmp_path, capsys, "A", "A")
+
+    assert lines[1].strip() == "hardware: unknown (not recorded)"
+    assert lines[4].strip() == "weights: unknown (not recorded)"
 
 
 def test_unknown_sweep_is_an_error(runs_dir, capsys):
