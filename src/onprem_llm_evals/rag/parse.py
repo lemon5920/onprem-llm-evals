@@ -15,16 +15,21 @@ Formats:
   lines, `{/* */}` comments, and JSX component tags are dropped; text and
   code blocks inside components are kept. A component's `title` attribute
   is kept as a line of text, and MDX escapes (a backslash before `<` or `{`)
-  become the character.
+  become the character. A `<CodeArea>` becomes the code in its `rawData`:
+  a fenced block when the tag stands on its own lines, inline code inside a
+  line (table cells).
 - `hugo`: the Kubernetes website. Shortcodes that carry text are replaced by
   it (`glossary_tooltip`, `ref`, `heading`, `feature-state`, `note`, ...);
-  `highlight` and `mermaid` become code fences; shortcodes that pull in
+  `highlight` and `mermaid` become code fences, except an inline highlight
+  (`hl_inline=true` or starting mid-line), which becomes inline code;
+  shortcodes that pull in
   content from outside the corpus paths (`include`, `code_sample`,
   `glossary_definition`) or render site parameters (`param`, `skew`) are
   dropped.
 
 All formats drop HTML comments, inline HTML tags (keeping their text), and
-heading anchors such as `{#title-id}`. They take the document title from
+heading anchors such as `{#title-id}`. Lines inside an HTML `<pre>` block
+keep their text but never become headings. They take the document title from
 front matter or the first `#` heading and collapse runs of blank lines
 outside code blocks.
 """
@@ -94,6 +99,16 @@ MDX_COMMENT = re.compile(r"\{/\*.*?\*/\}")
 MDX_ESM = re.compile(r"^(import|export)\s")
 # `\<` and `\{` are how MDX writes a literal `<` or `{`.
 MDX_ESCAPE = re.compile(r"\\([<>{}])")
+# react-hook-form's `<CodeArea rawData=... />` holds example code in a prop: a
+# template literal, a string, or a variable defined in another file.
+CODE_AREA = re.compile(
+    r"<CodeArea\b((?:[^<>{}\"]|\"[^\"]*\"|\{`(?:[^`\\]|\\.)*`\}|\{[^{}]*\})*?)/>", re.S
+)
+RAW_DATA = re.compile(r"\brawData=(?:\{`((?:[^`\\]|\\.)*)`\}|\"([^\"]*)\")", re.S)
+JS_ESCAPE = re.compile(r"\\(.)")
+JS_ESCAPES = {"n": "\n", "t": "\t"}
+# A line inside an HTML `<pre>` block keeps its text but is never a heading.
+PRE_TAG = re.compile(r"<(/?)pre\b[^>]*>", re.I)
 # `## Title {#title-id}` sets a heading's anchor in Hugo and in MDX.
 HEADING_ID = re.compile(r"[ \t]*\{#[\w.:-]+\}[ \t]*$")
 
@@ -107,14 +122,14 @@ class _Builder:
         self.headings: list[Heading] = []
         self.last_blank = True
 
-    def prose(self, line: str) -> None:
+    def prose(self, line: str, heading: bool = True) -> None:
         line = line.rstrip()
         if not line.strip():
             if not self.last_blank:
                 self._append("")
                 self.last_blank = True
             return
-        match = HEADING.match(line)
+        match = HEADING.match(line) if heading else None
         if match and match.group(2):
             self.headings.append(Heading(self.pos, len(match.group(1)), match.group(2)))
         self._append(line)
@@ -142,6 +157,8 @@ def parse(corpus: str, path: str, source: str, fmt: str) -> Document:
         body = _lodash_prepass(body, dropped)
     elif fmt == "hugo":
         body = _hugo_shortcodes(body, dropped)
+    elif fmt == "mdx":
+        body = _mdx_code_areas(body, dropped)
 
     builder = _Builder()
     if title:
@@ -179,6 +196,7 @@ def _line_pass(body: str, fmt: str, builder: _Builder, dropped: Counter[str]) ->
     lines = body.split("\n")
     fence: str | None = None
     in_comment = False
+    in_pre = False
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -217,11 +235,15 @@ def _line_pass(body: str, fmt: str, builder: _Builder, dropped: Counter[str]) ->
                 index += 1
         if fmt == "lodash" and _lodash_drop_line(line, dropped):
             continue
+        pre_tags = PRE_TAG.findall(INLINE_CODE.sub("", line))
+        preformatted = in_pre or bool(pre_tags)
+        if pre_tags:
+            in_pre = pre_tags[-1] == ""
         line = _transform_prose(line, fmt, dropped)
-        if HEADING.match(line) and HEADING_ID.search(line):
+        if not preformatted and HEADING.match(line) and HEADING_ID.search(line):
             dropped["heading_id"] += 1
             line = HEADING_ID.sub("", line)
-        builder.prose(line)
+        builder.prose(line, heading=not preformatted)
 
 
 def _unclosed_jsx_tag(line: str) -> bool:
@@ -280,6 +302,46 @@ def _html_replacement(match: re.Match[str], dropped: Counter[str]) -> str:
     return " " if name in SPACING_TAGS else ""
 
 
+def _inline_code(code: str) -> str:
+    """`code` as one inline code span, its whitespace runs collapsed to one space."""
+    code = " ".join(code.split())
+    ticks = "`" * (max((len(run) for run in re.findall(r"`+", code)), default=0) + 1)
+    pad = " " if code.startswith("`") or code.endswith("`") else ""
+    return f"{ticks}{pad}{code}{pad}{ticks}"
+
+
+def _mdx_code_areas(body: str, dropped: Counter[str]) -> str:
+    """Replace each `<CodeArea>` with its `rawData` code.
+
+    A tag alone on its lines becomes a fenced code block at the tag's
+    indentation; a tag inside a line (a table cell) becomes inline code.
+    Code held in a variable defined elsewhere is dropped.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        dropped["jsx:CodeArea"] += 1
+        raw = RAW_DATA.search(match.group(1))
+        if raw is None:
+            dropped["mdx_code_reference"] += 1
+            return ""
+        if raw.group(1) is not None:
+            code = JS_ESCAPE.sub(lambda m: JS_ESCAPES.get(m.group(1), m.group(1)), raw.group(1))
+        else:
+            code = raw.group(2)
+        line_start = body.rfind("\n", 0, match.start()) + 1
+        line_end = body.find("\n", match.end())
+        before = body[line_start:match.start()]
+        after = body[match.end():] if line_end < 0 else body[match.end():line_end]
+        if before.strip() or after.strip():
+            # The component renders as a block, so it separates the words around it.
+            return f" {_inline_code(code)} "
+        lines = code.strip("\n").split("\n")
+        block = "\n".join(before + line if line else "" for line in lines)
+        return f"```\n{block}\n{before}```"
+
+    return CODE_AREA.sub(replace, body)
+
+
 def _count(dropped: Counter[str], kind: str) -> str:
     dropped[kind] += 1
     return ""
@@ -322,6 +384,11 @@ SHORTCODE = re.compile(
 SHORTCODE_ARG = re.compile(r"""(?:([\w-]+)\s*=\s*)?(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s"']+))""")
 # `{{</* note */>}}` is how the docs show shortcode syntax; Hugo prints it as `{{< note >}}`.
 HUGO_ESCAPED = re.compile(r"\{\{([<%])/\*\s*(.*?)\s*\*/([%>])\}\}", re.S)
+# A highlight shortcode with `hl_inline=true`, or one that starts mid-line,
+# renders inline; only a highlight on its own line is a code block.
+HUGO_HIGHLIGHT = re.compile(
+    r"\{\{<\s*highlight\b((?:[^{}]|\{[^{}]*\})*?)>\}\}(.*?)\{\{<\s*/\s*highlight\s*>\}\}", re.S
+)
 HUGO_COMMENT = re.compile(
     r"\{\{[<%]\s*comment\s*[%>]\}\}.*?\{\{[<%]\s*/comment\s*[%>]\}\}", re.S
 )
@@ -371,6 +438,15 @@ def _hugo_shortcodes(body: str, dropped: Counter[str]) -> str:
         return f"\x00{len(literals) - 1}\x00"
 
     body = HUGO_ESCAPED.sub(hold, body)
+    source = body
+
+    def inline_highlight(match: re.Match[str]) -> str:
+        before = source[source.rfind("\n", 0, match.start()) + 1:match.start()]
+        if "hl_inline=true" not in match.group(1) and not before.strip():
+            return match.group(0)
+        return _inline_code(match.group(2))
+
+    body = HUGO_HIGHLIGHT.sub(inline_highlight, body)
 
     def replace(match: re.Match[str]) -> str:
         closing, name = match.group(2) == "/", match.group(3)

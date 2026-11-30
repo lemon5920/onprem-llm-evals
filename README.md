@@ -421,6 +421,7 @@ uv run rag fetch --corpus react
 - 標題保留為 `#` 開頭的行，並記錄位置與層級；標題後設定錨點的 `{#title-id}`（Hugo 與 MDX 的寫法）丟棄。
 - Front matter 只取 `title`，以 `# <title>` 放在第一行，其餘欄位丟棄。沒有 front matter 時，以第一個一級標題為文件標題。
 - HTML 註解丟棄；行內 HTML 標籤（`<a>`、`<br>`、`<code>`、表格標籤等固定清單）丟棄，保留其中的文字；HTML entity 轉成字元。行內程式碼（`` `<div>` ``）內的內容不動。
+- HTML `<pre>` 區塊內的文字保留（去掉標籤、轉換 entity），但其中以 `#` 開頭的行（例如 YAML 註解）不算標題。
 - 程式碼區塊以外連續的空行合併成一行。
 
 各格式的規則：
@@ -428,8 +429,8 @@ uv run rag fetch --corpus react
 | 格式 | 丟棄 | 轉換 |
 | --- | --- | --- |
 | `lodash` | 目錄（TOC）、每個函式下的原始碼與 npm 連結圖示、`---` 分隔線、回到目錄的連結定義 | `<h3><code>_.chunk(array, [size=1])</code></h3>` 轉成 `### _.chunk(array, [size=1])` |
-| `mdx` | `import`、`export` 行、`{/* */}` 註解（包含標題後的 `{/*id*/}`）、JSX 元件的標籤（`<Sandpack>`、`<Note>`、`<Diagram ...>` 等，含跨行的開始標籤） | 元件內的文字與程式碼保留；元件的 `title` 屬性保留成一行文字；MDX 的跳脫字元（`\<`、`\{`）換成字元本身 |
-| `hugo` | `comment` shortcode 及其內容；取外部內容的 shortcode（`include`、`code_sample`、`glossary_definition`）；網站參數（`param`、`skew`、`latest-version` 等）；其他未列出的 shortcode | 帶文字的 shortcode 換成文字（`glossary_tooltip`、`link`、`api-reference` 的 `text`，沒有 `text` 時用 `glossary_tooltip` 的 `term_id` 與 `api-reference` 的 `page`；`tab` 的 `name`，`details` 的 `summary`，`figure` 的 `title`）；文件中示範 shortcode 語法的跳脫寫法 `{{</* note */>}}` 保留成 `{{< note >}}`；`ref`、`relref` 換成路徑；`heading "whatsnext"` 換成網站顯示的標題（`What's next`）；`note`、`caution`、`warning` 換成 `Note:` 等標籤，保留內容；`feature-state` 換成 `FEATURE STATE: Kubernetes v1.25 [stable]`；`highlight`、`mermaid` 換成程式碼區塊 |
+| `mdx` | `import`、`export` 行、`{/* */}` 註解（包含標題後的 `{/*id*/}`）、JSX 元件的標籤（`<Sandpack>`、`<Note>`、`<Diagram ...>` 等，含跨行的開始標籤） | 元件內的文字與程式碼保留；元件的 `title` 屬性保留成一行文字；MDX 的跳脫字元（`\<`、`\{`）換成字元本身；React Hook Form 的 `<CodeArea>` 換成 `rawData` 中的程式碼：標籤獨占幾行時成為程式碼區塊（縮排與標籤相同），在一行中間（表格儲存格）時成為一段行內程式碼，其中的換行與連續空白合併成一個空格；`rawData` 是另一個檔案定義的變數時丟棄，計為 `mdx_code_reference` |
+| `hugo` | `comment` shortcode 及其內容；取外部內容的 shortcode（`include`、`code_sample`、`glossary_definition`）；網站參數（`param`、`skew`、`latest-version` 等）；其他未列出的 shortcode | 帶文字的 shortcode 換成文字（`glossary_tooltip`、`link`、`api-reference` 的 `text`，沒有 `text` 時用 `glossary_tooltip` 的 `term_id` 與 `api-reference` 的 `page`；`tab` 的 `name`，`details` 的 `summary`，`figure` 的 `title`）；文件中示範 shortcode 語法的跳脫寫法 `{{</* note */>}}` 保留成 `{{< note >}}`；`ref`、`relref` 換成路徑；`heading "whatsnext"` 換成網站顯示的標題（`What's next`）；`note`、`caution`、`warning` 換成 `Note:` 等標籤，保留內容；`feature-state` 換成 `FEATURE STATE: Kubernetes v1.25 [stable]`；`highlight`、`mermaid` 換成程式碼區塊，但行內的 `highlight`（`hl_inline=true` 或從一行中間開始）換成一段行內程式碼，換行與連續空白合併成一個空格 |
 
 Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則在程式碼區塊內也套用：`` curl https://dl.k8s.io/v{{< skew currentVersion >}}/... `` 解析成 `curl https://dl.k8s.io/v/...`。
 

@@ -66,6 +66,18 @@ Caption text.
 
 </Diagram>
 
+| `isDirty` | Set after edits.<CodeArea withOutCopy rawData={`const {\\n  formState: { isDirty },\\n} = useForm();`}/> |
+| `Form` | Wrap it.<CodeArea withOutCopy rawData="<Form control={control} />"/> |
+
+<CodeArea
+  rawData={`// read it first
+const { isDirty } = formState;
+return <button disabled={!isDirty} />;
+`}
+/>
+
+<CodeArea rawData={formStateExample} url="https://example.com" />
+
 <Sandpack>
 
 ```js
@@ -109,6 +121,14 @@ Set limits.
 {{< highlight yaml >}}
 kind: Pod
 {{< /highlight >}}
+
+* Track {{< highlight promql "hl_inline=true" >}}sum(workqueue_depth{name="a",
+  job="b"}){{< /highlight >}} for backlogs.
+
+<pre><span># one of local or external</span>
+etcd:
+  # external:
+</pre>
 
 ```shell
 curl -LO https://dl.k8s.io/v{{< skew currentVersion >}}/kubectl
@@ -154,6 +174,15 @@ def test_mdx_drops_components_and_keeps_their_text_and_code():
     assert "alt=" not in document.text
     assert "```js\nexport default function App() {\n  return <Counter />;\n}\n```" in document.text
     assert "import {Sandpack}" not in document.text
+    assert "Set after edits. `const { formState: { isDirty }, } = useForm();`  |" in document.text
+    assert "Wrap it. `<Form control={control} />`  |" in document.text
+    assert (
+        "```\n// read it first\nconst { isDirty } = formState;\n"
+        "return <button disabled={!isDirty} />;\n```"
+    ) in document.text
+    assert "CodeArea" not in document.text and "formStateExample" not in document.text
+    assert document.dropped["jsx:CodeArea"] == 4
+    assert document.dropped["mdx_code_reference"] == 1
     assert "\n\n\n" not in document.text
     assert document.dropped["front_matter"] == 1
     assert document.dropped["mdx_import_export"] == 1
@@ -174,6 +203,11 @@ def test_hugo_renders_text_shortcodes_and_counts_dropped_ones():
     assert document.dropped["heading_id"] == 1
     assert "FEATURE STATE: Kubernetes v1.25 [stable]" in document.text
     assert "```yaml\nkind: Pod\n```" in document.text
+    assert '* Track `sum(workqueue_depth{name="a", job="b"})` for backlogs.' in document.text
+    assert "# one of local or external\netcd:\n  # external:\n" in document.text
+    assert "one of local or external" not in [h.title for h in document.headings]
+    assert "external:" not in [h.title for h in document.headings]
+    assert [h.title for h in document.headings][-1] == "What's next"
     assert "curl -LO https://dl.k8s.io/v/kubectl" in document.text
     assert "## What's next" in document.text
     assert "See [Pods](/docs/concepts/workloads/pods)." in document.text
