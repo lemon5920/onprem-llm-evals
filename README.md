@@ -48,7 +48,7 @@
 | 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 可用：M1 Pro 上的 vLLM-Metal 與 SGLang（MLX runtime），以及 GCP G2（L4）上的 vLLM 與 SGLang（CUDA） |
 | run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測支援 macOS 與 Linux（含 NVIDIA GPU） |
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
-| RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 未開始 |
+| RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、固定長度切塊、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋）；只有一種切塊方式與 dense 檢索 |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 未開始 |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 未開始 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
@@ -353,6 +353,197 @@ lsof -nP -iTCP:8000 -sTCP:LISTEN || echo "port 8000 free"
 
 vLLM 的 API server 收到 SIGINT 後會一併結束 EngineCore 子程序；SGLang 的 server 也會一併結束 scheduler 與 detokenizer 子程序。
 
+### RAG 基線
+
+最簡單的 RAG pipeline，作為比較切塊方式與檢索策略的對照組。流程是：把四份公開文件解析成純文字，切成固定長度的 chunk，用 `BAAI/bge-m3` 轉成向量寫入 Qdrant；提問時把問題轉成向量，以精確搜尋取 top-k，組成編號的 prompt 交給 LLM，回答以編號引用來源。每個階段都是可替換的模組，設定都寫進 run record。
+
+```
+rag fetch    語料 → .corpora/<語料>/（固定 commit）
+rag index    解析 → 切塊 → embedding（:8001）→ 寫入 Qdrant（:6333）
+rag ask      問題 → embedding → Qdrant 精確搜尋 top-k → prompt → LLM（:8000）→ 回答與引用
+```
+
+#### 啟動 embedding server 與 Qdrant
+
+```bash
+scripts/serve-embedding.sh
+scripts/qdrant.sh start
+```
+
+`serve-embedding.sh` 用 `install-vllm-metal.sh` 裝好的 vLLM-Metal，以 pooling 模式提供 `/v1/embeddings`，不需要另外安裝。預設模型是 `BAAI/bge-m3`，固定在 revision `5617a9f61b028005a4858fdac845db406aefb181`，聽 `127.0.0.1:8001`，`--max-model-len` 8192（模型的輸入上限），`--dtype float16`。腳本先下載權重（略過 repo 內 2.3 GB 的 ONNX 檔），再寫 server manifest 到 `.server/embedding-manifest.json`，最後在前景啟動。終端機出現 `Application startup complete` 即可呼叫，在 M1 Pro 上約 25 秒。
+
+vLLM-Metal 以 CLS pooling 並正規化產生 1024 維向量（取自模型的 sentence-transformers 設定）。輸入超過 8192 個 token 時回傳 HTTP 400，不會靜默截斷。以 transformers 在 CPU 上以 float32 計算同一個模型作為對照，三段文字的 cosine 相似度都在 0.99999 以上。
+
+`--cache-limit-mb`（預設 1024）限制 MLX 的 buffer cache。vLLM-Metal 只在 decoder 模型啟動時設定這個上限，encoder 模型沒有設定，cache 會隨每個新的輸入長度增加：在 M1 Pro 上 embed 242 個 chunk 後，engine 的記憶體從 2 GB 增加到 18 GB，之後與 LLM server 同時執行時大量換頁。腳本把 `scripts/mlx-cache-limit` 加到 `PYTHONPATH`，其中的 `sitecustomize.py` 在每個 engine 程序啟動時讀 `MLX_CACHE_LIMIT_MB` 並呼叫 `mlx.core.set_cache_limit`。設為 1024 後，同樣 242 個 chunk 結束時是 3.1 GB，embedding 吞吐量少約 6%。Manifest 的 `launch.env` 記錄 `MLX_CACHE_LIMIT_MB`。
+
+`qdrant.sh` 以 Docker 執行 Qdrant 1.20.2，映像檔以 digest 固定，REST port 只綁定 `127.0.0.1:6333`，資料放在 Docker volume `onprem-llm-evals-qdrant`，並關閉 telemetry。Container 與 volume 都叫 `onprem-llm-evals-qdrant`，腳本不動其他 container、映像檔或 volume。
+
+```bash
+scripts/qdrant.sh status
+scripts/qdrant.sh stop      # 停止 container，保留資料
+scripts/qdrant.sh delete    # 刪除 container 與 volume
+```
+
+停止 embedding server 的方式與 LLM server 相同，送 SIGINT 給聽 8001 的程序：
+
+```bash
+kill -INT $(lsof -nP -tiTCP:8001 -sTCP:LISTEN)
+lsof -nP -iTCP:8001 -sTCP:LISTEN || echo "port 8001 free"
+```
+
+建立索引時不需要 LLM server。MLX 引擎在啟動時依可用記憶體決定 KV cache 大小，所以 LLM server 最好在建完索引後才啟動；embedding server、Qdrant 與 LLM server 可以同時執行。
+
+#### 語料
+
+語料列在 `corpora.toml`，每份固定在一個 commit（2026-11-30 預設分支的最新 commit）：
+
+| 語料 | 來源 | 路徑 | Commit | 授權 | 格式 |
+| --- | --- | --- | --- | --- | --- |
+| `lodash` | `lodash/lodash` | `doc/README.md` | `2b5e6f7399a7` | MIT，範例程式碼 CC0 | `lodash` |
+| `react` | `reactjs/react.dev` | `src/content/learn`、`src/content/reference` | `15653c0f9b95` | CC BY 4.0 | `mdx` |
+| `react-hook-form` | `react-hook-form/documentation` | `src/content` | `bc31d6f96237` | MIT | `mdx` |
+| `kubernetes` | `kubernetes/website` | `content/en/docs` | `108bdbd0aa63` | CC BY 4.0 | `hugo` |
+
+```bash
+uv run rag fetch
+uv run rag fetch --corpus react
+```
+
+`rag fetch` 以 blobless 的 partial clone 與 sparse checkout 只取出 `paths`，放在 `.corpora/<語料>/`（不納入版控）。已經在正確 commit 的語料不會重抓；commit 或路徑不同時移到 `corpora.toml` 的狀態。語料的檔案是路徑下所有 `.md` 與 `.mdx`。
+
+#### 解析
+
+每份文件解析成一份 canonical text：保留 Markdown 結構的純文字。之後所有位置都以它為準。文件的 ID 是 `<語料>/<repo 內的路徑>`，例如 `react/src/content/reference/react/useState.md`。
+
+所有格式共同的規則：
+
+- 程式碼區塊（```` ``` ```` 或 `~~~` 圍住的區塊）原樣保留，包含語言標記。
+- 標題保留為 `#` 開頭的行，並記錄位置與層級。
+- Front matter 只取 `title`，以 `# <title>` 放在第一行，其餘欄位丟棄。沒有 front matter 時，以第一個一級標題為文件標題。
+- HTML 註解丟棄；行內 HTML 標籤（`<a>`、`<br>`、`<code>`、表格標籤等固定清單）丟棄，保留其中的文字；HTML entity 轉成字元。行內程式碼（`` `<div>` ``）內的內容不動。
+- 程式碼區塊以外連續的空行合併成一行。
+
+各格式的規則：
+
+| 格式 | 丟棄 | 轉換 |
+| --- | --- | --- |
+| `lodash` | 目錄（TOC）、每個函式下的原始碼與 npm 連結圖示、`---` 分隔線、回到目錄的連結定義 | `<h3><code>_.chunk(array, [size=1])</code></h3>` 轉成 `### _.chunk(array, [size=1])` |
+| `mdx` | `import`、`export` 行、`{/* */}` 註解（包含標題後的 `{/*id*/}`）、JSX 元件的標籤（`<Sandpack>`、`<Note>`、`<Diagram ...>` 等，含跨行的開始標籤） | 元件內的文字與程式碼保留；元件的 `title` 屬性保留成一行文字 |
+| `hugo` | `comment` shortcode 及其內容；取外部內容的 shortcode（`include`、`code_sample`、`glossary_definition`）；網站參數（`param`、`skew`、`latest-version` 等）；其他未列出的 shortcode | 帶文字的 shortcode 換成文字（`glossary_tooltip`、`link`、`api-reference` 的 `text`，`tab` 的 `name`，`details` 的 `summary`，`figure` 的 `title`）；`ref`、`relref` 換成路徑；`heading "whatsnext"` 換成網站顯示的標題（`What's next`）；`note`、`caution`、`warning` 換成 `Note:` 等標籤，保留內容；`feature-state` 換成 `FEATURE STATE: Kubernetes v1.25 [stable]`；`highlight`、`mermaid` 換成程式碼區塊 |
+
+Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則在程式碼區塊內也套用：`` curl https://dl.k8s.io/v{{< skew currentVersion >}}/... `` 解析成 `curl https://dl.k8s.io/v/...`。
+
+每份文件記錄丟棄了哪些東西與次數（例如 `front_matter`、`jsx:Sandpack`、`shortcode:include`），`rag index` 的 run record 依語料加總。
+
+#### 切塊
+
+基線是固定長度加重疊：以 canonical text 的字元計，每塊 1000 個字元，相鄰兩塊重疊 200 個字元，最後一塊結束在文件結尾。每個 chunk 帶 `(doc_id, start, end)`，`canonical_text[start:end]` 就是 chunk 的文字，所以以文件與字元範圍標示的答案位置不受切塊方式影響。Chunk 另外記錄它第一個字元所在的標題階層（例如 `useState > Reference > useState(initialState)`）。Embedding 的輸入只有 chunk 的文字。
+
+#### 建立索引
+
+```bash
+uv run rag index
+uv run rag index --corpus lodash --corpus react --chunk-size 800 --chunk-overlap 100
+```
+
+`rag index` 每次都從空的 collection 開始：刪除同名的 collection，以 cosine distance 重建，向量維度取自 embedding server 的回傳。之後依語料依序解析、切塊、embedding、寫入，最後印出每份語料與總計的文件數、chunk 數與每個階段的耗時，以及 embedding 的吞吐量與最大 chunk 的 token 數。
+
+| 旗標 | 預設值 |
+| --- | --- |
+| `--corpus` | 全部（可重複） |
+| `--chunk-size`、`--chunk-overlap` | 1000、200 |
+| `--collection` | `rag-baseline` |
+| `--embedding-base-url` | `http://127.0.0.1:8001/v1` |
+| `--embedding-model` | `BAAI/bge-m3` |
+| `--embedding-manifest` | `.server/embedding-manifest.json` |
+| `--embedding-concurrency` | 8 |
+| `--qdrant-url` | `http://127.0.0.1:6333` |
+| `--corpora-file`、`--corpora-dir` | `corpora.toml`、`.corpora` |
+| `--rag-dir` | `.rag` |
+| `--runs-dir` | `runs` |
+
+每個 embedding 請求只送一段文字，所以回應的 `usage.prompt_tokens` 就是那個 chunk 的 token 數（含開頭與結尾的特殊 token），寫在 Qdrant 的 payload 與 run record 的分布中，用來確認沒有 chunk 超過模型的輸入上限。同時送出的請求數是 `--embedding-concurrency`。在 M1 Pro 上，一次送 64 段與 8 個請求各送一段的吞吐量相同（約每秒 4,700 個 token）。
+
+Qdrant 中每個 point 的 payload 是 `corpus`、`doc_id`、`path`、`title`、`chunk_index`、`start`、`end`、`headings`、`tokens` 與 `text`，point ID 是建立時的流水號。
+
+`rag index` 另外寫出兩種檔案（不納入版控）：
+
+- `.rag/<collection>/index.json`：索引的描述，內容是建立這個索引的 `run_id`、語料與 commit、解析與切塊設定、embedding 模型與設定、embedding server 的 manifest、Qdrant 版本、distance 與向量維度，以及總數。`rag ask` 讀它，並嵌入自己的 run record。
+- `.rag/<collection>/documents/<語料>.jsonl`：每份文件一行，內容是 `doc_id`、`title`、canonical text、標題（位置、層級、文字）與丟棄的項目。Chunk 的位置以這裡的文字為準。
+
+#### 提問
+
+```bash
+uv run rag ask "How do I split an array into groups of a given size?"
+uv run rag ask "如何限制容器可以使用的 CPU 與記憶體？" --corpus kubernetes -k 8
+```
+
+`rag ask` 印出檢索到的段落（編號、分數、`doc_id [start:end]`、標題階層與全文），接著串流印出回答，最後列出每個編號是否被引用，以及三個階段的耗時。`--corpus` 只從一份語料檢索，不指定時從全部語料檢索；結果只列出 chunk 各自的語料，不跨語料平均。
+
+| 旗標 | 預設值 |
+| --- | --- |
+| `--corpus` | 不限 |
+| `-k` | 5 |
+| `--base-url` | `http://127.0.0.1:8000/v1` |
+| `--model` | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
+| `--max-tokens` | 512 |
+| `--temperature` | 0.0 |
+| `--server-manifest` | `.server/manifest.json` |
+
+其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
+
+搜尋是精確搜尋（`"params": {"exact": true}`），以 cosine 相似度掃過全部向量，不經過 HNSW 索引。問題原樣送去 embedding：bge-m3 的模型卡說明 dense 檢索的問題與段落都不需要加指令前綴。
+
+Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板。System message 要求只根據編號的來源回答、在每個論點後以 `[1]`、`[2][3]` 引用、來源沒有答案時直說、以問題的語言回答。User message 依序列出 `[n] <語料>: <路徑> > <標題階層>` 與段落文字，最後是問題。回答中的 `[n]`、`[n, m]` 都算引用；引用了不存在的編號時另外列出。
+
+開始前，`rag ask` 確認三件事，不符合時結束碼為 2：embedding server 提供的模型與建立索引時相同，兩邊 manifest 的模型 revision 相同，Qdrant 的 point 數等於 `index.json` 記錄的數目。
+
+#### 驗證搜尋
+
+```bash
+uv run rag verify-search
+uv run rag verify-search -k 20 --question "react=What is a ref?" --question "What is a Pod?"
+```
+
+`rag verify-search` 從 Qdrant 讀回全部的向量，對每個問題以純 Python 計算 cosine 相似度的 top-k，與 Qdrant 精確搜尋的結果比較，限定問題的語料與不限語料各比一次。兩邊的 point ID 要逐名次相同（分數差在 1e-5 以內的並列可以互換），分數差要在 1e-5 以內。全部相符時結束碼為 0，否則為 1。預設的 8 個問題涵蓋四份語料，其中 3 個是繁體中文；`--question` 可以寫成 `<語料>=<問題>`。
+
+#### 紀錄
+
+`rag index` 與 `rag ask` 每次執行都寫一筆 run record 與 trace，`runs list` 與 `runs diff` 照常可用。`runs diff` 不比對 manifest 的 `started_at`。
+
+`rag index` 的 `run.json`：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `environment.client` | 與 `chat` 相同 |
+| `environment.embedding_server` | embedding endpoint 的事實與 manifest，格式與 `environment.server` 相同 |
+| `environment.vector_db` | Qdrant 的 port、版本與 commit（`GET /`） |
+| `workload.index` | 語料（名稱、repo、commit、路徑、格式、授權）、解析器、切塊設定、embedding 設定（模型、問題與段落的前綴、模型的輸入上限、輸入內容、向量維度）、distance |
+| `workload.embedding_concurrency` | 同時送出的 embedding 請求數 |
+| `results.corpora[]` | 每份語料的文件數、chunk 數、原始與 canonical text 的字元數、丟棄的項目與次數、chunk 的字元數與 token 數分布（最小、p50、p95、最大）、四個階段的耗時 |
+| `results.totals` | 文件數、chunk 數、Qdrant 的 point 數、四個階段的總耗時、全部 chunk 的 token 數分布 |
+| `results.embedding_*_per_s` | embedding 階段的 chunk 與 token 吞吐量 |
+
+Trace 的根是 `rag.index`，每份語料一個 `rag.corpus`，底下是 `rag.parse`、`rag.chunk`，以及每 256 個 chunk 一組的 `rag.embed` 與 `rag.write`。
+
+`rag ask` 的 `run.json`：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `environment.server` | LLM endpoint 的事實與 manifest，與 `chat` 相同 |
+| `environment.embedding_server`、`environment.vector_db` | 同上；`vector_db` 另有 collection 的 point 數 |
+| `workload.question` | 問題 |
+| `workload.index` | `index.json` 中會影響結果的部分：建立索引的 `index_run_id`、語料與 commit、解析器、切塊設定、embedding 設定、distance 與維度、總數，以及建立索引時的 embedding server manifest |
+| `workload.retrieval` | `k`、`corpus`、distance、搜尋參數（`exact: true`）、問題的前綴 |
+| `workload.prompt` | 模板全文與 SHA-256 |
+| `workload.request` | LLM 請求的參數，與 `chat` 相同 |
+| `results.retrieved[]` | 每個來源的編號、point ID、分數、語料、`doc_id`、`start`、`end`、標題階層與 token 數 |
+| `results.answer`、`results.cited`、`results.cited_unknown` | 回答、引用的編號、引用了但不存在的編號 |
+| `results.durations` | `embed_query_ms`、`retrieve_ms`、`generate_ms`、`total_ms` |
+| `results.requests[]` | LLM 請求的結果，與 `chat` 相同 |
+
+Trace 的根是 `rag.ask`，底下依序是 `rag.embed_query`（屬性有問題的 token 數）、`rag.retrieve`（`k`、`corpus`、`exact`、取回的數目）與 `chat.completions`（與 `chat` 的 span 樹相同）。
+
 ### GCP G2
 
 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
@@ -498,5 +689,7 @@ uv run pytest
 ```
 
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
+
+RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查切塊的範圍與重疊；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
