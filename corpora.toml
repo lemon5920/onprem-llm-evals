@@ -1,0 +1,35 @@
+# Corpora for the RAG index. Each one is pinned to a commit; `rag fetch`
+# checks out only `paths` at that commit into .corpora/<name>.
+# `commit` is the tip of the default branch on 2026-11-30.
+
+[[corpus]]
+name = "lodash"
+repo = "https://github.com/lodash/lodash"
+commit = "2b5e6f7399a7b48005140b5d5c6bc6c0e62919a8"
+paths = ["doc/README.md"]
+format = "lodash"
+licence = "MIT; sample code CC0 (LICENSE)"
+
+[[corpus]]
+name = "react"
+repo = "https://github.com/reactjs/react.dev"
+commit = "15653c0f9b95d6c4845e614e5bcc94c7ee2128f6"
+paths = ["src/content/learn", "src/content/reference"]
+format = "mdx"
+licence = "CC BY 4.0"
+
+[[corpus]]
+name = "react-hook-form"
+repo = "https://github.com/react-hook-form/documentation"
+commit = "bc31d6f9623768b28c84e84ff3188cf5f9365d11"
+paths = ["src/content"]
+format = "mdx"
+licence = "MIT"
+
+[[corpus]]
+name = "kubernetes"
+repo = "https://github.com/kubernetes/website"
+commit = "108bdbd0aa63e370c29c48aa7f7a192ee86f8bdb"
+paths = ["content/en/docs"]
+format = "hugo"
+licence = "CC BY 4.0"

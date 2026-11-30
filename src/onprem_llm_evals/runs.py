@@ -12,7 +12,11 @@ from onprem_llm_evals.run_record import DEFAULT_RUNS_DIR, RUN_FILE, read_run
 
 COMPARED_SECTIONS = ("environment", "workload")
 # Timestamps that differ between otherwise identical setups.
-IGNORED_PATHS = {"environment.server.manifest.started_at"}
+IGNORED_PATHS = {
+    "environment.server.manifest.started_at",
+    "environment.embedding_server.manifest.started_at",
+    "workload.index.embedding_server_manifest.started_at",
+}
 MISSING = object()
 
 

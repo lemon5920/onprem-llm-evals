@@ -78,7 +78,7 @@ ENGINES = {
         backend=MLX,
         packages=("vllm", "vllm-metal", "mlx", "mlx-lm", "torch", "transformers"),
         max_len_flag="--max-model-len",
-        env_prefixes=("VLLM_METAL_",),
+        env_prefixes=("VLLM_METAL_", "MLX_CACHE_LIMIT_MB"),
     ),
     "sglang": EngineSpec(
         engine="sglang",

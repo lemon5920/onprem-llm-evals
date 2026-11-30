@@ -108,8 +108,11 @@ async def call(
     tracer: Tracer,
     on_text: Callable[[str], None] | None = None,
     attributes: dict[str, AttributeValue] | None = None,
+    parent: Span | None = None,
 ) -> CallResult:
     """Send one chat request as one trace: a root span with two children.
+
+    With `parent`, the request's span is a child of it instead of a new trace.
 
     `http.response_headers` covers sending the request until the status line
     and headers arrive; `http.response_body` covers reading the body. When
@@ -127,7 +130,7 @@ async def call(
 
     http_request.extensions["trace"] = watch_connect
     span_attributes = {**_request_attributes(client, request), **(attributes or {})}
-    with tracer.span("chat.completions", attributes=span_attributes) as root:
+    with tracer.span("chat.completions", parent, span_attributes) as root:
         chunks = 0
         content: list[str] = []
         text_chunk_ns: list[int] = []
