@@ -15,6 +15,11 @@ models/
 runs/
 .server/
 
+# RAG: fetched corpora, parsed text, and the local index description.
+# Vectors live in the onprem-llm-evals-qdrant Docker volume.
+.corpora/
+.rag/
+
 # GCP VM start and stop log, written by scripts/gcp/*.sh
 .gcp/
 
