@@ -127,6 +127,8 @@ async def build(
 ) -> tuple[str, dict[str, Any]]:
     """Build the collection from scratch. Returns the run id and the index description."""
     tracer = Tracer()
+    # Read before the build, which takes minutes: the git state is the code that ran.
+    client = describe_client()
     embedding_server, warning = await describe_server(embed_client, embedding_manifest)
     if warning:
         print(warning, file=sys.stderr)
@@ -168,7 +170,7 @@ async def build(
         "vector_db": {"distance": qdrant.DISTANCE, "vector_size": vector_size},
     }
     environment = {
-        "client": describe_client(),
+        "client": client,
         "embedding_server": embedding_server,
         "vector_db": vector_db,
     }
