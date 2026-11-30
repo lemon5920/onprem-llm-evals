@@ -1,0 +1,450 @@
+"""The rag commands end to end against fake servers and a local git repository."""
+
+import hashlib
+import json
+import math
+import os
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+
+from onprem_llm_evals.rag import cli, prompt
+from onprem_llm_evals.rag.ask import IndexMismatch, check_embedding_server
+from onprem_llm_evals.rag.qdrant import Hit
+from onprem_llm_evals.rag.verify import brute_force_top_k, compare
+
+LLM_MODEL = "org/llm-4bit"
+EMBED_MODEL = "BAAI/bge-m3"
+DIMENSIONS = 16
+ANSWER = "Use `_.chunk` [1]. It splits arrays [1][2]. See also [9]."
+
+DOCS = {
+    "alpha": {
+        "doc/README.md": "# Alpha\n\n## Arrays\n\nchunk splits an array into groups.\n\n"
+        + "zip groups values. " * 40
+        + "\n",
+    },
+    "beta": {
+        "docs/pods.md": "---\ntitle: Pods\n---\n\nA pod runs {{< glossary_tooltip text=\"containers\" >}}.\n\n"
+        + "nodes schedule pods. " * 30
+        + "\n",
+        "docs/limits.md": "---\ntitle: Limits\n---\n\nSet cpu and memory limits.\n",
+    },
+}
+
+
+def git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True,
+        # A HOME without a .gitconfig keeps the user's settings (signing, hooks) out.
+        env={**os.environ, "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1",
+             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"},
+    )
+    return result.stdout.strip()
+
+
+def make_repo(root: Path, files: dict[str, str]) -> str:
+    root.mkdir(parents=True)
+    git(root, "init", "--quiet")
+    git(root, "config", "uploadpack.allowFilter", "true")
+    git(root, "config", "uploadpack.allowAnySHA1InWant", "true")
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    (root / "unrelated.txt").write_text("not part of the corpus\n")
+    git(root, "add", ".")
+    git(root, "commit", "--quiet", "-m", "docs")
+    return git(root, "rev-parse", "HEAD")
+
+
+def fake_vector(text: str) -> list[float]:
+    """A deterministic bag-of-words vector, so related texts score higher."""
+    vector = [0.0] * DIMENSIONS
+    for word in text.lower().split():
+        vector[int(hashlib.sha256(word.encode()).hexdigest(), 16) % DIMENSIONS] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+class FakeQdrant:
+    def __init__(self) -> None:
+        self.collections: dict[str, dict[int, dict]] = {}
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content) if request.content else {}
+        parts = path.strip("/").split("/")
+        if path == "/":
+            return httpx.Response(200, json={"version": "1.20.2", "commit": "abc"})
+        name = parts[1]
+        if parts[2:] == ["exists"]:
+            return httpx.Response(200, json={"result": {"exists": name in self.collections}})
+        if len(parts) == 2 and request.method == "DELETE":
+            del self.collections[name]
+            return httpx.Response(200, json={"result": True})
+        if len(parts) == 2 and request.method == "PUT":
+            assert body == {"vectors": {"size": DIMENSIONS, "distance": "Cosine"}}
+            self.collections[name] = {}
+            return httpx.Response(200, json={"result": True})
+        if len(parts) == 2:
+            return httpx.Response(
+                200, json={"result": {"points_count": len(self.collections[name])}}
+            )
+        points = self.collections[name]
+        if parts[2:] == ["points"]:
+            assert request.url.params["wait"] == "true"
+            for point in body["points"]:
+                points[point["id"]] = point
+            return httpx.Response(200, json={"result": {"status": "completed"}})
+        if parts[2:] == ["points", "query"]:
+            assert body["params"] == {"exact": True}
+            wanted = None
+            if "filter" in body:
+                wanted = body["filter"]["must"][0]["match"]["value"]
+            ranked = sorted(
+                (
+                    (sum(a * b for a, b in zip(body["query"], p["vector"])), pid)
+                    for pid, p in points.items()
+                    if wanted is None or p["payload"]["corpus"] == wanted
+                ),
+                key=lambda item: (-item[0], item[1]),
+            )[: body["limit"]]
+            return httpx.Response(200, json={"result": {"points": [
+                {"id": pid, "score": score, "payload": points[pid]["payload"]}
+                for score, pid in ranked
+            ]}})
+        if parts[2:] == ["points", "scroll"]:
+            ids = sorted(points)
+            start = body.get("offset") or 0
+            page = [pid for pid in ids if pid >= start][: body["limit"]]
+            rest = [pid for pid in ids if pid > page[-1]] if page else []
+            return httpx.Response(200, json={"result": {
+                "points": [
+                    {"id": pid, "payload": {"corpus": points[pid]["payload"]["corpus"]},
+                     "vector": points[pid]["vector"]}
+                    for pid in page
+                ],
+                "next_page_offset": rest[0] if rest else None,
+            }})
+        raise AssertionError(f"unexpected Qdrant request {request.method} {path}")
+
+
+def models_response(model: str, max_len: int, owner: str = "vllm") -> httpx.Response:
+    return httpx.Response(200, json={"data": [
+        {"id": model, "root": model, "owned_by": owner, "max_model_len": max_len}
+    ]})
+
+
+class Servers:
+    """The LLM on 8000, the embedding server on 8001, and Qdrant on 6333."""
+
+    def __init__(self) -> None:
+        self.qdrant = FakeQdrant()
+        self.chat_bodies: list[dict] = []
+        self.embedded: list[str] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        port = request.url.port
+        if port == 6333:
+            return self.qdrant.handle(request)
+        if request.url.path == "/version":
+            return httpx.Response(200, json={"version": "0.33.0"})
+        if port == 8001:
+            if request.url.path == "/v1/models":
+                return models_response(EMBED_MODEL, 8192)
+            body = json.loads(request.content)
+            (text,) = body["input"]
+            self.embedded.append(text)
+            return httpx.Response(200, json={
+                "data": [{"index": 0, "embedding": fake_vector(text)}],
+                "usage": {"prompt_tokens": len(text.split()) + 2, "total_tokens": 0},
+            })
+        if request.url.path == "/v1/models":
+            return models_response(LLM_MODEL, 8192)
+        body = json.loads(request.content)
+        self.chat_bodies.append(body)
+        events = [
+            {"choices": [{"delta": {"content": ANSWER}, "finish_reason": None}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            {"choices": [], "usage": {"prompt_tokens": 300, "completion_tokens": 12}},
+        ]
+        sse = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handle)
+
+
+def manifest(model: str, port: int) -> dict:
+    return {
+        "schema_version": 1,
+        "started_at": "2026-11-30T00:00:00.000+00:00",
+        "engine": {"name": "vllm", "version": "0.33.0+cpu"},
+        "backend": {"name": "mlx", "version": "0.32.4"},
+        "packages": {"vllm": "0.33.0+cpu"},
+        "model": {"id": model, "snapshot": {"revision": f"rev-{port}"}},
+        "launch": {"argv": ["vllm", "serve", model, "--port", str(port), "--max-model-len", "8192"],
+                   "env": {}},
+        "hardware": {"chip": "Apple M1 Pro"},
+        "os": {"name": "macOS"},
+    }
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    entries = []
+    for name, files in DOCS.items():
+        commit = make_repo(tmp_path / "remotes" / name, files)
+        paths = json.dumps(sorted({path.split("/")[0] + "/" for path in files}) if name == "beta"
+                           else sorted(files))
+        fmt = "lodash" if name == "alpha" else "hugo"
+        entries.append(
+            f'[[corpus]]\nname = "{name}"\nrepo = "file://{tmp_path / "remotes" / name}"\n'
+            f'commit = "{commit}"\npaths = {paths}\nformat = "{fmt}"\nlicence = "MIT"\n'
+        )
+    (tmp_path / "corpora.toml").write_text("\n".join(entries))
+    (tmp_path / "embedding-manifest.json").write_text(json.dumps(manifest(EMBED_MODEL, 8001)))
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest(LLM_MODEL, 8000)))
+    return tmp_path
+
+
+def flags(workspace: Path) -> list[str]:
+    return [
+        "--rag-dir", str(workspace / ".rag"),
+        "--runs-dir", str(workspace / "runs"),
+        "--embedding-manifest", str(workspace / "embedding-manifest.json"),
+    ]
+
+
+def corpus_flags(workspace: Path) -> list[str]:
+    return ["--corpora-file", str(workspace / "corpora.toml"),
+            "--corpora-dir", str(workspace / ".corpora")]
+
+
+def run_dirs(workspace: Path) -> list[Path]:
+    return sorted((workspace / "runs").glob("*"))
+
+
+def build_index(workspace: Path, servers: Servers, *extra: str) -> None:
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    code = cli.main(
+        ["index", *corpus_flags(workspace), *flags(workspace), "--chunk-size", "200",
+         "--chunk-overlap", "50", *extra],
+        transport=servers.transport(),
+    )
+    assert code == 0
+
+
+def test_fetch_checks_out_only_corpus_paths_and_converges(workspace, capsys):
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+
+    out = capsys.readouterr().out
+    assert out.count("checked out") == 2
+    assert out.count("up to date") == 2
+    assert (workspace / ".corpora/beta/docs/pods.md").is_file()
+    assert not (workspace / ".corpora/beta/unrelated.txt").exists()
+
+
+def test_index_writes_offsets_counts_and_a_run_record(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    out = capsys.readouterr().out
+
+    assert "alpha: documents=1" in out
+    assert "beta: documents=2" in out
+    index = json.loads((workspace / ".rag/rag-baseline/index.json").read_text())
+    texts = {}
+    for name in DOCS:
+        for line in (workspace / f".rag/rag-baseline/documents/{name}.jsonl").read_text().splitlines():
+            document = json.loads(line)
+            texts[document["doc_id"]] = document["text"]
+    points = servers.qdrant.collections["rag-baseline"]
+    assert len(points) == index["totals"]["points"] == index["totals"]["chunks"]
+    for point in points.values():
+        payload = point["payload"]
+        assert texts[payload["doc_id"]][payload["start"]:payload["end"]] == payload["text"]
+        assert payload["tokens"] == len(payload["text"].split()) + 2
+    assert {p["payload"]["corpus"] for p in points.values()} == {"alpha", "beta"}
+
+    (run_dir,) = run_dirs(workspace)
+    record = json.loads((run_dir / "run.json").read_text())
+    assert record["command"] == "rag index"
+    assert record["run_id"] == index["index_run_id"]
+    workload = record["workload"]["index"]
+    assert workload["chunker"] == {"method": "fixed_length", "unit": "character",
+                                   "size": 200, "overlap": 50}
+    assert workload["embedding"]["model"] == EMBED_MODEL
+    assert workload["embedding"]["vector_size"] == DIMENSIONS
+    assert [c["commit"] for c in workload["corpora"]] == [
+        git(workspace / "remotes" / name, "rev-parse", "HEAD") for name in DOCS
+    ]
+    assert record["environment"]["embedding_server"]["manifest"]["model"]["id"] == EMBED_MODEL
+    assert record["environment"]["vector_db"]["version"] == "1.20.2"
+    beta = record["results"]["corpora"][1]
+    assert beta["documents"] == 2
+    assert beta["dropped"]["front_matter"] == 2
+    assert set(beta["stage_ms"]) == {"parse", "chunk", "embed", "write"}
+    assert beta["chunk_chars"]["max"] <= 200
+    spans = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    assert {span["name"] for span in spans} == {
+        "rag.index", "rag.corpus", "rag.parse", "rag.chunk", "rag.embed", "rag.write"
+    }
+
+
+def ask(workspace: Path, servers: Servers, question: str, *extra: str) -> tuple[int, dict, list[dict]]:
+    before = set(run_dirs(workspace))
+    code = cli.main(
+        ["ask", question, *flags(workspace), "--server-manifest", str(workspace / "manifest.json"),
+         "--model", LLM_MODEL, *extra],
+        transport=servers.transport(),
+    )
+    (run_dir,) = set(run_dirs(workspace)) - before
+    record = json.loads((run_dir / "run.json").read_text())
+    spans = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    return code, record, spans
+
+
+def test_ask_prints_sources_and_records_everything_that_shapes_the_answer(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    capsys.readouterr()
+
+    code, record, spans = ask(workspace, servers, "How do I split an array into groups?", "-k", "3")
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "Retrieved 3 of k=3 from all corpora" in out
+    assert "[1] score=" in out
+    assert ANSWER in out
+    assert "[1] cited: " in out
+    assert "[3] not cited: " in out
+    assert "[9] cited, but there is no source 9" in out
+    assert servers.embedded[-1] == "How do I split an array into groups?"
+
+    (body,) = servers.chat_bodies
+    user = body["messages"][1]["content"]
+    assert user.startswith("Sources:\n\n[1] ")
+    assert "\n\n[3] " in user
+    assert user.endswith("Question: How do I split an array into groups?")
+
+    workload = record["workload"]
+    assert record["command"] == "rag ask"
+    assert workload["question"] == "How do I split an array into groups?"
+    assert workload["retrieval"] == {"k": 3, "corpus": None, "distance": "Cosine",
+                                     "search_params": {"exact": True}, "query_prefix": ""}
+    assert workload["prompt"]["template_sha256"] == prompt.TEMPLATE_SHA256
+    assert workload["index"]["chunker"]["size"] == 200
+    assert workload["index"]["corpora"][0]["commit"]
+    assert workload["index"]["embedding_server_manifest"]["model"]["id"] == EMBED_MODEL
+    assert workload["request"]["model"] == LLM_MODEL
+    environment = record["environment"]
+    assert environment["server"]["manifest"]["model"]["id"] == LLM_MODEL
+    assert environment["embedding_server"]["manifest"]["model"]["id"] == EMBED_MODEL
+    assert environment["vector_db"]["version"] == "1.20.2"
+    results = record["results"]
+    assert [hit["number"] for hit in results["retrieved"]] == [1, 2, 3]
+    assert results["cited"] == [1, 2, 9]
+    assert results["cited_unknown"] == [9]
+    assert set(results["durations"]) == {"embed_query_ms", "retrieve_ms", "generate_ms", "total_ms"}
+
+    by_name = {span["name"]: span for span in spans}
+    root = by_name["rag.ask"]
+    for name in ("rag.embed_query", "rag.retrieve", "chat.completions"):
+        assert by_name[name]["parent_id"] == root["span_id"]
+        assert by_name[name]["trace_id"] == root["trace_id"]
+    assert by_name["rag.embed_query"]["end_ns"] <= by_name["rag.retrieve"]["start_ns"]
+    assert by_name["rag.retrieve"]["end_ns"] <= by_name["chat.completions"]["start_ns"]
+
+
+def test_ask_with_a_corpus_retrieves_only_from_it(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+
+    _, record, _ = ask(workspace, servers, "pods and nodes", "--corpus", "beta", "-k", "10")
+
+    retrieved = record["results"]["retrieved"]
+    assert retrieved
+    assert {hit["corpus"] for hit in retrieved} == {"beta"}
+    assert record["workload"]["retrieval"]["corpus"] == "beta"
+
+
+def test_ask_refuses_a_corpus_that_is_not_indexed(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers, "--corpus", "alpha")
+
+    code = cli.main(
+        ["ask", "q", *flags(workspace), "--corpus", "beta",
+         "--server-manifest", str(workspace / "manifest.json")],
+        transport=servers.transport(),
+    )
+
+    assert code == 2
+    assert "not in the index" in capsys.readouterr().err
+
+
+def test_verify_search_agrees_with_qdrant_and_catches_a_wrong_answer(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    questions = ["--question", "alpha=split an array", "--question", "beta=pod limits"]
+
+    assert cli.main(["verify-search", *flags(workspace), "-k", "3", *questions],
+                    transport=servers.transport()) == 0
+    assert "4 of 4 searches match" in capsys.readouterr().out
+
+    points = servers.qdrant.collections["rag-baseline"]
+    first = min(points)
+    points[first]["vector"] = [-x for x in points[first]["vector"]]
+    original = servers.qdrant.handle
+
+    def stale(request: httpx.Request) -> httpx.Response:
+        response = original(request)
+        if request.url.path.endswith("/points/scroll"):
+            data = response.json()
+            for point in data["result"]["points"]:
+                if point["id"] == first:
+                    point["vector"] = [-x for x in point["vector"]]
+            return httpx.Response(200, json=data)
+        return response
+
+    servers.qdrant.handle = stale
+    code = cli.main(["verify-search", *flags(workspace), "-k", "100", *questions],
+                    transport=servers.transport())
+    assert code == 1
+
+
+def test_compare_accepts_ties_in_either_order():
+    got = [Hit(2, 0.9, {}), Hit(1, 0.9, {}), Hit(3, 0.5, {})]
+    assert compare("q", None, got, [(1, 0.9), (2, 0.9), (3, 0.5)]).ok
+    assert not compare("q", None, got, [(1, 0.9), (2, 0.9), (4, 0.5)]).ok
+    assert not compare("q", None, got[:2], [(1, 0.9), (2, 0.9), (3, 0.5)]).ok
+
+
+def test_brute_force_top_k_filters_by_corpus_and_normalizes():
+    points = [(0, "a", [1.0, 0.0]), (1, "b", [2.0, 0.1]), (2, "a", [0.0, 3.0])]
+
+    assert [pid for pid, _ in brute_force_top_k([1.0, 0.0], points, 2, None)] == [0, 1]
+    assert [pid for pid, _ in brute_force_top_k([1.0, 0.0], points, 2, "a")] == [0, 2]
+
+
+def test_a_different_embedding_model_or_revision_is_refused():
+    index = {
+        "embedding": {"model": EMBED_MODEL},
+        "embedding_server": {"manifest": manifest(EMBED_MODEL, 8001)},
+    }
+    same = {"endpoint": {"models": [{"id": EMBED_MODEL}]}, "manifest": manifest(EMBED_MODEL, 8001)}
+    check_embedding_server(index, same)
+
+    with pytest.raises(IndexMismatch):
+        check_embedding_server(index, {**same, "endpoint": {"models": [{"id": "other/model"}]}})
+    moved = manifest(EMBED_MODEL, 8001)
+    moved["model"]["snapshot"]["revision"] = "newer"
+    with pytest.raises(IndexMismatch):
+        check_embedding_server(index, {**same, "manifest": moved})
+
+
+def test_cited_numbers_reads_brackets_and_lists():
+    assert prompt.cited_numbers("a [2] b [1][2] c [3, 4] d [5，6]") == [2, 1, 3, 4, 5, 6]

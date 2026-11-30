@@ -30,7 +30,7 @@ collapse runs of blank lines outside code blocks.
 import html
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 FORMATS = ("lodash", "mdx", "hugo")
 
