@@ -533,7 +533,7 @@ Trace 的根是 `rag.index`，每份語料一個 `rag.corpus`，底下是 `rag.p
 | `environment.server` | LLM endpoint 的事實與 manifest，與 `chat` 相同 |
 | `environment.embedding_server`、`environment.vector_db` | 同上；`vector_db` 另有 collection 的 point 數 |
 | `workload.question` | 問題 |
-| `workload.index` | `index.json` 中會影響結果的部分：建立索引的 `index_run_id`、語料與 commit、解析器、切塊設定、embedding 設定、distance 與維度、總數，以及建立索引時的 embedding server manifest |
+| `workload.index` | `index.json` 中會影響結果的部分：建立索引的 `index_run_id`、語料與 commit、解析器、切塊設定、embedding 設定、distance 與維度、文件數、chunk 數與 point 數（`counts`，不含建立索引的耗時），以及建立索引時的 embedding server manifest |
 | `workload.retrieval` | `k`、`corpus`、distance、搜尋參數（`exact: true`）、問題的前綴 |
 | `workload.prompt` | 模板全文與 SHA-256 |
 | `workload.request` | LLM 請求的參數，與 `chat` 相同 |

@@ -60,14 +60,20 @@ def check_embedding_server(index: dict[str, Any], server: dict[str, Any]) -> Non
 
 
 def index_workload(index: dict[str, Any]) -> dict[str, Any]:
-    """The parts of the index description that can change an answer."""
+    """The parts of the index description that can change an answer.
+
+    Build timings stay out, so `runs diff` of two asks shows settings only.
+    """
+    totals = index.get("totals", {})
     return {
         key: index.get(key)
         for key in (
-            "index_run_id", "collection", "corpora", "parser", "chunker", "embedding",
-            "vector_db", "totals",
+            "index_run_id", "collection", "corpora", "parser", "chunker", "embedding", "vector_db",
         )
-    } | {"embedding_server_manifest": index.get("embedding_server", {}).get("manifest")}
+    } | {
+        "counts": {key: totals.get(key) for key in ("documents", "chunks", "points")},
+        "embedding_server_manifest": index.get("embedding_server", {}).get("manifest"),
+    }
 
 
 async def ask(
