@@ -494,7 +494,7 @@ uv run rag ask "如何限制容器可以使用的 CPU 與記憶體？" --corpus 
 
 搜尋是精確搜尋（`"params": {"exact": true}`），以 cosine 相似度掃過全部向量，不經過 HNSW 索引。問題原樣送去 embedding：bge-m3 的模型卡說明 dense 檢索的問題與段落都不需要加指令前綴。
 
-Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板。System message 要求只根據編號的來源回答、在每個論點後以 `[1]`、`[2][3]` 引用、來源沒有答案時直說、以問題的語言回答。User message 依序列出 `[n] <語料>: <路徑> > <標題階層>` 與段落文字，最後是問題。回答中的 `[n]`、`[n, m]` 都算引用；引用了不存在的編號時另外列出。
+Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板。System message 要求只根據編號的來源回答、在每個論點後以 `[1]`、`[2][3]` 引用、來源沒有答案時直說、以問題的語言回答。User message 依序列出 `[n] <語料>: <路徑> > <標題階層>` 與段落文字，最後是問題。回答中的 `[n]`、`[n][m]`、`[n, m]` 都算引用，但程式碼區塊、行內程式碼與緊接在英數字後的方括號（例如 `deep[0]`）不算；引用了不存在的編號時另外列出。
 
 開始前，`rag ask` 確認三件事，不符合時結束碼為 2：embedding server 提供的模型與建立索引時相同，兩邊 manifest 的模型 revision 相同，Qdrant 的 point 數等於 `index.json` 記錄的數目。
 

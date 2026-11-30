@@ -448,3 +448,12 @@ def test_a_different_embedding_model_or_revision_is_refused():
 
 def test_cited_numbers_reads_brackets_and_lists():
     assert prompt.cited_numbers("a [2] b [1][2] c [3, 4] d [5，6]") == [2, 1, 3, 4, 5, 6]
+
+
+def test_cited_numbers_ignores_indexes_in_code_and_after_names():
+    answer = (
+        "Use `_.cloneDeep` [2].\n\n```js\nconsole.log(deep[0] === objects[0]); // [7]\n```\n"
+        "`deep[0]` is new, and deep[1] too [3]."
+    )
+    assert prompt.cited_numbers(answer) == [2, 3]
+    assert prompt.cited_numbers("state 會被保留[4]，也可以重置[1][5]。") == [4, 1, 5]

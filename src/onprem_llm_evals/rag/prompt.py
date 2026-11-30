@@ -31,7 +31,11 @@ Question: {question}"""
 TEMPLATE = "\n\n---\n\n".join((SYSTEM, SOURCE, USER))
 TEMPLATE_SHA256 = hashlib.sha256(TEMPLATE.encode()).hexdigest()
 
-CITATION = re.compile(r"\[(\d+(?:\s*[,，]\s*\d+)*)\]")
+# A run of `[1]`, `[1][2]` or `[1, 2]` not attached to a preceding identifier,
+# so `items[0]` in prose is not a citation. ASCII only: Chinese answers put
+# citations right after a character, as in `保留[4]`.
+CITATIONS = re.compile(r"(?<![A-Za-z0-9_\])])((?:\[\d+(?:\s*[,，]\s*\d+)*\])+)")
+CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.S)
 
 
 @dataclass(frozen=True)
@@ -58,11 +62,13 @@ def messages(question: str, sources: list[Source]) -> list[Message]:
 
 
 def cited_numbers(answer: str) -> list[int]:
-    """Source numbers the answer cites, in order of first appearance."""
+    """Source numbers the answer cites, in order of first appearance.
+
+    Code blocks and inline code are skipped: `deep[0]` is an index, not a source.
+    """
     seen: list[int] = []
-    for match in CITATION.finditer(answer):
-        for part in re.split(r"\s*[,，]\s*", match.group(1)):
-            number = int(part)
+    for match in CITATIONS.finditer(CODE.sub(" ", answer)):
+        for number in map(int, re.findall(r"\d+", match.group(1))):
             if number not in seen:
                 seen.append(number)
     return seen
