@@ -83,7 +83,10 @@ content_type: concept
 
 <!-- overview -->
 
-A Pod runs {{< glossary_tooltip text="containers" term_id="container" >}} together.
+A Pod runs {{< glossary_tooltip text="containers" term_id="container" >}} together
+on a {{< glossary_tooltip term_id="node" >}}; see {{< api-reference page="core/pod-v1" >}}.
+
+Write `{{</* note */>}}` to add a note.
 
 {{< comment >}}
 Hidden from readers.
@@ -98,6 +101,8 @@ Set limits.
 {{< feature-state for_k8s_version="v1.25" state="stable" >}}
 
 {{< include "task-tutorial-prereqs.md" >}}
+
+{{< glossary_definition term_id="pod" length="all" >}}
 
 {{< highlight yaml >}}
 kind: Pod
@@ -159,7 +164,8 @@ def test_hugo_renders_text_shortcodes_and_counts_dropped_ones():
     document = parse("kubernetes", "content/en/docs/concepts/pods.md", HUGO, "hugo")
 
     assert document.title == "Pods"
-    assert "A Pod runs containers together." in document.text
+    assert "A Pod runs containers together\non a node; see core/pod-v1." in document.text
+    assert "Write `{{< note >}}` to add a note." in document.text
     assert "Hidden from readers." not in document.text
     assert "Note:\nSet limits." in document.text
     assert "FEATURE STATE: Kubernetes v1.25 [stable]" in document.text
@@ -169,6 +175,8 @@ def test_hugo_renders_text_shortcodes_and_counts_dropped_ones():
     assert "See [Pods](/docs/concepts/workloads/pods)." in document.text
     assert "overview" not in document.text
     assert document.dropped["shortcode:include"] == 1
+    assert document.dropped["shortcode:glossary_definition"] == 1
+    assert "\npod\n" not in document.text
     assert document.dropped["shortcode:skew"] == 1
     assert document.dropped["shortcode:comment"] == 1
     assert document.dropped["html_comment"] == 1

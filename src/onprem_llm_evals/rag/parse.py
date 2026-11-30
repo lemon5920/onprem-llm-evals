@@ -309,6 +309,8 @@ SHORTCODE = re.compile(
     r"\{\{([<%])\s*(/?)\s*([\w/.-]+)((?:[^{}]|\{[^{}]*\})*?)\s*/?\s*[%>]\}\}", re.S
 )
 SHORTCODE_ARG = re.compile(r"""(?:([\w-]+)\s*=\s*)?(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^\s"']+))""")
+# `{{</* note */>}}` is how the docs show shortcode syntax; Hugo prints it as `{{< note >}}`.
+HUGO_ESCAPED = re.compile(r"\{\{([<%])/\*\s*(.*?)\s*\*/([%>])\}\}", re.S)
 HUGO_COMMENT = re.compile(
     r"\{\{[<%]\s*comment\s*[%>]\}\}.*?\{\{[<%]\s*/comment\s*[%>]\}\}", re.S
 )
@@ -328,8 +330,12 @@ HUGO_HEADINGS = {
 HUGO_LABELS = {"note": "Note:", "caution": "Caution:", "warning": "Warning:"}
 # Paired shortcodes whose tags are dropped and whose content is kept.
 HUGO_CONTAINERS = {"tabs", "table", "example", "pageinfo", "tutorials/modules", "tutorials/carousel"}
+# Shortcodes that render content from files outside the corpus paths.
+HUGO_EXTERNAL = {"include", "code_sample", "glossary_definition"}
 # Attributes that carry the text a shortcode renders, in order of preference.
-HUGO_TEXT_ATTRS = ("text", "title", "summary", "name", "caption")
+# A glossary tooltip without `text` shows its term, and an API reference
+# without `text` links its page.
+HUGO_TEXT_ATTRS = ("text", "title", "summary", "name", "caption", "term_id", "page")
 
 
 def _hugo_args(raw: str) -> tuple[list[str], dict[str, str]]:
@@ -347,6 +353,13 @@ def _hugo_args(raw: str) -> tuple[list[str], dict[str, str]]:
 def _hugo_shortcodes(body: str, dropped: Counter[str]) -> str:
     body, comments = HUGO_COMMENT.subn("", body)
     dropped["shortcode:comment"] += comments
+    literals: list[str] = []
+
+    def hold(match: re.Match[str]) -> str:
+        literals.append(f"{{{{{match.group(1)} {match.group(2)} {match.group(3)}}}}}")
+        return f"\x00{len(literals) - 1}\x00"
+
+    body = HUGO_ESCAPED.sub(hold, body)
 
     def replace(match: re.Match[str]) -> str:
         closing, name = match.group(2) == "/", match.group(3)
@@ -369,6 +382,9 @@ def _hugo_shortcodes(body: str, dropped: Counter[str]) -> str:
                 f"FEATURE STATE: Kubernetes {named.get('for_k8s_version', '')} "
                 f"[{named.get('state', '')}]"
             )
+        if name in HUGO_EXTERNAL:
+            dropped[f"shortcode:{name}"] += 1
+            return ""
         for attr in HUGO_TEXT_ATTRS:
             if attr in named:
                 return named[attr]
@@ -377,4 +393,5 @@ def _hugo_shortcodes(body: str, dropped: Counter[str]) -> str:
         dropped[f"shortcode:{name}"] += 1
         return ""
 
-    return SHORTCODE.sub(replace, body)
+    body = SHORTCODE.sub(replace, body)
+    return re.sub("\x00(\\d+)\x00", lambda match: literals[int(match.group(1))], body)

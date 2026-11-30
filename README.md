@@ -429,7 +429,7 @@ uv run rag fetch --corpus react
 | --- | --- | --- |
 | `lodash` | 目錄（TOC）、每個函式下的原始碼與 npm 連結圖示、`---` 分隔線、回到目錄的連結定義 | `<h3><code>_.chunk(array, [size=1])</code></h3>` 轉成 `### _.chunk(array, [size=1])` |
 | `mdx` | `import`、`export` 行、`{/* */}` 註解（包含標題後的 `{/*id*/}`）、JSX 元件的標籤（`<Sandpack>`、`<Note>`、`<Diagram ...>` 等，含跨行的開始標籤） | 元件內的文字與程式碼保留；元件的 `title` 屬性保留成一行文字 |
-| `hugo` | `comment` shortcode 及其內容；取外部內容的 shortcode（`include`、`code_sample`、`glossary_definition`）；網站參數（`param`、`skew`、`latest-version` 等）；其他未列出的 shortcode | 帶文字的 shortcode 換成文字（`glossary_tooltip`、`link`、`api-reference` 的 `text`，`tab` 的 `name`，`details` 的 `summary`，`figure` 的 `title`）；`ref`、`relref` 換成路徑；`heading "whatsnext"` 換成網站顯示的標題（`What's next`）；`note`、`caution`、`warning` 換成 `Note:` 等標籤，保留內容；`feature-state` 換成 `FEATURE STATE: Kubernetes v1.25 [stable]`；`highlight`、`mermaid` 換成程式碼區塊 |
+| `hugo` | `comment` shortcode 及其內容；取外部內容的 shortcode（`include`、`code_sample`、`glossary_definition`）；網站參數（`param`、`skew`、`latest-version` 等）；其他未列出的 shortcode | 帶文字的 shortcode 換成文字（`glossary_tooltip`、`link`、`api-reference` 的 `text`，沒有 `text` 時用 `glossary_tooltip` 的 `term_id` 與 `api-reference` 的 `page`；`tab` 的 `name`，`details` 的 `summary`，`figure` 的 `title`）；文件中示範 shortcode 語法的跳脫寫法 `{{</* note */>}}` 保留成 `{{< note >}}`；`ref`、`relref` 換成路徑；`heading "whatsnext"` 換成網站顯示的標題（`What's next`）；`note`、`caution`、`warning` 換成 `Note:` 等標籤，保留內容；`feature-state` 換成 `FEATURE STATE: Kubernetes v1.25 [stable]`；`highlight`、`mermaid` 換成程式碼區塊 |
 
 Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則在程式碼區塊內也套用：`` curl https://dl.k8s.io/v{{< skew currentVersion >}}/... `` 解析成 `curl https://dl.k8s.io/v/...`。
 
