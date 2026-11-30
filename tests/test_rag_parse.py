@@ -47,6 +47,8 @@ import {Sandpack} from 'components';
 
 ## Reference {/*reference*/}
 
+### \\</> `setValue:` {#setvalue}
+
 Render `<div>` here, not <Counter />.
 
 <Admonition type="important" title="Rules">
@@ -92,7 +94,7 @@ Write `{{</* note */>}}` to add a note.
 Hidden from readers.
 {{< /comment >}}
 
-## Limits
+## Limits {#limits}
 
 {{< note >}}
 Set limits.
@@ -145,6 +147,7 @@ def test_mdx_drops_components_and_keeps_their_text_and_code():
     assert document.text.startswith("# useState\n")
     assert "`useState` lets you add a state variable to your component." in document.text
     assert "## Reference\n" in document.text
+    assert "### </> `setValue:`\n" in document.text
     assert "Render `<div>` here, not ." in document.text
     assert "Rules\n\nKeep this." in document.text
     assert "Caption text." in document.text
@@ -167,7 +170,8 @@ def test_hugo_renders_text_shortcodes_and_counts_dropped_ones():
     assert "A Pod runs containers together\non a node; see core/pod-v1." in document.text
     assert "Write `{{< note >}}` to add a note." in document.text
     assert "Hidden from readers." not in document.text
-    assert "Note:\nSet limits." in document.text
+    assert "## Limits\n\nNote:\nSet limits." in document.text
+    assert document.dropped["heading_id"] == 1
     assert "FEATURE STATE: Kubernetes v1.25 [stable]" in document.text
     assert "```yaml\nkind: Pod\n```" in document.text
     assert "curl -LO https://dl.k8s.io/v/kubectl" in document.text

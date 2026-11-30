@@ -14,7 +14,8 @@ Formats:
 - `mdx`: react.dev and react-hook-form. Front matter, `import`/`export`
   lines, `{/* */}` comments, and JSX component tags are dropped; text and
   code blocks inside components are kept. A component's `title` attribute
-  is kept as a line of text.
+  is kept as a line of text, and MDX escapes (a backslash before `<` or `{`)
+  become the character.
 - `hugo`: the Kubernetes website. Shortcodes that carry text are replaced by
   it (`glossary_tooltip`, `ref`, `heading`, `feature-state`, `note`, ...);
   `highlight` and `mermaid` become code fences; shortcodes that pull in
@@ -22,9 +23,10 @@ Formats:
   `glossary_definition`) or render site parameters (`param`, `skew`) are
   dropped.
 
-All formats drop HTML comments and inline HTML tags (keeping their text),
-take the document title from front matter or the first `#` heading, and
-collapse runs of blank lines outside code blocks.
+All formats drop HTML comments, inline HTML tags (keeping their text), and
+heading anchors such as `{#title-id}`. They take the document title from
+front matter or the first `#` heading and collapse runs of blank lines
+outside code blocks.
 """
 
 import html
@@ -90,6 +92,10 @@ JSX_OPEN_START = re.compile(r"<[A-Z][\w.]*(\s|$)")
 JSX_TITLE = re.compile(r"""\btitle=(?:"([^"]*)"|'([^']*)')""")
 MDX_COMMENT = re.compile(r"\{/\*.*?\*/\}")
 MDX_ESM = re.compile(r"^(import|export)\s")
+# `\<` and `\{` are how MDX writes a literal `<` or `{`.
+MDX_ESCAPE = re.compile(r"\\([<>{}])")
+# `## Title {#title-id}` sets a heading's anchor in Hugo and in MDX.
+HEADING_ID = re.compile(r"[ \t]*\{#[\w.:-]+\}[ \t]*$")
 
 
 class _Builder:
@@ -152,7 +158,7 @@ def parse(corpus: str, path: str, source: str, fmt: str) -> Document:
         title=title,
         text=text,
         headings=headings,
-        dropped=dict(sorted(dropped.items())),
+        dropped={kind: count for kind, count in sorted(dropped.items()) if count},
         source_chars=len(source),
     )
 
@@ -211,7 +217,11 @@ def _line_pass(body: str, fmt: str, builder: _Builder, dropped: Counter[str]) ->
                 index += 1
         if fmt == "lodash" and _lodash_drop_line(line, dropped):
             continue
-        builder.prose(_transform_prose(line, fmt, dropped))
+        line = _transform_prose(line, fmt, dropped)
+        if HEADING.match(line) and HEADING_ID.search(line):
+            dropped["heading_id"] += 1
+            line = HEADING_ID.sub("", line)
+        builder.prose(line)
 
 
 def _unclosed_jsx_tag(line: str) -> bool:
@@ -251,6 +261,7 @@ def _clean_markup(text: str, fmt: str, dropped: Counter[str]) -> str:
     if fmt == "mdx":
         text = MDX_COMMENT.sub(lambda _: _count(dropped, "mdx_comment"), text)
         text = JSX_TAG.sub(lambda match: _jsx_replacement(match, dropped), text)
+        text = MDX_ESCAPE.sub(r"\1", text)
     text = HTML_TAG.sub(lambda match: _html_replacement(match, dropped), text)
     return html.unescape(text) if "&" in text else text
 
