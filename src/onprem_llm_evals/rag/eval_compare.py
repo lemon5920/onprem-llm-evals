@@ -30,6 +30,7 @@ from onprem_llm_evals.rag.retrieval_eval import (
     originals,
     rank,
     read_eval_run,
+    strategy_label,
     table,
     within_budget,
 )
@@ -53,7 +54,7 @@ def read_runs(runs_dir: Path, run_ids: Sequence[str]) -> list[dict[str, Any]]:
 
 
 def label(record: dict[str, Any]) -> str:
-    return record["workload"]["index"]["collection"]
+    return f"{record['workload']['index']['collection']}/{strategy_label(record)}"
 
 
 def labels(records: list[dict[str, Any]]) -> list[str]:

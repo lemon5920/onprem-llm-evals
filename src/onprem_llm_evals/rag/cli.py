@@ -9,7 +9,8 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.rag import chunk_stats, embed, eval_compare, qdrant, questions, retrieval_eval
+from onprem_llm_evals.rag import bm25, chunk_stats, embed, eval_compare, qdrant, questions, rerank, retrieval_eval
+from onprem_llm_evals.rag.strategies import FIRST_STAGES, RRF_K, Strategy
 from onprem_llm_evals.rag.ask import AskSettings, IndexMismatch, ask
 from onprem_llm_evals.rag.chunk import CHUNKERS, make_chunker
 from onprem_llm_evals.rag.corpus import (
@@ -125,6 +126,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_index_flags(eval_parser)
     eval_parser.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
     eval_parser.add_argument("--depth", type=int, default=retrieval_eval.DEFAULT_DEPTH)
+    eval_parser.add_argument("--strategy", choices=FIRST_STAGES, default="dense", help="first-stage retrieval")
+    eval_parser.add_argument("--rerank", action="store_true", help="rerank the first stage's top N (dense or hybrid)")
+    eval_parser.add_argument("--rerank-top", type=int, default=rerank.DEFAULT_TOP)
+    eval_parser.add_argument("--rrf-k", type=int, default=RRF_K, help="hybrid: the reciprocal rank fusion constant")
+    eval_parser.add_argument("--bm25-k1", type=float, default=bm25.K1)
+    eval_parser.add_argument("--bm25-b", type=float, default=bm25.B)
+    eval_parser.add_argument("--reranker-base-url", default=rerank.DEFAULT_BASE_URL)
+    eval_parser.add_argument("--reranker-model", default=rerank.DEFAULT_MODEL)
+    eval_parser.add_argument("--reranker-manifest", type=Path, default=rerank.DEFAULT_MANIFEST)
     eval_parser.add_argument(
         "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
         help="answer spans to score against: direct (the primary gold set) or all",
@@ -284,13 +294,25 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                     args.server_manifest, args.embedding_manifest, args.runs_dir,
                 )
         if args.command == "eval-retrieval":
+            strategy = Strategy(
+                first=args.strategy,
+                reranker=rerank.Settings(args.reranker_model, args.rerank_top) if args.rerank else None,
+                bm25_settings=bm25.Settings(args.bm25_k1, args.bm25_b),
+                rrf_k=args.rrf_k,
+            )
             settings = retrieval_eval.EvalSettings(
                 bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, depth=args.depth,
-                gold=args.gold,
+                gold=args.gold, strategy=strategy,
             )
-            return await retrieval_eval.evaluate(
-                settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir
-            )
+            if not strategy.reranker:
+                return await retrieval_eval.evaluate(
+                    settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir
+                )
+            async with _client(args.reranker_base_url, transport) as rerank_client:
+                return await retrieval_eval.evaluate(
+                    settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir,
+                    rerank_client, args.reranker_manifest,
+                )
         return await _verify(args, embed_client, qdrant_client)
 
 

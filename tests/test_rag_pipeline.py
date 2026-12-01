@@ -11,13 +11,15 @@ import httpx
 import pytest
 
 from onprem_llm_evals import runs
-from onprem_llm_evals.rag import cli, prompt
+from onprem_llm_evals.rag import bm25, cli, prompt
 from onprem_llm_evals.rag.ask import IndexMismatch, check_embedding_server
 from onprem_llm_evals.rag.qdrant import Hit
+from onprem_llm_evals.rag.strategies import fuse
 from onprem_llm_evals.rag.verify import brute_force_top_k, compare
 
 LLM_MODEL = "org/llm-4bit"
 EMBED_MODEL = "BAAI/bge-m3"
+RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 DIMENSIONS = 16
 ANSWER = "Use `_.chunk` [1]. It splits arrays [1][2]. See also [9]."
 
@@ -147,6 +149,7 @@ class Servers:
         self.qdrant = FakeQdrant()
         self.chat_bodies: list[dict] = []
         self.embedded: list[str] = []
+        self.reranked: list[dict] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         port = request.url.port
@@ -164,6 +167,16 @@ class Servers:
                 "data": [{"index": 0, "embedding": fake_vector(text)}],
                 "usage": {"prompt_tokens": len(text.split()) + 2, "total_tokens": 0},
             })
+        if port == 8002:
+            if request.url.path == "/v1/models":
+                return models_response(RERANK_MODEL, 8192)
+            body = json.loads(request.content)
+            self.reranked.append(body)
+            words = set(body["query"].lower().split())
+            return httpx.Response(200, json={"results": [
+                {"index": i, "relevance_score": float(len(words & set(doc.lower().split()))) - i / 1000}
+                for i, doc in reversed(list(enumerate(body["documents"])))
+            ]})
         if request.url.path == "/v1/models":
             return models_response(LLM_MODEL, 8192)
         body = json.loads(request.content)
@@ -210,6 +223,7 @@ def workspace(tmp_path: Path) -> Path:
     (tmp_path / "corpora.toml").write_text("\n".join(entries))
     (tmp_path / "embedding-manifest.json").write_text(json.dumps(manifest(EMBED_MODEL, 8001)))
     (tmp_path / "manifest.json").write_text(json.dumps(manifest(LLM_MODEL, 8000)))
+    (tmp_path / "reranker-manifest.json").write_text(json.dumps(manifest(RERANK_MODEL, 8002)))
     return tmp_path
 
 
@@ -675,7 +689,7 @@ def test_compare_and_paired_read_runs_on_one_bank_and_refuse_two_banks(workspace
     assert "-- strict hit within a character budget" in out
     assert cli.main(["eval-paired", deep["run_id"], heading["run_id"], "-k", "1", "--budget", "300", *runs_flag]) == 0
     out = capsys.readouterr().out
-    assert "A = rag-baseline, B = rag-heading" in out
+    assert "A = rag-baseline/dense, B = rag-heading/dense" in out
     assert "-- k=1, hit only in A" in out and "-- 300 chars, hit only in B" in out
 
     entries = [json.loads(line) for line in bank.read_text().splitlines()]
@@ -686,6 +700,60 @@ def test_compare_and_paired_read_runs_on_one_bank_and_refuse_two_banks(workspace
                     ["eval-paired", deep["run_id"], edited["run_id"]]):
         assert cli.main([*command, *runs_flag]) == 2
         assert "different question banks" in capsys.readouterr().err
+
+
+def test_strategies_rank_the_same_points_and_record_only_their_settings(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+    rerank_flags = ["--reranker-manifest", str(workspace / "reranker-manifest.json"), "--rerank-top", "3"]
+
+    _, dense, _ = eval_retrieval(workspace, servers, "--depth", "6")
+    _, lexical, _ = eval_retrieval(workspace, servers, "--depth", "6", "--strategy", "bm25")
+    _, hybrid, _ = eval_retrieval(workspace, servers, "--depth", "6", "--strategy", "hybrid")
+    _, reranked, spans = eval_retrieval(
+        workspace, servers, "--depth", "6", "--strategy", "hybrid", "--rerank", *rerank_flags
+    )
+
+    points = servers.qdrant.collections["rag-baseline"]
+    indexes = bm25.build(
+        [{"id": pid, "corpus": p["payload"]["corpus"], "text": p["payload"]["text"]} for pid, p in points.items()],
+        bm25.Settings(),
+    )
+    by_id = {name: {q["id"]: q for q in run["results"]["questions"]} for name, run in
+             (("dense", dense), ("bm25", lexical), ("hybrid", hybrid), ("rerank", reranked))}
+    for qid, question in by_id["bm25"].items():
+        for scope in ("corpus", "all"):
+            expected = indexes[question["corpus"] if scope == "corpus" else None].search(question["question"], 6)
+            assert [i["point_id"] for i in question["scopes"][scope]["ranking"]] == [pid for pid, _ in expected]
+            fused = fuse(
+                [[Hit(i["point_id"], i["score"], {}) for i in by_id[name][qid]["scopes"][scope]["ranking"]]
+                 for name in ("dense", "bm25")],
+                60, 6,
+            )
+            hybrid_ranking = by_id["hybrid"][qid]["scopes"][scope]["ranking"]
+            assert [i["point_id"] for i in hybrid_ranking] == [h.point_id for h in fused]
+            reranked_ranking = by_id["rerank"][qid]["scopes"][scope]["ranking"]
+            assert [i["first_stage_rank"] for i in reranked_ranking[3:]] == list(range(4, len(hybrid_ranking) + 1))
+            assert sorted(i["point_id"] for i in reranked_ranking[:3]) == sorted(i["point_id"] for i in hybrid_ranking[:3])
+            assert [i["point_id"] for i in reranked_ranking[3:]] == [i["point_id"] for i in hybrid_ranking[3:]]
+    assert len(servers.reranked) == 3
+    assert [span["name"] for span in spans].count("rag.rerank") == 3
+
+    strategy = reranked["workload"]["retrieval"]["strategy"]
+    assert strategy["name"] == "hybrid+rerank"
+    assert strategy["fusion"]["k"] == 60 and strategy["bm25"]["k1"] == 1.2 and strategy["rerank"]["top"] == 3
+    assert reranked["environment"]["reranker_server"]["manifest"]["model"]["id"] == RERANK_MODEL
+    assert dense["workload"]["retrieval"]["strategy"] == {"name": "dense", "first_stage": "dense"}
+    for other in (lexical, hybrid):
+        changed = [path for path, _, _ in runs.differences(dense, other)]
+        assert changed and all(path.startswith("workload.retrieval.strategy.") for path in changed), changed
+    changed = [path for path, _, _ in runs.differences(hybrid, reranked)]
+    assert all(path.startswith(("workload.retrieval.strategy.", "environment.reranker_server")) for path in changed)
+
+    code, _, _ = eval_retrieval(workspace, servers, "--strategy", "bm25", "--rerank", *rerank_flags)
+    assert code == 2
+    assert "not bm25" in capsys.readouterr().err
 
 
 def test_eval_misses_lists_gold_and_retrieved_passages(workspace, capsys):

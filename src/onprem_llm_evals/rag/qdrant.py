@@ -113,6 +113,6 @@ async def scroll_vectors(
 async def scroll_payloads(
     client: httpx.AsyncClient, name: str, fields: list[str], page: int = 1000
 ) -> list[dict[str, Any]]:
-    """The named payload fields of every point, without vectors."""
+    """Each point's id and the named payload fields, without vectors."""
     points = await _scroll(client, name, {"with_payload": fields, "with_vector": False}, page)
-    return [point["payload"] for point in points]
+    return [{"id": point["id"], **point["payload"]} for point in points]

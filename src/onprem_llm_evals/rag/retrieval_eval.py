@@ -21,8 +21,10 @@ from typing import Any
 
 import httpx
 
-from onprem_llm_evals.rag import embed, qdrant, questions, score
+from onprem_llm_evals.chat import describe_server
+from onprem_llm_evals.rag import embed, qdrant, questions, rerank, score
 from onprem_llm_evals.rag.ask import IndexMismatch, describe_retrieval, index_workload
+from onprem_llm_evals.rag.strategies import POINT_FIELDS, Retriever, Strategy
 from onprem_llm_evals.rag.index import read_index
 from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, read_run, write_run
 from onprem_llm_evals.trace import Tracer
@@ -71,6 +73,7 @@ class EvalSettings:
     collection: str
     depth: int = DEFAULT_DEPTH
     gold: str = DEFAULT_GOLD
+    strategy: Strategy = Strategy()
 
 
 def with_gold(results: list[dict[str, Any]], gold: str) -> list[dict[str, Any]]:
@@ -319,6 +322,8 @@ def _question_result(entry: dict[str, Any], query_tokens: int, scopes: dict[str,
 
 
 def _ranking(hits: list[qdrant.Hit]) -> list[dict[str, Any]]:
+    """Each hit's rank, point, score, and position; a reranked run also keeps
+    each hit's first-stage rank and score."""
     return [
         {
             "rank": rank_number,
@@ -328,6 +333,7 @@ def _ranking(hits: list[qdrant.Hit]) -> list[dict[str, Any]]:
             "start": hit.payload["start"],
             "end": hit.payload["end"],
             "tokens": hit.payload.get("tokens"),
+            **{key: hit.payload[key] for key in ("first_stage_rank", "first_stage_score") if key in hit.payload},
         }
         for rank_number, hit in enumerate(hits, start=1)
     ]
@@ -354,6 +360,8 @@ async def evaluate(
     qdrant_client: httpx.AsyncClient,
     embedding_manifest: Path,
     runs_dir: Path,
+    rerank_client: httpx.AsyncClient | None = None,
+    reranker_manifest: Path = rerank.DEFAULT_MANIFEST,
 ) -> int:
     if not 1 <= settings.depth:
         raise ValueError(f"depth must be at least 1, got {settings.depth}")
@@ -366,6 +374,25 @@ async def evaluate(
     embedding_server, vector_db = await describe_retrieval(
         index, embed_client, qdrant_client, embedding_manifest, settings.collection
     )
+    strategy = settings.strategy
+    environment_extra: dict[str, Any] = {}
+    if strategy.reranker:
+        if rerank_client is None:
+            raise ValueError("a rerank strategy needs a reranker endpoint")
+        environment_extra["reranker_server"] = await _describe_reranker(
+            rerank_client, reranker_manifest, strategy.reranker.model
+        )
+    points: list[dict[str, Any]] = []
+    if strategy.uses_bm25:
+        with tracer.span("rag.read_points", attributes={"collection": settings.collection}) as span:
+            points = await qdrant.scroll_payloads(qdrant_client, settings.collection, POINT_FIELDS)
+            span.attributes["points"] = len(points)
+        if len(points) != index["totals"]["points"]:
+            raise IndexMismatch(
+                f"read {len(points)} points from {settings.collection}; the index description says "
+                f"{index['totals']['points']}"
+            )
+    retriever = Retriever(strategy, settings.collection, qdrant_client, rerank_client, points)
     results = []
     root_attributes = {"questions": len(entries), "depth": settings.depth}
     with tracer.span("rag.eval_retrieval", attributes=root_attributes) as root:
@@ -376,16 +403,10 @@ async def evaluate(
                         embed_client, embedding.model, embedding.query_prefix + entry["question"]
                     )
                     embed_span.attributes["tokens"] = query.tokens
-                scopes = {}
-                for scope in SCOPES:
-                    corpus = entry["corpus"] if scope == "corpus" else None
-                    attributes = {"scope": scope, "corpus": corpus, "depth": settings.depth, "exact": True}
-                    with tracer.span("rag.retrieve", span, attributes) as retrieve_span:
-                        hits = await qdrant.search(
-                            qdrant_client, settings.collection, query.vector, settings.depth, corpus
-                        )
-                        retrieve_span.attributes["hits"] = len(hits)
-                    scopes[scope] = {"ranking": _ranking(hits)}
+                rankings = await retriever.rank(
+                    entry["question"], entry["corpus"], query.vector, settings.depth, list(SCOPES), tracer, span
+                )
+                scopes = {scope: {"ranking": _ranking(rankings[scope])} for scope in SCOPES}
             results.append(_question_result(entry, query.tokens, scopes))
             if number % 25 == 0 or number == len(entries):
                 print(f"retrieved {number}/{len(entries)}", file=sys.stderr)
@@ -406,6 +427,7 @@ async def evaluate(
             "client": describe_client(),
             "embedding_server": embedding_server,
             "vector_db": vector_db,
+            **environment_extra,
         },
         "workload": {
             "questions": questions.describe(settings.bank, entries),
@@ -416,6 +438,7 @@ async def evaluate(
                 "distance": qdrant.DISTANCE,
                 "search_params": qdrant.SEARCH_PARAMS,
                 "query_prefix": embedding.query_prefix,
+                "strategy": strategy.describe(),
             },
             "scoring": {
                 "ks": ks,
@@ -443,6 +466,22 @@ async def evaluate(
     write_run(run_dir, record, tracer)
     print(f"run_id={run_id} dir={run_dir}")
     return 0
+
+
+async def _describe_reranker(client: httpx.AsyncClient, manifest: Path, model: str) -> dict[str, Any]:
+    """The reranker server's facts, refusing one that does not serve the model."""
+    server, warning = await describe_server(client, manifest)
+    if warning:
+        print(warning.replace("server manifest", "reranker server manifest"), file=sys.stderr)
+    served = server["endpoint"].get("models")
+    if not isinstance(served, list) or model not in [entry.get("id") for entry in served]:
+        raise IndexMismatch(f"the reranker endpoint does not serve {model}; it reports {served}")
+    return server
+
+
+def strategy_label(record: dict[str, Any]) -> str:
+    """A run's strategy; runs from before strategies existed are dense."""
+    return record["workload"]["retrieval"].get("strategy", {}).get("name", "dense")
 
 
 def read_eval_run(runs_dir: Path, run_id: str) -> dict[str, Any]:
