@@ -391,6 +391,20 @@ kill -INT $(lsof -nP -tiTCP:8001 -sTCP:LISTEN)
 lsof -nP -iTCP:8001 -sTCP:LISTEN || echo "port 8001 free"
 ```
 
+#### 重排序伺服器
+
+`rerank` 策略（見「檢索策略」）用一個 cross-encoder 重新排序，模型是 `BAAI/bge-reranker-v2-m3`，固定在 revision `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`，以 HTTP 在 port 8002 提供 `POST /v1/rerank`：
+
+```bash
+scripts/install-infinity.sh      # 一次即可：建立 .engines/infinity
+scripts/serve-reranker.sh        # 前景執行，127.0.0.1:8002
+kill -INT $(lsof -nP -tiTCP:8002 -sTCP:LISTEN)
+```
+
+vLLM-Metal 0.33.0 不能提供這個模型：它的 encoder pooling 只支援 `XLMRobertaModel` 與 bge-m3，不支援 `XLMRobertaForSequenceClassification`（啟動時在 `mlx_lm.models.xlm-roberta` 失敗）。所以重排序伺服器是 Infinity（`infinity-emb` 0.0.80，Torch 2.15.0 在 Apple GPU 上的 MPS，transformers 4.57.6），裝在自己的環境 `.engines/infinity`，以 `--exclude-newer` 固定相依套件的解析日期。`serve-reranker.sh` 先下載固定 revision 的權重，再寫 server manifest 到 `.server/reranker-manifest.json`（引擎 `infinity-emb`、backend `mps`），之後以 `--dtype float16`、`--batch-size 32`、`--url-prefix /v1` 啟動。Infinity 預設回報匿名使用統計，腳本以 `DO_NOT_TRACK=1` 與 `INFINITY_ANONYMOUS_USAGE_STATS=0` 關閉。
+
+模型的輸入上限是 8,192 個 token（tokenizer 的 `model_max_length` 與 `max_position_embeddings` 8194 取小）。重排序的輸入是 `<s> 問題 </s></s> 段落 </s>`，長度等於問題與段落各自的 token 數（各含兩個特殊 token）之和；模型與 bge-m3 用同一個 tokenizer，題庫中最長的問題是 50 個 token，最長的 chunk 是 754 個 token，所以每一對最多 804 個 token，不會被截斷。Infinity 在送入模型前去掉問題與段落頭尾的空白。在 M1 Pro 上同樣的 600 對分數重算兩次逐位元相同；以相反順序送出時分數差最多 4.8e-7，排名不變；float16 與 float32 都約每秒 9 對（lodash 的 1000 字元 chunk）。這些時間只是建立評測的事實，不是效能評測的結果。
+
 建立索引時不需要 LLM server。MLX 引擎在啟動時依可用記憶體決定 KV cache 大小，所以 LLM server 最好在建完索引後才啟動；embedding server、Qdrant 與 LLM server 可以同時執行。
 
 #### 語料
@@ -689,7 +703,35 @@ uv run rag eval-retrieval --collection <其他索引> --rag-dir <其他目錄>
 - `corpus`：只從題目的語料檢索。
 - `all`：不限語料，量測跨語料混淆。
 
-最後印出各表並寫一筆 run record，`results` 中的指標以 `--gold`（預設 `direct`）計算。`--depth` 預設 20；比較 chunk 長度不同的切塊方式時要取得夠深（見下面的字元預算），例如 `--depth 100`。其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。
+最後印出各表並寫一筆 run record，`results` 中的指標以 `--gold`（預設 `direct`）計算。`--strategy` 選擇檢索策略（預設 `dense`，見下一節）。`--depth` 預設 20；比較 chunk 長度不同的切塊方式時要取得夠深（見下面的字元預算），例如 `--depth 100`。其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。
+
+#### 檢索策略
+
+```bash
+uv run rag eval-retrieval --depth 200                                   # dense
+uv run rag eval-retrieval --depth 200 --strategy bm25
+uv run rag eval-retrieval --depth 200 --strategy hybrid
+uv run rag eval-retrieval --depth 200 --rerank                          # dense+rerank
+uv run rag eval-retrieval --depth 200 --strategy hybrid --rerank        # hybrid+rerank
+```
+
+| 策略 | 做法 | 設定（旗標，預設值） |
+| --- | --- | --- |
+| `dense` | 問題的 embedding 以 Qdrant 精確搜尋（cosine），即原本的行為 | |
+| `bm25` | 手寫的 Okapi BM25，對同一批 chunk 排名 | `--bm25-k1` 1.2、`--bm25-b` 0.75 |
+| `hybrid` | `dense` 與 `bm25` 各取到 `--depth`，以 reciprocal rank fusion 合併：段落的分數是它所在的每個排名的 1/(k + 名次) 之和，不做分數正規化；同分時 point ID 小的在前 | `--rrf-k` 60 |
+| `+rerank`（`--rerank`，只能接在 `dense` 或 `hybrid` 之後） | 重排序伺服器為第一階段的前 N 名評分，這 N 名依分數重排（同分時依第一階段的名次），其餘的照第一階段的順序接在後面，所以排名仍有 `--depth` 個段落，字元預算照常可算 | `--rerank-top` 50、`--reranker-base-url` `http://127.0.0.1:8002/v1`、`--reranker-model` `BAAI/bge-reranker-v2-m3`、`--reranker-manifest` `.server/reranker-manifest.json` |
+
+BM25 的細節：
+
+- 段落集合就是索引的 point：從 Qdrant 讀回全部 point 的 payload（含 chunk 文字），所以 BM25 與 `dense` 排名同一批段落。讀回的數目必須等於 `index.json` 記錄的 point 數。
+- 分數是 Σ idf(t)·tf·(k1+1)/(tf + k1·(1 − b + b·|d|/avgdl))，加總問題中不重複的詞；idf(t) = ln(1 + (N − df + 0.5)/(df + 0.5))（Lucene 的形式，詞出現在超過一半的 chunk 時仍為正）。|d| 是 tokenizer 為該 chunk 產生的詞數。沒有任何詞相符的 chunk 不列入排名。同分時 point ID 小的在前。
+- 統計量（N、df、avgdl）屬於搜尋的範圍：`corpus` 範圍是該語料的 chunk，`all` 範圍是整個 collection。
+- Tokenizer：轉小寫；以字母、數字、底線以外的字元切開；camelCase 與 snake_case 的識別字另外產生各部分（`cloneDeep` 產生 `clonedeep`、`clone`、`deep`；`max_wait` 產生 `max_wait`、`max`、`wait`）；中日韓文字以兩個字一組（只有一個字時是那個字）；不做詞幹還原，不用停用詞。
+
+每個策略都把問題 embedding 一次（記錄問題的 token 數），`environment.embedding_server` 與 `vector_db` 的檢查與 `dense` 相同；重排序另外記錄 `environment.reranker_server`（端點的事實與 server manifest，伺服器沒有提供該模型時不執行）。策略與它全部的設定記在 `workload.retrieval.strategy`。重排序的排名中每個段落另記 `first_stage_rank` 與 `first_stage_score`，`score` 是重排序的分數（前 N 名）或第一階段的分數（其餘）。Trace 中每題的 `rag.retrieve` 帶 `strategy` 屬性，重排序是 `rag.rerank`（屬性有成對的數目），BM25 讀 point 是 `rag.read_points`；每題的兩種範圍只送一次重排序請求，涵蓋兩種範圍前 N 名的聯集。
+
+`eval-compare` 與 `eval-paired` 以 `<collection>/<策略>` 標示每次執行，例如 `rag-baseline/hybrid+rerank`。
 
 #### 指標
 
