@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from onprem_llm_evals import runs
 from onprem_llm_evals.rag import cli, prompt
 from onprem_llm_evals.rag.ask import IndexMismatch, check_embedding_server
 from onprem_llm_evals.rag.qdrant import Hit
@@ -414,6 +415,172 @@ def test_verify_search_agrees_with_qdrant_and_catches_a_wrong_answer(workspace, 
     code = cli.main(["verify-search", *flags(workspace), "-k", "100", *questions],
                     transport=servers.transport())
     assert code == 1
+
+
+BANK = [
+    {"id": "a1", "corpus": "alpha", "language": "en", "type": "how-to", "names_api": False,
+     "variant_of": None, "question": "split an array into groups",
+     "answers": [{"doc_id": "alpha/doc/README.md", "quote": "chunk splits an array into groups.",
+                  "source": "authored"}]},
+    {"id": "b1", "corpus": "beta", "language": "en", "type": "how-to", "names_api": False,
+     "variant_of": None, "question": "cpu and memory limits",
+     "answers": [{"doc_id": "beta/docs/limits.md", "quote": "Set cpu and memory limits.",
+                  "source": "authored"}]},
+    {"id": "b1-zh", "corpus": "beta", "language": "zh-TW", "type": "how-to", "names_api": False,
+     "variant_of": "b1", "question": "如何限制 cpu 與記憶體", "answers": []},
+]
+
+
+def eval_retrieval(workspace: Path, servers: Servers, *extra: str) -> tuple[int, dict, list[dict]]:
+    before = set(run_dirs(workspace))
+    code = cli.main(
+        ["eval-retrieval", *flags(workspace), "--bank", str(workspace / "bank.jsonl"), *extra],
+        transport=servers.transport(),
+    )
+    new_runs = set(run_dirs(workspace)) - before
+    if not new_runs:
+        return code, {}, []
+    (run_dir,) = new_runs
+    record = json.loads((run_dir / "run.json").read_text())
+    spans = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    return code, record, spans
+
+
+def resolved_bank(workspace: Path) -> Path:
+    bank = workspace / "bank.jsonl"
+    bank.write_text("".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in BANK))
+    rag = ["--bank", str(bank), "--rag-dir", str(workspace / ".rag")]
+    assert cli.main(["questions", "resolve", *rag]) == 0
+    assert cli.main(["questions", "check", *rag]) == 0
+    return bank
+
+
+def test_eval_retrieval_records_rankings_that_rescore_without_a_server(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    bank = resolved_bank(workspace)
+    embedded = len(servers.embedded)
+    capsys.readouterr()
+
+    code, record, spans = eval_retrieval(workspace, servers, "--depth", "5")
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert len(servers.embedded) - embedded == 3
+    assert "== scope=corpus" in out and "== scope=all" in out
+    assert "-- strict hit (primary)" in out and "-- loose hit" in out
+    assert "recall@5" in out and "recall@10" not in out
+    assert "-- strict hit by names_api" in out
+    workload = record["workload"]
+    assert record["command"] == "rag eval-retrieval"
+    assert workload["questions"] == {
+        "path": str(bank), "sha256": hashlib.sha256(bank.read_bytes()).hexdigest(), "entries": 3,
+    }
+    assert workload["retrieval"]["depth"] == 5
+    assert list(workload["retrieval"]["scopes"]) == ["corpus", "all"]
+    assert workload["retrieval"]["search_params"] == {"exact": True}
+    assert workload["scoring"]["ks"] == [1, 3, 5]
+    assert workload["index"]["chunker"]["size"] == 200
+    assert workload["index"]["embedding_server_manifest"]["model"]["id"] == EMBED_MODEL
+    assert record["environment"]["vector_db"]["points_count"] == len(servers.qdrant.collections["rag-baseline"])
+
+    results = {q["id"]: q for q in record["results"]["questions"]}
+    points = servers.qdrant.collections["rag-baseline"]
+    for question in results.values():
+        filtered = question["scopes"]["corpus"]["ranking"]
+        assert [item["rank"] for item in filtered] == list(range(1, len(filtered) + 1))
+        assert {points[item["point_id"]]["payload"]["corpus"] for item in filtered} == {question["corpus"]}
+        assert len(question["scopes"]["all"]["ranking"]) == 5
+        for item in filtered:
+            payload = points[item["point_id"]]["payload"]
+            assert (item["doc_id"], item["start"], item["end"], item["tokens"]) == (
+                payload["doc_id"], payload["start"], payload["end"], payload["tokens"])
+    assert results["b1-zh"]["answers"] == results["b1"]["answers"]
+    limits = results["b1"]["scopes"]["corpus"]
+    assert limits["strict_rank"] == next(
+        item["rank"] for item in limits["ranking"] if item["doc_id"] == "beta/docs/limits.md")
+    rows = record["results"]["metrics"]
+    beta = next(r for r in rows if (r["scope"], r["criterion"], r["corpus"], r["dimension"])
+                == ("corpus", "strict", "beta", None))
+    assert beta["n"] == 2
+    assert [r["k"] for r in beta["recall"]] == [1, 3, 5]
+    assert {(r["corpus"], r["value"]) for r in rows if r["dimension"] == "language"} >= {
+        ("beta", "zh-tw"), ("alpha", "en"), ("all", "en")}
+
+    names = [span["name"] for span in spans]
+    assert names.count("rag.question") == 3
+    assert names.count("rag.embed_query") == 3
+    assert names.count("rag.retrieve") == 6
+    assert names[0] == "rag.eval_retrieval"
+
+    code, again, _ = eval_retrieval(workspace, servers, "--depth", "5")
+    assert code == 0
+    assert again["results"]["questions"] == record["results"]["questions"]
+    assert again["results"]["metrics"] == record["results"]["metrics"]
+    assert runs.differences(record, again) == []
+
+    capsys.readouterr()
+    assert cli.main(["eval-report", record["run_id"], "--runs-dir", str(workspace / "runs"),
+                     "-k", "2"]) == 0
+    assert "recall@2" in capsys.readouterr().out
+    assert cli.main(["eval-misses", record["run_id"], "--scope", "all", "-k", "1",
+                     "--criterion", "loose", *flags(workspace)[:4]]) == 0
+    misses = capsys.readouterr().out
+    assert "scope=all loose k=1:" in misses
+    assert cli.main(["eval-misses", record["run_id"], "-k", "6", *flags(workspace)[:4]]) == 2
+    assert "between 1 and the run's depth 5" in capsys.readouterr().err
+
+
+def test_eval_misses_lists_gold_and_retrieved_passages(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    bank = resolved_bank(workspace)
+    entries = [json.loads(line) for line in bank.read_text().splitlines()]
+    entries[0]["question"] = "zip"
+    bank.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+    code, record, _ = eval_retrieval(workspace, servers, "--depth", "1")
+    assert code == 0
+    capsys.readouterr()
+
+    assert cli.main(["eval-misses", record["run_id"], "-k", "1", "--corpus", "alpha",
+                     *flags(workspace)[:4]]) == 0
+    out = capsys.readouterr().out
+    assert record["results"]["questions"][0]["scopes"]["corpus"]["strict_rank"] is None
+    assert "1 of 1 questions missed" in out
+    assert "[a1] (how-to, no hit in top 1) zip" in out
+    assert "gold (authored): alpha/doc/README.md [" in out
+    assert "'chunk splits an array into groups.'" in out
+    assert "\n   1. " in out
+    assert "zip groups values." in out
+
+
+def test_eval_retrieval_refuses_a_bank_that_does_not_match_the_index(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    bank = resolved_bank(workspace)
+    entries = [json.loads(line) for line in bank.read_text().splitlines()]
+    entries[0]["answers"][0]["start"] += 1
+    bank.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+
+    code, record, _ = eval_retrieval(workspace, servers)
+
+    assert code == 2
+    assert record == {}
+    assert "quote does not match the canonical text" in capsys.readouterr().err
+
+
+def test_eval_retrieval_refuses_a_collection_with_a_different_point_count(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+    points = servers.qdrant.collections["rag-baseline"]
+    del points[max(points)]
+
+    code, record, _ = eval_retrieval(workspace, servers)
+
+    assert code == 2
+    assert record == {}
+    assert "the index description says" in capsys.readouterr().err
 
 
 def test_compare_accepts_ties_in_either_order():

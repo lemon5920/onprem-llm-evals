@@ -59,6 +59,34 @@ def check_embedding_server(index: dict[str, Any], server: dict[str, Any]) -> Non
         )
 
 
+async def describe_retrieval(
+    index: dict[str, Any],
+    embed_client: httpx.AsyncClient,
+    qdrant_client: httpx.AsyncClient,
+    embedding_manifest: Path,
+    collection: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The embedding server and Qdrant as they are now, refusing any mismatch with the index.
+
+    Returns the `embedding_server` and `vector_db` blocks of a run record.
+    """
+    embedding_server, warning = await describe_server(embed_client, embedding_manifest)
+    if warning:
+        print(warning.replace("server manifest", "embedding server manifest"), file=sys.stderr)
+    check_embedding_server(index, embedding_server)
+    vector_db: dict[str, Any] = {
+        "url_port": qdrant_client.base_url.port, **await qdrant.version(qdrant_client)
+    }
+    info = await qdrant.collection_info(qdrant_client, collection)
+    vector_db["points_count"] = info.get("points_count")
+    if info.get("points_count") != index["totals"]["points"]:
+        raise IndexMismatch(
+            f"collection {collection} has {info.get('points_count')} points; "
+            f"the index description says {index['totals']['points']}; rebuild with `rag index`"
+        )
+    return embedding_server, vector_db
+
+
 def index_workload(index: dict[str, Any]) -> dict[str, Any]:
     """The parts of the index description that can change an answer.
 
@@ -95,20 +123,9 @@ async def ask(
     server, warning = await describe_server(llm_client, server_manifest)
     if warning:
         print(warning, file=sys.stderr)
-    embedding_server, warning = await describe_server(embed_client, embedding_manifest)
-    if warning:
-        print(warning.replace("server manifest", "embedding server manifest"), file=sys.stderr)
-    check_embedding_server(index, embedding_server)
-    vector_db: dict[str, Any] = {
-        "url_port": qdrant_client.base_url.port, **await qdrant.version(qdrant_client)
-    }
-    info = await qdrant.collection_info(qdrant_client, settings.collection)
-    vector_db["points_count"] = info.get("points_count")
-    if info.get("points_count") != index["totals"]["points"]:
-        raise IndexMismatch(
-            f"collection {settings.collection} has {info.get('points_count')} points; "
-            f"the index description says {index['totals']['points']}; rebuild with `rag index`"
-        )
+    embedding_server, vector_db = await describe_retrieval(
+        index, embed_client, qdrant_client, embedding_manifest, settings.collection
+    )
 
     with tracer.span("rag.ask", attributes={"k": settings.k, "corpus": settings.corpus}) as root:
         with tracer.span("rag.embed_query", root, {"model": embedding.model}) as embed_span:

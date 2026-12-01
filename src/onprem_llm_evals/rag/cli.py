@@ -1,4 +1,5 @@
-"""`rag`: fetch the corpora, build the index, ask a question, verify the search."""
+"""`rag`: fetch the corpora, build the index, ask a question, verify the search,
+check the question bank, and evaluate retrieval against it."""
 
 import argparse
 import asyncio
@@ -8,7 +9,7 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.rag import embed, qdrant
+from onprem_llm_evals.rag import embed, qdrant, questions, retrieval_eval
 from onprem_llm_evals.rag.ask import AskSettings, IndexMismatch, ask
 from onprem_llm_evals.rag.chunk import FixedLengthChunker
 from onprem_llm_evals.rag.corpus import (
@@ -90,6 +91,42 @@ def build_parser() -> argparse.ArgumentParser:
         "--question", action="append",
         help="repeatable, as TEXT or CORPUS=TEXT; default: a built-in set of 8",
     )
+    questions_parser = commands.add_parser("questions", help="validate or resolve the question bank")
+    question_commands = questions_parser.add_subparsers(dest="questions_command", required=True)
+    for name, text in (
+        ("check", "validate the bank against the index's canonical texts; exit 1 on any problem"),
+        ("resolve", "fill missing span offsets from their quotes and copy answers onto variants"),
+    ):
+        sub = question_commands.add_parser(name, help=text)
+        sub.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
+        sub.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
+        sub.add_argument("--collection", default=DEFAULT_COLLECTION)
+
+    eval_parser = commands.add_parser(
+        "eval-retrieval", help="score retrieval against the question bank and write a run record"
+    )
+    _add_index_flags(eval_parser)
+    eval_parser.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
+    eval_parser.add_argument("--depth", type=int, default=retrieval_eval.DEFAULT_DEPTH)
+
+    report_parser = commands.add_parser(
+        "eval-report", help="print a retrieval eval run's tables, recomputed from its rankings"
+    )
+    report_parser.add_argument("run_id")
+    report_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    report_parser.add_argument("-k", type=int, action="append", help="repeatable; default: the run's ks")
+
+    misses_parser = commands.add_parser(
+        "eval-misses", help="list the questions a retrieval eval run missed at k"
+    )
+    misses_parser.add_argument("run_id")
+    misses_parser.add_argument("--scope", choices=list(retrieval_eval.SCOPES), default="corpus")
+    misses_parser.add_argument("-k", type=int, default=5)
+    misses_parser.add_argument("--criterion", choices=list(retrieval_eval.CRITERIA), default="strict")
+    misses_parser.add_argument("--corpus", action="append", help="repeatable; default: all")
+    misses_parser.add_argument("--excerpt", type=int, default=240, help="characters of each passage to print")
+    misses_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    misses_parser.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
     return parser
 
 
@@ -98,7 +135,19 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
     try:
         if args.command == "fetch":
             return _fetch(args)
+        if args.command == "questions":
+            return _questions(args)
+        if args.command == "eval-report":
+            return retrieval_eval.print_report(args.runs_dir, args.run_id, args.k)
+        if args.command == "eval-misses":
+            return retrieval_eval.print_misses(
+                args.runs_dir, args.rag_dir, args.run_id, args.scope, args.k, args.criterion,
+                args.corpus, args.excerpt,
+            )
         return asyncio.run(_async_main(args, transport))
+    except retrieval_eval.InvalidBank as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     except (FileNotFoundError, ValueError, RuntimeError, IndexMismatch) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -108,6 +157,27 @@ def _fetch(args: argparse.Namespace) -> int:
     for corpus in select(load_corpora(args.corpora_file), args.corpus):
         print(f"{corpus.name}: {fetch(corpus, args.corpora_dir)}")
     return 0
+
+
+def _questions(args: argparse.Namespace) -> int:
+    entries = questions.read_bank(args.bank)
+    documents = questions.load_documents(args.rag_dir, args.collection)
+    if args.questions_command == "resolve":
+        errors = questions.resolve(entries, documents)
+        questions.write_bank(args.bank, entries)
+        for error in errors:
+            print(error, file=sys.stderr)
+        print(f"{args.bank}: {len(entries)} entries, {len(errors)} span(s) not resolved")
+        return 1 if errors else 0
+    problems = questions.check(entries, documents)
+    for problem in problems:
+        print(problem)
+    spans = [span for entry in entries for span in entry.get("answers") or []]
+    print(
+        f"{args.bank}: {len(entries)} entries, {len(spans)} spans, "
+        f"{len(problems)} problem(s) against {args.collection}"
+    )
+    return 1 if problems else 0
 
 
 async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
@@ -143,6 +213,13 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                     settings, llm_client, embed_client, qdrant_client,
                     args.server_manifest, args.embedding_manifest, args.runs_dir,
                 )
+        if args.command == "eval-retrieval":
+            settings = retrieval_eval.EvalSettings(
+                bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, depth=args.depth
+            )
+            return await retrieval_eval.evaluate(
+                settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir
+            )
         return await _verify(args, embed_client, qdrant_client)
 
 

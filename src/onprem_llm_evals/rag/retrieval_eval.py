@@ -1,0 +1,361 @@
+"""Retrieval eval: score the index against the question bank.
+
+Each question is embedded once and searched to a fixed depth in two scopes:
+`corpus` (filtered to the question's corpus) and `all` (no filter). The run
+record keeps every question's ranking as `(rank, point_id, score, doc_id,
+start, end, tokens)` next to its answer spans, so recall at any k up to the
+depth, and the list of misses, can be recomputed later without a server.
+
+This is a quality eval. Stage durations are in the trace only.
+"""
+
+import sys
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from onprem_llm_evals.rag import embed, qdrant, questions, score
+from onprem_llm_evals.rag.ask import IndexMismatch, describe_retrieval, index_workload
+from onprem_llm_evals.rag.index import read_index
+from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, read_run, write_run
+from onprem_llm_evals.trace import Tracer
+
+COMMAND = "rag eval-retrieval"
+DEFAULT_DEPTH = 20
+SCOPES = {
+    "corpus": "retrieval filtered to the question's corpus",
+    "all": "retrieval over every corpus, no filter",
+}
+CRITERIA = {
+    "strict": "some answer span lies entirely inside the union of the top-k passages from its document",
+    "loose": "some top-k passage overlaps some answer span by at least one character",
+}
+BREAKDOWNS = ("language", "type", "names_api")
+ALL = "all"
+
+
+class InvalidBank(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class EvalSettings:
+    bank: Path
+    rag_dir: Path
+    collection: str
+    depth: int = DEFAULT_DEPTH
+
+
+def _passages(items: Sequence[dict[str, Any]]) -> list[score.Passage]:
+    return [score.Passage(item["doc_id"], item["start"], item["end"]) for item in items]
+
+
+def rank(question: dict[str, Any], scope: str, criterion: str) -> int | None:
+    """Recomputed from the stored ranking, never read from a stored rank."""
+    ranking = question["scopes"][scope]["ranking"]
+    return score.RANKERS[criterion](_passages(question["answers"]), _passages(ranking))
+
+
+def _corpora(results: list[dict[str, Any]]) -> list[str]:
+    return list(dict.fromkeys(question["corpus"] for question in results))
+
+
+def groups(results: list[dict[str, Any]]) -> Iterator[tuple[str, str | None, str | None, list[dict[str, Any]]]]:
+    """`(corpus, dimension, value, questions)`: each corpus and all corpora,
+    then each breakdown value within each corpus and within all corpora."""
+    corpora = _corpora(results)
+    for corpus in [*corpora, ALL]:
+        yield corpus, None, None, [q for q in results if corpus in (ALL, q["corpus"])]
+    for dimension in BREAKDOWNS:
+        values = sorted({str(q[dimension]).lower() for q in results})
+        for value in values:
+            for corpus in [*corpora, ALL]:
+                members = [
+                    q for q in results
+                    if corpus in (ALL, q["corpus"]) and str(q[dimension]).lower() == value
+                ]
+                if members:
+                    yield corpus, dimension, value, members
+
+
+def metrics(results: list[dict[str, Any]], ks: Sequence[int]) -> list[dict[str, Any]]:
+    rows = []
+    for scope in SCOPES:
+        for criterion in CRITERIA:
+            for corpus, dimension, value, members in groups(results):
+                ranks = [rank(q, scope, criterion) for q in members]
+                rows.append({
+                    "scope": scope, "criterion": criterion, "corpus": corpus,
+                    "dimension": dimension, "value": value, **score.summarize(ranks, ks),
+                })
+    return rows
+
+
+def context(results: list[dict[str, Any]], ks: Sequence[int]) -> list[dict[str, Any]]:
+    rows = []
+    for scope in SCOPES:
+        for corpus, dimension, _, members in groups(results):
+            if dimension is not None:
+                continue
+            sizes = [
+                [(item["end"] - item["start"], item.get("tokens")) for item in q["scopes"][scope]["ranking"]]
+                for q in members
+            ]
+            rows.append({
+                "scope": scope, "corpus": corpus, "n": len(members),
+                "top_k": [score.context_cost(sizes, k) for k in ks],
+            })
+    return rows
+
+
+def _cell(entry: dict[str, Any]) -> str:
+    return f"{entry['recall']:.3f} [{entry['low']:.2f},{entry['high']:.2f}]"
+
+
+def _table(rows: list[list[str]]) -> list[str]:
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return ["  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip() for row in rows]
+
+
+def _metric_rows(rows: list[dict[str, Any]], ks: Sequence[int], labels: list[str]) -> list[str]:
+    header = [*labels, "n", *(f"recall@{k}" for k in ks), "MRR"]
+    body = []
+    for row in rows:
+        label = [row["corpus"]] if len(labels) == 1 else [row["corpus"], str(row["value"])]
+        body.append([*label, str(row["n"]), *(_cell(r) for r in row["recall"]), f"{row['mrr']:.3f}"])
+    return _table([header, *body])
+
+
+def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
+    """The printed tables: per scope, strict and loose by corpus, context cost,
+    then the strict breakdowns. Recall cells are `rate [95% Wilson interval]`."""
+    rows = metrics(results, ks)
+    costs = context(results, ks)
+    lines = []
+    for scope, scope_text in SCOPES.items():
+        lines.append(f"== scope={scope}: {scope_text}")
+        for criterion, criterion_text in CRITERIA.items():
+            primary = " (primary)" if criterion == "strict" else ""
+            lines.append(f"-- {criterion} hit{primary}: {criterion_text}")
+            selected = [r for r in rows if r["scope"] == scope and r["criterion"] == criterion and r["dimension"] is None]
+            lines += _metric_rows(selected, ks, ["corpus"])
+            lines.append("")
+        lines.append("-- context cost of the top-k: mean total characters / mean total tokens per question")
+        header = ["corpus", "n", *(f"top-{k}" for k in ks)]
+        body = []
+        for cost in (c for c in costs if c["scope"] == scope):
+            cells = [
+                f"{c['chars']:.0f} / {c['tokens']:.0f}" if c["tokens"] is not None else f"{c['chars']:.0f} / -"
+                for c in cost["top_k"]
+            ]
+            body.append([cost["corpus"], str(cost["n"]), *cells])
+        lines += _table([header, *body])
+        lines.append("")
+        for dimension in BREAKDOWNS:
+            lines.append(f"-- strict hit by {dimension}")
+            selected = [r for r in rows if r["scope"] == scope and r["criterion"] == "strict" and r["dimension"] == dimension]
+            lines += _metric_rows(selected, ks, ["corpus", dimension])
+            lines.append("")
+    return lines
+
+
+def _question_result(entry: dict[str, Any], query_tokens: int, scopes: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{key: entry[key] for key in ("id", "corpus", "language", "type", "names_api", "variant_of", "question")},
+        "answers": entry["answers"],
+        "query_tokens": query_tokens,
+        "scopes": scopes,
+    }
+
+
+def _ranking(hits: list[qdrant.Hit]) -> list[dict[str, Any]]:
+    return [
+        {
+            "rank": rank_number,
+            "point_id": hit.point_id,
+            "score": hit.score,
+            "doc_id": hit.payload["doc_id"],
+            "start": hit.payload["start"],
+            "end": hit.payload["end"],
+            "tokens": hit.payload.get("tokens"),
+        }
+        for rank_number, hit in enumerate(hits, start=1)
+    ]
+
+
+def load_valid_bank(settings: EvalSettings, index: dict[str, Any]) -> list[dict[str, Any]]:
+    entries = questions.read_bank(settings.bank)
+    indexed = {corpus["name"] for corpus in index["corpora"]}
+    documents = questions.load_documents(settings.rag_dir, settings.collection)
+    problems = questions.check(entries, documents)
+    missing = sorted({e.get("corpus") for e in entries} - indexed, key=str)
+    if missing:
+        problems.append(f"corpora {missing} are in the bank but not in the index")
+    if problems:
+        raise InvalidBank(
+            f"{settings.bank} does not match {settings.collection}'s documents:\n  " + "\n  ".join(problems)
+        )
+    return entries
+
+
+async def evaluate(
+    settings: EvalSettings,
+    embed_client: httpx.AsyncClient,
+    qdrant_client: httpx.AsyncClient,
+    embedding_manifest: Path,
+    runs_dir: Path,
+) -> int:
+    if not 1 <= settings.depth:
+        raise ValueError(f"depth must be at least 1, got {settings.depth}")
+    index = read_index(settings.rag_dir, settings.collection)
+    entries = load_valid_bank(settings, index)
+    embedding = embed.EmbeddingSettings.for_model(index["embedding"]["model"])
+    ks = [k for k in score.KS if k <= settings.depth]
+
+    tracer = Tracer()
+    embedding_server, vector_db = await describe_retrieval(
+        index, embed_client, qdrant_client, embedding_manifest, settings.collection
+    )
+    results = []
+    root_attributes = {"questions": len(entries), "depth": settings.depth}
+    with tracer.span("rag.eval_retrieval", attributes=root_attributes) as root:
+        for number, entry in enumerate(entries, start=1):
+            with tracer.span("rag.question", root, {"id": entry["id"], "corpus": entry["corpus"]}) as span:
+                with tracer.span("rag.embed_query", span, {"model": embedding.model}) as embed_span:
+                    query = await embed.embed(
+                        embed_client, embedding.model, embedding.query_prefix + entry["question"]
+                    )
+                    embed_span.attributes["tokens"] = query.tokens
+                scopes = {}
+                for scope in SCOPES:
+                    corpus = entry["corpus"] if scope == "corpus" else None
+                    attributes = {"scope": scope, "corpus": corpus, "depth": settings.depth, "exact": True}
+                    with tracer.span("rag.retrieve", span, attributes) as retrieve_span:
+                        hits = await qdrant.search(
+                            qdrant_client, settings.collection, query.vector, settings.depth, corpus
+                        )
+                        retrieve_span.attributes["hits"] = len(hits)
+                    scopes[scope] = {"ranking": _ranking(hits)}
+            results.append(_question_result(entry, query.tokens, scopes))
+            if number % 25 == 0 or number == len(entries):
+                print(f"retrieved {number}/{len(entries)}", file=sys.stderr)
+    for question in results:
+        for scope in SCOPES:
+            for criterion in CRITERIA:
+                question["scopes"][scope][f"{criterion}_rank"] = rank(question, scope, criterion)
+
+    for line in report(results, ks):
+        print(line)
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "command": COMMAND,
+        "started_at": tracer.started_at(),
+        "environment": {
+            "client": describe_client(),
+            "embedding_server": embedding_server,
+            "vector_db": vector_db,
+        },
+        "workload": {
+            "questions": questions.describe(settings.bank, entries),
+            "index": index_workload(index),
+            "retrieval": {
+                "depth": settings.depth,
+                "scopes": SCOPES,
+                "distance": qdrant.DISTANCE,
+                "search_params": qdrant.SEARCH_PARAMS,
+                "query_prefix": embedding.query_prefix,
+            },
+            "scoring": {
+                "ks": ks,
+                "criteria": CRITERIA,
+                "primary": "strict",
+                "mrr": "mean of 1/rank, where rank is the smallest k that is a hit; 0 when no hit within depth",
+                "interval": {"method": "wilson", "confidence": 0.95, "z": score.Z_95},
+            },
+        },
+        "results": {
+            "questions": results,
+            "metrics": metrics(results, ks),
+            "context": context(results, ks),
+        },
+    }
+    run_id, run_dir = new_run_dir(runs_dir, tracer)
+    record = {"run_id": run_id, **record}
+    write_run(run_dir, record, tracer)
+    print(f"run_id={run_id} dir={run_dir}")
+    return 0
+
+
+def read_eval_run(runs_dir: Path, run_id: str) -> dict[str, Any]:
+    record = read_run(runs_dir / run_id)
+    if record.get("command") != COMMAND:
+        raise ValueError(f"run {run_id} is a {record.get('command')!r} run, not {COMMAND!r}")
+    return record
+
+
+def print_report(runs_dir: Path, run_id: str, ks: Sequence[int] | None) -> int:
+    record = read_eval_run(runs_dir, run_id)
+    depth = record["workload"]["retrieval"]["depth"]
+    ks = sorted(set(ks)) if ks else record["workload"]["scoring"]["ks"]
+    if any(not 1 <= k <= depth for k in ks):
+        raise ValueError(f"k must be between 1 and the run's depth {depth}")
+    print(f"run {run_id}: {record['workload']['questions']['path']} sha256={record['workload']['questions']['sha256'][:12]}")
+    for line in report(record["results"]["questions"], ks):
+        print(line)
+    return 0
+
+
+def _excerpt(text: str, limit: int) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def print_misses(
+    runs_dir: Path,
+    rag_dir: Path,
+    run_id: str,
+    scope: str,
+    k: int,
+    criterion: str,
+    corpora: list[str] | None,
+    excerpt: int,
+) -> int:
+    """Each question that is not a hit at k, with its gold spans and what was retrieved."""
+    record = read_eval_run(runs_dir, run_id)
+    depth = record["workload"]["retrieval"]["depth"]
+    if not 1 <= k <= depth:
+        raise ValueError(f"k must be between 1 and the run's depth {depth}")
+    built = record["workload"]["index"]
+    index = read_index(rag_dir, built["collection"])
+    if index["index_run_id"] != built["index_run_id"]:
+        raise IndexMismatch(
+            f"run {run_id} used index {built['index_run_id']}; {rag_dir}/{built['collection']} "
+            f"now holds {index['index_run_id']}, so its texts may not match the run's offsets"
+        )
+    results = [q for q in record["results"]["questions"] if not corpora or q["corpus"] in corpora]
+    needed = {q["corpus"] for q in results} if scope == "corpus" else None
+    documents = questions.load_documents(rag_dir, built["collection"], needed)
+    misses = []
+    for question in results:
+        found = rank(question, scope, criterion)
+        if found is None or found > k:
+            misses.append((question, found))
+    print(f"run {run_id} scope={scope} {criterion} k={k}: {len(misses)} of {len(results)} questions missed")
+    for question, found in misses:
+        where = f"rank {found}" if found is not None else f"no hit in top {depth}"
+        print()
+        print(f"[{question['id']}] ({question['type']}, {where}) {question['question']}")
+        for span in question["answers"]:
+            document = documents[span["doc_id"]]
+            headings = " > ".join(document.heading_path(span["start"]))
+            print(f"  gold ({span['source']}): {span['doc_id']} [{span['start']}:{span['end']}]  {headings}")
+            print(f"    {_excerpt(span['quote'], excerpt)!r}")
+        for item in question["scopes"][scope]["ranking"][:k]:
+            document = documents[item["doc_id"]]
+            headings = " > ".join(document.heading_path(item["start"]))
+            print(f"  {item['rank']:>2}. {item['score']:.4f} {item['doc_id']} [{item['start']}:{item['end']}]  {headings}")
+            print(f"      {_excerpt(document.text[item['start']:item['end']], excerpt)}")
+    return 0
