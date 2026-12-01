@@ -223,7 +223,9 @@ def workspace(tmp_path: Path) -> Path:
     (tmp_path / "corpora.toml").write_text("\n".join(entries))
     (tmp_path / "embedding-manifest.json").write_text(json.dumps(manifest(EMBED_MODEL, 8001)))
     (tmp_path / "manifest.json").write_text(json.dumps(manifest(LLM_MODEL, 8000)))
-    (tmp_path / "reranker-manifest.json").write_text(json.dumps(manifest(RERANK_MODEL, 8002)))
+    reranker = manifest(RERANK_MODEL, 8002)
+    reranker["launch"]["argv"] += ["--dtype", "float16"]
+    (tmp_path / "reranker-manifest.json").write_text(json.dumps(reranker))
     return tmp_path
 
 
@@ -706,7 +708,8 @@ def test_strategies_rank_the_same_points_and_record_only_their_settings(workspac
     servers = Servers()
     build_index(workspace, servers)
     resolved_bank(workspace)
-    rerank_flags = ["--reranker-manifest", str(workspace / "reranker-manifest.json"), "--rerank-top", "3"]
+    rerank_flags = ["--reranker-manifest", str(workspace / "reranker-manifest.json"), "--rerank-top", "3",
+                    "--rerank-cache", str(workspace / "cache.sqlite")]
 
     _, dense, _ = eval_retrieval(workspace, servers, "--depth", "6")
     _, lexical, _ = eval_retrieval(workspace, servers, "--depth", "6", "--strategy", "bm25")
@@ -739,6 +742,16 @@ def test_strategies_rank_the_same_points_and_record_only_their_settings(workspac
             assert [i["point_id"] for i in reranked_ranking[3:]] == [i["point_id"] for i in hybrid_ranking[3:]]
     assert len(servers.reranked) == 3
     assert [span["name"] for span in spans].count("rag.rerank") == 3
+    pairs = sum(len(body["documents"]) for body in servers.reranked)
+    assert reranked["results"]["rerank_cache"]["misses"] == pairs
+
+    _, cached, _ = eval_retrieval(
+        workspace, servers, "--depth", "6", "--strategy", "hybrid", "--rerank", *rerank_flags
+    )
+    assert len(servers.reranked) == 3, "every pair came from the cache"
+    assert cached["results"]["rerank_cache"] == {"path": str(workspace / "cache.sqlite"), "hits": pairs, "misses": 0}
+    assert cached["results"]["questions"] == reranked["results"]["questions"]
+    assert runs.differences(reranked, cached) == []
 
     strategy = reranked["workload"]["retrieval"]["strategy"]
     assert strategy["name"] == "hybrid+rerank"

@@ -135,6 +135,9 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser.add_argument("--reranker-base-url", default=rerank.DEFAULT_BASE_URL)
     eval_parser.add_argument("--reranker-model", default=rerank.DEFAULT_MODEL)
     eval_parser.add_argument("--reranker-manifest", type=Path, default=rerank.DEFAULT_MANIFEST)
+    eval_parser.add_argument("--rerank-cache", type=Path, default=rerank.DEFAULT_CACHE,
+                             help="scores of pairs already scored by the same model, revision, and dtype")
+    eval_parser.add_argument("--no-rerank-cache", action="store_true", help="score every pair on the server")
     eval_parser.add_argument(
         "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
         help="answer spans to score against: direct (the primary gold set) or all",
@@ -217,7 +220,9 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
     except retrieval_eval.InvalidBank as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    except (FileNotFoundError, ValueError, RuntimeError, IndexMismatch, eval_compare.BankMismatch) as error:
+    except (
+        FileNotFoundError, ValueError, RuntimeError, IndexMismatch, eval_compare.BankMismatch, rerank.RerankError,
+    ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 
@@ -311,7 +316,7 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
             async with _client(args.reranker_base_url, transport) as rerank_client:
                 return await retrieval_eval.evaluate(
                     settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir,
-                    rerank_client, args.reranker_manifest,
+                    rerank_client, args.reranker_manifest, None if args.no_rerank_cache else args.rerank_cache,
                 )
         return await _verify(args, embed_client, qdrant_client)
 

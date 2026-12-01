@@ -362,6 +362,7 @@ async def evaluate(
     runs_dir: Path,
     rerank_client: httpx.AsyncClient | None = None,
     reranker_manifest: Path = rerank.DEFAULT_MANIFEST,
+    rerank_cache: Path | None = None,
 ) -> int:
     if not 1 <= settings.depth:
         raise ValueError(f"depth must be at least 1, got {settings.depth}")
@@ -392,7 +393,10 @@ async def evaluate(
                 f"read {len(points)} points from {settings.collection}; the index description says "
                 f"{index['totals']['points']}"
             )
-    retriever = Retriever(strategy, settings.collection, qdrant_client, rerank_client, points)
+    cache = None
+    if strategy.reranker and rerank_cache is not None:
+        cache = rerank.cache_for(rerank_cache, strategy.reranker.model, environment_extra["reranker_server"]["manifest"])
+    retriever = Retriever(strategy, settings.collection, qdrant_client, rerank_client, points, cache)
     results = []
     root_attributes = {"questions": len(entries), "depth": settings.depth}
     with tracer.span("rag.eval_retrieval", attributes=root_attributes) as root:
@@ -459,6 +463,7 @@ async def evaluate(
             "context": context(scored, ks),
             "budgets": budgets(scored, score.BUDGETS),
             "paired": paired(scored, ks),
+            **({"rerank_cache": {"path": str(rerank_cache), "hits": cache.hits, "misses": cache.misses}} if cache else {}),
         },
     }
     run_id, run_dir = new_run_dir(runs_dir, tracer)

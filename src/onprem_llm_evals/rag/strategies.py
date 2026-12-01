@@ -97,11 +97,13 @@ class Retriever:
         qdrant_client: httpx.AsyncClient,
         rerank_client: httpx.AsyncClient | None,
         points: Sequence[dict[str, Any]] = (),
+        cache: rerank.ScoreCache | None = None,
     ) -> None:
         self.strategy = strategy
         self.collection = collection
         self.qdrant_client = qdrant_client
         self.rerank_client = rerank_client
+        self.cache = cache
         self.payloads = {point["id"]: {k: v for k, v in point.items() if k != "id"} for point in points}
         self.indexes = bm25.build(points, strategy.bm25_settings) if strategy.uses_bm25 else {}
 
@@ -148,7 +150,15 @@ class Retriever:
         settings = self.strategy.reranker
         assert settings is not None and self.rerank_client is not None
         texts = {hit.point_id: hit.payload["text"] for ranking in rankings.values() for hit in ranking[:settings.top]}
-        with tracer.span("rag.rerank", parent, {"model": settings.model, "pairs": len(texts)}):
-            found = await rerank.scores(self.rerank_client, settings.model, question, list(texts.values()))
+        passages = list(texts.values())
+        found = self.cache.get(question, passages) if self.cache else [None] * len(passages)
+        missing = [i for i, score in enumerate(found) if score is None]
+        attributes = {"model": settings.model, "pairs": len(passages), "scored": len(missing)}
+        with tracer.span("rag.rerank", parent, attributes):
+            fresh = await rerank.scores(self.rerank_client, settings.model, question, [passages[i] for i in missing])
+        for i, score in zip(missing, fresh):
+            found[i] = score
+        if self.cache and missing:
+            self.cache.put(question, [passages[i] for i in missing], fresh)
         by_id = dict(zip(texts, found))
         return {scope: reorder(ranking, by_id, settings.top) for scope, ranking in rankings.items()}

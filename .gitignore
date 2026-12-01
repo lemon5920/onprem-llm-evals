@@ -20,6 +20,9 @@ runs/
 .corpora/
 .rag/
 
+# Reranker scores reused across runs (rag eval-retrieval --rerank-cache)
+.cache/
+
 # GCP VM start and stop log, written by scripts/gcp/*.sh
 .gcp/
 
