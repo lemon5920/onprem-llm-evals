@@ -35,8 +35,15 @@ DEFAULT_EMBEDDING_MANIFEST = Path(".server/embedding-manifest.json")
 TIMEOUT = httpx.Timeout(300.0, connect=10.0)
 
 
+# Qdrant closes an idle keep-alive connection after about 5 s, the same as
+# httpx's default expiry, so a request sent after a 5 s pause (a long rerank,
+# an embedding batch) could go out on a connection the server is closing.
+# Dropping idle connections sooner avoids that race.
+LIMITS = httpx.Limits(keepalive_expiry=2.0)
+
+
 def _client(base_url: str, transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
-    return httpx.AsyncClient(base_url=base_url, timeout=TIMEOUT, transport=transport)
+    return httpx.AsyncClient(base_url=base_url, timeout=TIMEOUT, transport=transport, limits=LIMITS)
 
 
 def _add_corpus_flags(parser: argparse.ArgumentParser) -> None:
