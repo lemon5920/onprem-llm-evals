@@ -48,8 +48,8 @@
 | 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 可用：M1 Pro 上的 vLLM-Metal 與 SGLang（MLX runtime），以及 GCP G2（L4）上的 vLLM 與 SGLang（CUDA） |
 | run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測支援 macOS 與 Linux（含 NVIDIA GPU） |
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
-| RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、固定長度切塊、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋）；只有一種切塊方式與 dense 檢索 |
-| 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分基線，`eval-report` 與 `eval-misses` 離線重算；其他切塊方式、BM25、hybrid 與 rerank 未實作 |
+| RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題）；只有 dense 檢索 |
+| 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；BM25、hybrid 與 rerank 未實作 |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 未開始 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
@@ -355,7 +355,7 @@ vLLM 的 API server 收到 SIGINT 後會一併結束 EngineCore 子程序；SGLa
 
 ### RAG 基線
 
-最簡單的 RAG pipeline，作為比較切塊方式與檢索策略的對照組。流程是：把四份公開文件解析成純文字，切成固定長度的 chunk，用 `BAAI/bge-m3` 轉成向量寫入 Qdrant；提問時把問題轉成向量，以精確搜尋取 top-k，組成編號的 prompt 交給 LLM，回答以編號引用來源。每個階段都是可替換的模組，設定都寫進 run record。
+最簡單的 RAG pipeline，作為比較切塊方式與檢索策略的對照組。流程是：把四份公開文件解析成純文字，切成 chunk（基線是固定長度），用 `BAAI/bge-m3` 轉成向量寫入 Qdrant；提問時把問題轉成向量，以精確搜尋取 top-k，組成編號的 prompt 交給 LLM，回答以編號引用來源。每個階段都是可替換的模組，設定都寫進 run record。
 
 ```
 rag fetch    語料 → .corpora/<語料>/（固定 commit）
@@ -438,22 +438,44 @@ Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則�
 
 #### 切塊
 
-基線是固定長度加重疊：以 canonical text 的字元計，每塊 1000 個字元，相鄰兩塊重疊 200 個字元，最後一塊結束在文件結尾。每個 chunk 帶 `(doc_id, start, end)`，`canonical_text[start:end]` 就是 chunk 的文字，所以以文件與字元範圍標示的答案位置不受切塊方式影響。Chunk 另外記錄它第一個字元所在的標題階層（例如 `useState > Reference > useState(initialState)`）。Embedding 的輸入只有 chunk 的文字。
+三種切塊方式都以 canonical text 的字元計，每個 chunk 帶 `(doc_id, start, end)`，`canonical_text[start:end]` 就是 chunk 的文字，所以以文件與字元範圍標示的答案位置不受切塊方式影響。Chunk 另外記錄它第一個字元所在的標題階層（例如 `useState > Reference > useState(initialState)`）。Embedding 的輸入只有 chunk 的文字，不加標題或文件名稱。
+
+| `--chunker` | 規則 | 預設設定 |
+| --- | --- | --- |
+| `fixed`（基線） | 固定長度加重疊：每塊 `--chunk-size` 個字元，相鄰兩塊重疊 `--chunk-overlap` 個字元，最後一塊結束在文件結尾 | 1000、200 |
+| `paragraph` | 把文字切成區塊，依序把相鄰的區塊裝進同一個 chunk，直到再加下一個區塊會超過上限 | 上限 1000，不重疊 |
+| `heading` | 依標題樹由上而下：一節連同所有子節不超過上限時是一個 chunk；否則這一節第一個子節之前的文字以 `paragraph` 的規則裝箱，再對每個子節做同樣的事 | 上限 1000，不重疊 |
+
+區塊的規則：
+
+- 區塊在空行處分開。圍起來的程式碼區塊（含其中的空行）是一個區塊，連續的表格列（以 `|` 開頭的行）是一個區塊，解析器記錄的每個標題行各是一個區塊。其餘的行組成段落區塊，在空行或另一種區塊開始處結束。
+- 區塊之後的空行屬於這個區塊，所以區塊首尾相接、涵蓋整份文件。
+- 長於上限的區塊先切開，切出的片段再像區塊一樣裝箱：表格在列與列之間切，程式碼在行與行之間切，段落在句子之間切（句尾是 `.`、`!`、`?`、`。`、`！`、`？` 加上其後的空白）。一個句子仍然超過上限時在行與行之間切，一行仍然超過上限時才在第 1000 個字元處切。
+
+`paragraph` 不看標題的層級，標題行只是一般的區塊。`heading` 的一節是從標題行到下一個同級或更高級的標題之前；第一個標題之前的文字自成一節。一個 chunk 不會跨出它所屬的節，相鄰的小節也不合併，所以 `heading` 會產生只有一行標題或幾行文字的小 chunk。
+
+`paragraph` 與 `heading` 的 chunk 首尾相接、互不重疊，合起來正好是 `[0, len(text))`。這對評分是必要的：嚴格命中要求取到的 chunk 合起來涵蓋答案，如果 chunk 之間有空隙，跨過空隙的答案永遠不會命中。
+
+限制：被切開的表格只有第一段帶表頭，之後的段落不重複表頭，因為 chunk 必須等於 canonical text 的一段。沒有開頭 `|` 的表格（`a | b`）視為段落。沒有空行分隔的清單是一個段落區塊，過長時在句子之間切。
 
 #### 建立索引
 
 ```bash
 uv run rag index
+uv run rag index --chunker paragraph
+uv run rag index --chunker heading
 uv run rag index --corpus lodash --corpus react --chunk-size 800 --chunk-overlap 100
 ```
 
-`rag index` 每次都從空的 collection 開始：刪除同名的 collection，以 cosine distance 重建，向量維度取自 embedding server 的回傳。之後依語料依序解析、切塊、embedding、寫入，最後印出每份語料與總計的文件數、chunk 數與每個階段的耗時，以及 embedding 的吞吐量與最大 chunk 的 token 數。
+沒有指定 `--collection` 時，collection 以切塊方式命名，所以建立新切塊方式的索引不會覆寫基線。`rag index` 每次都從空的 collection 開始：刪除同名的 collection，以 cosine distance 重建，向量維度取自 embedding server 的回傳。之後依語料依序解析、切塊、embedding、寫入，最後印出每份語料與總計的文件數、chunk 數與每個階段的耗時，以及 embedding 的吞吐量與最大 chunk 的 token 數。
 
 | 旗標 | 預設值 |
 | --- | --- |
 | `--corpus` | 全部（可重複） |
-| `--chunk-size`、`--chunk-overlap` | 1000、200 |
-| `--collection` | `rag-baseline` |
+| `--chunker` | `fixed` |
+| `--chunk-size` | 1000（`fixed` 的長度，`paragraph` 與 `heading` 的上限） |
+| `--chunk-overlap` | 200，只有 `fixed` 可用 |
+| `--collection` | 依 `--chunker`：`rag-baseline`、`rag-paragraph`、`rag-heading` |
 | `--embedding-base-url` | `http://127.0.0.1:8001/v1` |
 | `--embedding-model` | `BAAI/bge-m3` |
 | `--embedding-manifest` | `.server/embedding-manifest.json` |
@@ -469,8 +491,19 @@ Qdrant 中每個 point 的 payload 是 `corpus`、`doc_id`、`path`、`title`、
 
 `rag index` 另外寫出兩種檔案（不納入版控）：
 
-- `.rag/<collection>/index.json`：索引的描述，內容是建立這個索引的 `run_id`、語料與 commit、解析與切塊設定、embedding 模型與設定、embedding server 的 manifest、Qdrant 版本、distance 與向量維度，以及總數。`rag ask` 讀它，並嵌入自己的 run record。
+- `.rag/<collection>/index.json`：索引的描述，內容是建立這個索引的 `run_id`、語料與 commit、解析與切塊設定（切塊方式與它的規則、上限或長度、重疊）、embedding 模型與設定、embedding server 的 manifest、Qdrant 版本、distance 與向量維度，以及總數。`rag ask` 讀它，並嵌入自己的 run record。
 - `.rag/<collection>/documents/<語料>.jsonl`：每份文件一行，內容是 `doc_id`、`title`、canonical text、標題（位置、層級、文字）與丟棄的項目。Chunk 的位置以這裡的文字為準。
+
+#### 檢查切塊
+
+```bash
+uv run rag chunk-stats
+uv run rag chunk-stats --collection rag-heading
+```
+
+`rag chunk-stats` 從 Qdrant 讀回一個索引全部 point 的 `corpus`、`doc_id`、`start`、`end` 與 `tokens`（不讀向量），依語料印出：chunk 數、字元數與 token 數的分布（最小、p10、p50、p90、最大）、短於 100 個字元的 chunk 數、因長於上限而切開的區塊數（依表格、程式碼、段落分類，`character` 是在字元處切開的片段數），以及每份文件中沒有被任何 chunk 涵蓋的字元數（`gap`）與被涵蓋不只一次的字元數（`overlap`）。它也以 `index.json` 記錄的切塊設定重新切一次 `.rag/<collection>/documents/` 的文件，比對切出的範圍與 Qdrant 中的範圍。
+
+有下列任一情況時結束碼為 1：重新切出的範圍與 Qdrant 中的不同、有字元不在任何 chunk 中、不重疊的切塊方式有重疊、某個 chunk 的 token 數超過 embedding 模型的輸入上限。需要 Qdrant，不需要 embedding server。
 
 #### 提問
 
@@ -555,6 +588,8 @@ rag questions check     題庫對照 .rag/<collection>/documents 驗證（離線
 rag eval-retrieval      每題 embedding 一次 → 兩種範圍各取 top-20 → 評分 → run record
 rag eval-report         從 run record 的排名重算各表（離線）
 rag eval-misses         列出某次執行在某個 k 沒有命中的題目（離線）
+rag eval-compare        並列同一題庫的多次執行（離線）
+rag eval-paired         逐題比較同一題庫的兩次執行，附符號檢定（離線）
 ```
 
 #### 題庫
@@ -632,7 +667,7 @@ uv run rag eval-retrieval --collection <其他索引> --rag-dir <其他目錄>
 - `corpus`：只從題目的語料檢索。
 - `all`：不限語料，量測跨語料混淆。
 
-最後印出各表並寫一筆 run record。`--depth` 預設 20。其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。
+最後印出各表並寫一筆 run record。`--depth` 預設 20；比較 chunk 長度不同的切塊方式時要取得夠深（見下面的字元預算），例如 `--depth 100`。其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。
 
 #### 指標
 
@@ -640,10 +675,11 @@ uv run rag eval-retrieval --collection <其他索引> --rag-dir <其他目錄>
 - 寬鬆命中（loose）：前 k 名中有任一段落與任一段答案至少重疊一個字元。
 - 一題的名次是它開始命中的最小 k；到第 20 名都沒命中時沒有名次。
 - recall@k：名次小於等於 k 的題目比例，k 為 1、3、5、10、20。旁邊印出題數 n 與 95% Wilson 區間，寫成 `0.733 [0.59,0.84]`。
-- MRR：每題 1/名次的平均，沒有名次的題目算 0。
+- MRR：每題 1/名次的平均，名次大於 20 或沒有名次的題目算 0。因此取得深度大於 20 時，依名次的各表（recall@k 與 MRR）與深度 20 時相同。
+- 字元預算內的嚴格命中：取排名最前面、字元總數不超過預算 B 的那幾個段落，這幾個段落嚴格命中就算命中。B 為 1,000、3,000、5,000、10,000 個字元，旁邊印出 Wilson 區間與平均放得進預算的段落數。Chunk 長度不同時，同一個 k 放進 prompt 的文字量不同，所以比較切塊方式時以字元預算為準。整個排名都放得進預算時，限制命中的是取得深度而不是預算，這種題目的數目印在表下（`depth-limited`），比較時應為 0。
 - 上下文成本：每題前 k 個段落的字元總數與 token 總數（取自 payload 的 `tokens`）的平均。比較不同切塊方式時，要在相同的上下文成本下比較 recall。
 
-嚴格與寬鬆各算一次。每種範圍各印：依語料的嚴格與寬鬆命中表、上下文成本表、嚴格命中依 `type` 與 `names_api` 分組的表，以及英文原題與繁體中文翻譯題的配對表。前四種表只計英文原題；每張表都列出每份語料，「all」那一列是全部英文原題一起算，不是語料之間的平均。四份語料的題數不同，「all」主要反映三份熟悉的語料。
+嚴格與寬鬆各算一次。每種範圍各印：依語料的嚴格與寬鬆命中表、字元預算內的嚴格命中表、上下文成本表、嚴格命中依 `type` 與 `names_api` 分組的表，以及英文原題與繁體中文翻譯題的配對表。前四種表只計英文原題；每張表都列出每份語料，「all」那一列是全部英文原題一起算，不是語料之間的平均。四份語料的題數不同，「all」主要反映三份熟悉的語料。
 
 配對表對 30 組原題與翻譯題，依語料與合計、依範圍與 k，列出嚴格命中的四種情況的組數：兩題都命中、只有英文命中、只有繁體中文命中、兩題都沒命中，寫成 `兩者/只有英文/只有中文/都沒有`。
 
@@ -656,7 +692,21 @@ uv run rag eval-misses <run_id> --scope corpus -k 5
 uv run rag eval-misses <run_id> --scope all -k 10 --criterion loose --corpus react
 ```
 
-Run record 保存每題兩種範圍的完整排名與答案段落，所以兩個指令都不需要 server：`eval-report` 從排名重算全部的表，`-k` 可以指定 1 到 20 之間任意的 k；`eval-misses` 列出在該範圍、k 與命中標準下沒命中的題目，每題印出問題、題型（翻譯題另標出它翻譯的原題）、名次、每段答案的位置、標題階層與引文，以及實際取到的前 k 個段落（名次、分數、`doc_id [start:end]`、標題階層與前 240 個字元，`--excerpt` 可改）。段落的文字與標題取自 `.rag/<collection>/documents/`，所以那個索引必須還是該次執行用的索引（`index_run_id` 相同），否則不執行。
+Run record 保存每題兩種範圍的完整排名與答案段落，所以這兩個指令與下一節的兩個指令都不需要 server：`eval-report` 從排名重算全部的表，`-k` 可以指定 1 到 20 之間任意的 k；`eval-misses` 列出在該範圍、k 與命中標準下沒命中的題目，每題印出問題、題型（翻譯題另標出它翻譯的原題）、名次、每段答案的位置、標題階層與引文，以及實際取到的前 k 個段落（名次、分數、`doc_id [start:end]`、標題階層與前 240 個字元，`--excerpt` 可改）。段落的文字與標題取自 `.rag/<collection>/documents/`，所以那個索引必須還是該次執行用的索引（`index_run_id` 相同），否則不執行。
+
+#### 比較執行
+
+```bash
+uv run rag eval-compare <baseline_run> <paragraph_run> <heading_run>
+uv run rag eval-paired <run_a> <run_b>
+uv run rag eval-paired <run_a> <run_b> -k 10 --budget 3000
+```
+
+兩個指令只接受以同一份題庫（SHA-256 相同）評分的執行，否則結束碼為 2：題庫不同時答案段落不同，數字不能比較。
+
+`eval-compare` 對每種範圍印三張表，每份語料與 all 各列出每次執行一列：嚴格命中的 recall@k 與 MRR、字元預算內的嚴格命中與平均段落數、上下文成本。每次執行以 collection 名稱標示，同一個 collection 出現兩次時加上 run ID 的末六碼。
+
+`eval-paired` 逐題比較兩次執行 A 與 B，只計英文原題。對每種範圍、每份語料與合計，在 `-k`（預設 5）與 `--budget`（預設 5,000 個字元）各列出四種情況的題數：兩者都嚴格命中、只有 A、只有 B、兩者都沒有，以及只有一方命中的題目上的精確雙尾符號檢定 p 值：在 n = 只有 A + 只有 B、成功機率 1/2 的二項分布下，出現至少這麼不平均的結果的機率（以二項係數直接計算）。之後列出每個方向翻轉的題目，附上兩邊的嚴格名次與放得進預算的段落數。
 
 #### 紀錄
 
@@ -669,10 +719,11 @@ Run record 保存每題兩種範圍的完整排名與答案段落，所以兩個
 | `workload.questions` | 題庫的路徑、SHA-256 與題數 |
 | `workload.index` | 與 `rag ask` 相同 |
 | `workload.retrieval` | `depth`、兩種範圍與它們的意思、distance、搜尋參數（`exact: true`）、問題的前綴 |
-| `workload.scoring` | 各個 k、主要數字計入的題目（`headline_population`：只計英文原題）、配對表的定義（`paired`）、兩種命中標準的定義、主要指標、MRR 的定義、區間的算法（Wilson，95%，z） |
+| `workload.scoring` | 各個 k、主要數字計入的題目（`headline_population`：只計英文原題）、配對表的定義（`paired`）、兩種命中標準的定義、主要指標、MRR 的定義（含名次上限 20）、字元預算（`budgets`）與它的定義（`budget`）、區間的算法（Wilson，95%，z） |
 | `results.questions[]` | 每題的 ID、語料、語言、題型、`names_api`、`variant_of`、問題、答案段落、問題的 token 數，以及每種範圍的排名（`rank`、`point_id`、`score`、`doc_id`、`start`、`end`、`tokens`）與嚴格、寬鬆命中的名次 |
 | `results.metrics[]` | 只計英文原題：每種範圍、命中標準與分組（語料，或語料加上 `type`、`names_api` 的值）的 n、各個 k 的命中數、recall 與 Wilson 區間，以及 MRR |
 | `results.context[]` | 只計英文原題：每種範圍與語料的各個 k 的平均字元數與 token 數 |
+| `results.budgets[]` | 只計英文原題：每種範圍、語料與預算的命中數、recall 與 Wilson 區間、平均段落數，以及受深度限制的題數（`depth_limited`） |
 | `results.paired[]` | 每種範圍、語料（與合計）與 k 的配對組數，以及兩者、只有英文、只有中文、都沒有的組數 |
 
 題目內容放在 `results`，不放在 `workload`，所以補上 `pooled` 段落前後的兩次執行，`runs diff` 只顯示題庫的 SHA-256 不同（題庫在 repo 中，所以 git commit 也不同）。
@@ -839,6 +890,6 @@ uv run pytest
 
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 
-RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查切塊的範圍與重疊；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也跑過 `rag questions`、`eval-retrieval`、`eval-report` 與 `eval-misses`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、題庫或 point 數不符時拒絕執行。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR、Wilson 區間與上下文成本；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。
+RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
