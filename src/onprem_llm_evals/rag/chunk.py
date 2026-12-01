@@ -14,7 +14,9 @@ meaningful for any other chunker or question bank.
   `max_size` together with its subsections is one chunk. Otherwise its own
   text, up to its first subsection, is packed by the paragraph rules, and
   each subsection is handled the same way. Text before the first heading is
-  a section of its own. A chunk never extends past its section.
+  a section of its own. A chunk never extends past its section. With
+  `min_size` above 0, a chunk shorter than `min_size` is then merged into a
+  neighbour where the structure allows it (see `HeadingChunker.split`).
 
 `paragraph` and `heading` tile the text: their chunks are contiguous, never
 overlap, and cover `[0, len(text))`, whitespace between blocks included. A
@@ -50,6 +52,10 @@ class Split:
     # Blocks longer than the cap, by kind, plus `character`: pieces that had
     # to be cut at a character because no row, line, or sentence fit.
     forced: Counter[str] = field(default_factory=Counter)
+    # Chunks under the heading chunker's `min_size`: `merged`, or kept because
+    # no neighbour may join them (`kept_no_allowed_neighbour`) or every
+    # allowed neighbour would push the merge past the cap (`kept_over_cap`).
+    short: Counter[str] = field(default_factory=Counter)
 
 
 class Chunker(Protocol):
@@ -124,12 +130,15 @@ class ParagraphChunker:
 @dataclass(frozen=True)
 class HeadingChunker:
     max_size: int = 1000
+    min_size: int = 0
 
     def __post_init__(self) -> None:
         _check_cap(self.max_size)
+        if not 0 <= self.min_size < self.max_size:
+            raise ValueError(f"need 0 <= min_size < max_size, got {self.min_size}, {self.max_size}")
 
     def settings(self) -> dict[str, Any]:
-        return {
+        settings = {
             **ParagraphChunker(self.max_size).settings(),
             "method": "heading",
             "sections": (
@@ -138,39 +147,118 @@ class HeadingChunker:
                 "recurses; text before the first heading is a section of its own"
             ),
         }
+        if self.min_size:
+            settings["min_size"] = self.min_size
+            settings["merge"] = MERGE_RULE
+        return settings
 
     def split(self, text: str, headings: Sequence[Heading]) -> Split:
         forced: Counter[str] = Counter()
         all_blocks = blocks(text, headings)
-        spans: list[Span] = []
+        # Each chunk with the section that emitted it: a heading index, or -1
+        # for the document root, whose own text is the preamble.
+        owned: list[tuple[Span, int]] = []
 
-        def pack_range(start: int, end: int) -> None:
+        def pack_range(start: int, end: int, owner: int) -> None:
             inside = [b for b in all_blocks if start <= b.start and b.end <= end]
-            spans.extend(pack(_units(text, inside, self.max_size, forced), self.max_size))
+            owned.extend((span, owner) for span in pack(_units(text, inside, self.max_size, forced), self.max_size))
 
         def section(index: int) -> None:
             start, end = headings[index].start, _section_end(headings, index, len(text))
             if end - start <= self.max_size:
-                spans.append((start, end))
+                owned.append(((start, end), index))
                 return
             children = _children(headings, index, end)
-            pack_range(start, headings[children[0]].start if children else end)
+            pack_range(start, headings[children[0]].start if children else end, index)
             for child in children:
                 section(child)
 
         first = headings[0].start if headings else len(text)
         if first > 0:
             if first <= self.max_size:
-                spans.append((0, first))
+                owned.append(((0, first), -1))
             else:
-                pack_range(0, first)
+                pack_range(0, first, -1)
         for root in _children(headings, -1, len(text)):
             section(root)
-        return Split(spans, forced)
+        if not self.min_size:
+            return Split([span for span, _ in owned], forced)
+        parents = _parents(headings)
+        joinable = [_joinable(left, right, parents) for left, right in zip(owned, owned[1:])]
+        spans, short = _merge_short([span for span, _ in owned], joinable, self.min_size, self.max_size)
+        return Split(spans, forced, short)
 
 
-def make_chunker(name: str, size: int, overlap: int | None) -> Chunker:
-    """The chunker `rag index --chunker` names. Only `fixed` takes an overlap."""
+MERGE_RULE = (
+    "a chunk shorter than min_size joins the next chunk, else the previous one, when the merge stays "
+    "within max_size and the two may join: pieces of one section's own text; a section's own text and "
+    "the first chunk of its first subsection; or the end of a section and the start of its next sibling "
+    "under the same parent; the document is the root, its own text the preamble"
+)
+
+
+def _parents(headings: Sequence[Heading]) -> list[int]:
+    """Each heading's parent: the nearest earlier heading of a lower level, or -1."""
+    parents, stack = [], []
+    for index, heading in enumerate(headings):
+        while stack and headings[stack[-1]].level >= heading.level:
+            stack.pop()
+        parents.append(stack[-1] if stack else -1)
+        stack.append(index)
+    return parents
+
+
+def _joinable(left: tuple[Span, int], right: tuple[Span, int], parents: list[int]) -> bool:
+    """Whether two adjacent chunks may be merged, from the sections that emitted them."""
+    (_, left_owner), (_, right_owner) = left, right
+    if left_owner == right_owner:
+        return True
+    if right_owner == -1:
+        return False
+    parent = parents[right_owner]
+    return left_owner == parent or (left_owner != -1 and parents[left_owner] == parent)
+
+
+def _merge_short(
+    spans: list[Span], joinable: list[bool], min_size: int, cap: int
+) -> tuple[list[Span], Counter[str]]:
+    """Merge each span under `min_size` into the next span, else the previous
+    one, across joinable boundaries, while the result stays within `cap`."""
+    groups = [list(span) for span in spans]
+    links = list(joinable)  # links[i]: whether groups[i] and groups[i + 1] may join
+    short: Counter[str] = Counter()
+
+    def neighbours(index: int) -> list[int]:
+        return [t for t, ok in ((index + 1, index + 1 < len(groups) and links[index]),
+                                (index - 1, index > 0 and links[index - 1])) if ok]
+
+    def fits(index: int, target: int) -> bool:
+        return max(groups[index][1], groups[target][1]) - min(groups[index][0], groups[target][0]) <= cap
+
+    index = 0
+    while index < len(groups):
+        start, end = groups[index]
+        target = next((t for t in neighbours(index) if fits(index, t)), None) if end - start < min_size else None
+        if target is None:
+            index += 1
+            continue
+        short["merged"] += 1
+        left = min(index, target)
+        groups[left] = [groups[left][0], groups[left + 1][1]]
+        del groups[left + 1]
+        del links[left]
+        index = left
+    for index, (start, end) in enumerate(groups):
+        if end - start < min_size:
+            short["kept_over_cap" if neighbours(index) else "kept_no_allowed_neighbour"] += 1
+    return [(start, end) for start, end in groups], short
+
+
+def make_chunker(name: str, size: int, overlap: int | None, min_size: int = 0) -> Chunker:
+    """The chunker `rag index --chunker` names. Only `fixed` takes an overlap,
+    and only `heading` a minimum size."""
+    if min_size and name != "heading":
+        raise ValueError(f"only the heading chunker takes a minimum size, got {min_size} for {name}")
     if name == "fixed":
         return FixedLengthChunker(size, 200 if overlap is None else overlap)
     if overlap:
@@ -178,7 +266,7 @@ def make_chunker(name: str, size: int, overlap: int | None) -> Chunker:
     if name == "paragraph":
         return ParagraphChunker(size)
     if name == "heading":
-        return HeadingChunker(size)
+        return HeadingChunker(size, min_size)
     raise ValueError(f"unknown chunker {name!r}; known: {CHUNKERS}")
 
 
@@ -187,7 +275,7 @@ def chunker_from_settings(settings: dict[str, Any]) -> Chunker:
     method = settings["method"]
     if method == "fixed_length":
         return FixedLengthChunker(settings["size"], settings["overlap"])
-    return make_chunker(method, settings["max_size"], None)
+    return make_chunker(method, settings["max_size"], None, settings.get("min_size", 0))
 
 
 @dataclass(frozen=True)

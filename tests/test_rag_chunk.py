@@ -234,3 +234,99 @@ def test_a_skipped_level_is_a_child_of_the_nearest_heading_above():
     starts = [s for s, _ in spans]
     assert [h.start for h in headings] == [h.start for h in headings if h.start in starts]
     assert_tiles(text, spans, 40)
+
+
+@pytest.mark.parametrize("fmt, source", [("lodash", LODASH), ("mdx", MDX), ("hugo", HUGO)])
+@pytest.mark.parametrize("cap, min_size", [(40, 10), (120, 60), (400, 200), (1000, 200), (1000, 999)])
+def test_merged_heading_chunks_still_tile_parsed_documents(fmt, source, cap, min_size):
+    document = parse("c", "p.md", source, fmt)
+    chunks = chunk_document(document, HeadingChunker(cap, min_size))
+
+    assert_tiles(document.text, [(c.start, c.end) for c in chunks], cap)
+    assert all(c.text == document.text[c.start:c.end] for c in chunks)
+
+
+@pytest.mark.parametrize("fmt, source", [("lodash", LODASH), ("mdx", MDX), ("hugo", HUGO)])
+@pytest.mark.parametrize("cap", [12, 40, 120, 1000])
+def test_a_minimum_of_zero_is_the_heading_chunker_unchanged(fmt, source, cap):
+    document = parse("c", "p.md", source, fmt)
+    plain, zero = HeadingChunker(cap), HeadingChunker(cap, 0)
+    assert zero.split(document.text, document.headings) == plain.split(document.text, document.headings)
+    assert zero.settings() == plain.settings()
+    assert "min_size" not in plain.settings()
+
+
+def test_the_minimum_is_recorded_and_rebuilds_the_chunker():
+    chunker = make_chunker("heading", 1000, None, 200)
+    assert chunker.settings()["min_size"] == 200
+    assert chunker_from_settings(chunker.settings()) == HeadingChunker(1000, 200)
+    with pytest.raises(ValueError, match="only the heading chunker"):
+        make_chunker("paragraph", 1000, None, 200)
+    with pytest.raises(ValueError):
+        HeadingChunker(1000, 1000)
+
+
+def chunk_texts(text, cap, min_size):
+    result = split(HeadingChunker(cap, min_size), text, heading_list(text))
+    return [text[s:e] for s, e in result.spans], result.short
+
+
+def test_a_heading_line_joins_its_first_subsection():
+    text = "## A\n\n### A1\n\n" + "a" * 40 + "\n\n### A2\n\n" + "b" * 40 + "\n"
+
+    before, _ = chunk_texts(text, 60, 0)
+    after, short = chunk_texts(text, 60, 20)
+
+    assert before[0] == "## A\n\n"
+    assert after[0] == "## A\n\n### A1\n\n" + "a" * 40 + "\n\n"
+    assert short["merged"] == 1
+
+
+def test_small_sibling_sections_join():
+    text = "# T\n\n" + "x" * 80 + "\n\n## A\n\nA.\n\n## B\n\nB.\n"
+
+    texts, _ = chunk_texts(text, 90, 20)
+
+    assert texts[-1] == "## A\n\nA.\n\n## B\n\nB.\n"
+
+
+def test_pieces_of_one_section_never_merge_because_packing_already_filled_them():
+    text = "## A\n\n" + "Sentence number one. " * 5 + "Ok.\n"
+    result = split(HeadingChunker(100, 30), text, heading_list(text))
+
+    tail = result.spans[-1]
+    assert len(result.spans) == 2 and tail[1] - tail[0] < 30
+    assert result.short == {"kept_over_cap": 1}
+
+
+def test_the_end_of_a_subsection_never_joins_a_higher_level_section():
+    # The last subsection of one function, then the next function, as in Lodash.
+    text = (
+        "### _.chunk\n\n" + "c" * 50 + "\n\n#### Example\n\nx\n\n"
+        "### _.compact\n\n" + "d" * 70 + "\n"
+    )
+    headings = heading_list(text)
+    example, compact = headings[1].start, headings[2].start
+
+    result = split(HeadingChunker(80, 40), text, headings)
+
+    assert (example, compact) in result.spans, "the short Example chunk stays on its own"
+    assert all(not (s < compact < e) for s, e in result.spans)
+    assert result.short["merged"] == 0
+
+
+def test_a_short_chunk_with_no_allowed_neighbour_is_kept_and_counted():
+    text = "## A\n\n" + "a" * 70 + "\n\n### A1\n\nx\n\n## B\n\n" + "b" * 70 + "\n"
+    headings = heading_list(text)
+    a1, b = headings[1].start, headings[2].start
+
+    result = split(HeadingChunker(80, 40), text, headings)
+
+    assert (a1, b) in result.spans
+    assert result.short["kept_over_cap"] + result.short["kept_no_allowed_neighbour"] == 1
+
+
+def test_the_preamble_joins_the_first_section():
+    text = "Intro.\n\n# T\n\nBody.\n"
+    texts, _ = chunk_texts(text, 1000, 10)
+    assert texts == [text]
