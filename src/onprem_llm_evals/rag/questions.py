@@ -80,15 +80,22 @@ def load_documents(rag_dir: Path, collection: str, corpora: set[str] | None = No
 
 
 def read_bank(path: Path) -> list[dict[str, Any]]:
+    return read_bank_and_describe(path)[0]
+
+
+def read_bank_and_describe(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The entries and the run record's description of them, from one read of
+    the file, so a run's recorded SHA-256 is that of the bank it scored."""
+    data = path.read_bytes()
     entries = []
-    with path.open() as lines:
-        for number, line in enumerate(lines, start=1):
-            if line.strip():
-                try:
-                    entries.append(json.loads(line))
-                except json.JSONDecodeError as error:
-                    raise ValueError(f"{path}:{number}: {error}") from None
-    return entries
+    for number, line in enumerate(data.decode().splitlines(), start=1):
+        if line.strip():
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{path}:{number}: {error}") from None
+    described = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "entries": len(entries)}
+    return entries, described
 
 
 def write_bank(path: Path, entries: list[dict[str, Any]]) -> None:

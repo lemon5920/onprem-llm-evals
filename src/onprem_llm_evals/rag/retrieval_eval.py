@@ -339,8 +339,8 @@ def _ranking(hits: list[qdrant.Hit]) -> list[dict[str, Any]]:
     ]
 
 
-def load_valid_bank(settings: EvalSettings, index: dict[str, Any]) -> list[dict[str, Any]]:
-    entries = questions.read_bank(settings.bank)
+def load_valid_bank(settings: EvalSettings, index: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    entries, described = questions.read_bank_and_describe(settings.bank)
     indexed = {corpus["name"] for corpus in index["corpora"]}
     documents = questions.load_documents(settings.rag_dir, settings.collection)
     problems = questions.check(entries, documents)
@@ -351,7 +351,7 @@ def load_valid_bank(settings: EvalSettings, index: dict[str, Any]) -> list[dict[
         raise InvalidBank(
             f"{settings.bank} does not match {settings.collection}'s documents:\n  " + "\n  ".join(problems)
         )
-    return entries
+    return entries, described
 
 
 async def evaluate(
@@ -367,7 +367,10 @@ async def evaluate(
     if not 1 <= settings.depth:
         raise ValueError(f"depth must be at least 1, got {settings.depth}")
     index = read_index(settings.rag_dir, settings.collection)
-    entries = load_valid_bank(settings, index)
+    # Read before the run, which takes minutes with a reranker: the record
+    # describes the code and the bank that ran, not what is there at the end.
+    client = describe_client()
+    entries, bank = load_valid_bank(settings, index)
     embedding = embed.EmbeddingSettings.for_model(index["embedding"]["model"])
     ks = [k for k in score.KS if k <= settings.depth]
 
@@ -428,13 +431,13 @@ async def evaluate(
         "command": COMMAND,
         "started_at": tracer.started_at(),
         "environment": {
-            "client": describe_client(),
+            "client": client,
             "embedding_server": embedding_server,
             "vector_db": vector_db,
             **environment_extra,
         },
         "workload": {
-            "questions": questions.describe(settings.bank, entries),
+            "questions": bank,
             "index": index_workload(index),
             "retrieval": {
                 "depth": settings.depth,

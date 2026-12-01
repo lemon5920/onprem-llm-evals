@@ -769,6 +769,26 @@ def test_strategies_rank_the_same_points_and_record_only_their_settings(workspac
     assert "not bm25" in capsys.readouterr().err
 
 
+def test_the_record_names_the_bank_that_was_scored_even_if_it_changes_mid_run(workspace):
+    servers = Servers()
+    build_index(workspace, servers)
+    bank = resolved_bank(workspace)
+    scored = hashlib.sha256(bank.read_bytes()).hexdigest()
+    handle = servers.handle
+
+    def edit_bank_on_first_search(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/points/query") and bank.read_bytes().endswith(b"\n"):
+            bank.write_bytes(bank.read_bytes().rstrip(b"\n"))
+        return handle(request)
+
+    servers.handle = edit_bank_on_first_search
+    code, record, _ = eval_retrieval(workspace, servers)
+
+    assert code == 0
+    assert hashlib.sha256(bank.read_bytes()).hexdigest() != scored
+    assert record["workload"]["questions"]["sha256"] == scored
+
+
 def test_eval_misses_lists_gold_and_retrieved_passages(workspace, capsys):
     servers = Servers()
     build_index(workspace, servers)
