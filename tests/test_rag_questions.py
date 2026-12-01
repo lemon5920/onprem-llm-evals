@@ -126,3 +126,13 @@ def test_cli_resolve_then_check(rag_dir, capsys):
     line = json.loads(bank.read_text())
     assert list(line) == list(questions.ENTRY_KEYS)
     assert list(line["answers"][0]) == list(questions.SPAN_KEYS)
+
+
+def test_check_accepts_the_three_sources_only(rag_dir):
+    entries = resolved(rag_dir, entry("q1", "Groups of size n."), entry("q2", "zip pairs", doc_id="alpha/b.md"))
+    entries[0]["answers"][0]["source"] = "review"
+    entries[1]["answers"][0]["source"] = "guess"
+    problems = questions.check(entries, documents(rag_dir))
+    assert problems == [
+        "q2: alpha/b.md [5:14]: source 'guess' is not one of ('authored', 'pooled', 'review')"
+    ]

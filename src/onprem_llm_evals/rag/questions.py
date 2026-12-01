@@ -7,7 +7,8 @@ next to the offsets so a parser change that moves the text is caught by
 a question answers it on its own.
 
 Spans are written as a document plus a quote; `resolve` turns the quote into
-offsets and refuses a quote that is absent or occurs more than once.
+offsets and refuses a quote that is absent or occurs more than once. Each span
+records its `source` (see SOURCES).
 """
 
 import hashlib
@@ -21,7 +22,11 @@ from onprem_llm_evals.rag.parse import Heading, heading_path
 
 DEFAULT_BANK = Path("questions/retrieval.jsonl")
 LANGUAGES = ("en", "zh-TW")
-SOURCES = ("authored", "pooled")
+# Where a span came from:
+# - authored: written with the question, before any retrieval ran against the bank;
+# - pooled: a passage retrieved in a run's top 10 that answers the question on its own;
+# - review: added during review, not taken from a retrieved ranking.
+SOURCES = ("authored", "pooled", "review")
 TYPES = {
     "definition": "what a term, option, property, or return value means, stated in prose",
     "table-row": "the definition sits in one row of a table (props, options, fields)",

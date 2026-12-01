@@ -6,6 +6,10 @@ record keeps every question's ranking as `(rank, point_id, score, doc_id,
 start, end, tokens)` next to its answer spans, so recall at any k up to the
 depth, and the list of misses, can be recomputed later without a server.
 
+Headline numbers count English originals only: a zh-TW variant shares its
+original's answers, so counting both would count that question twice. The
+variants are compared with their originals in a paired table instead.
+
 This is a quality eval. Stage durations are in the trace only.
 """
 
@@ -33,7 +37,13 @@ CRITERIA = {
     "strict": "some answer span lies entirely inside the union of the top-k passages from its document",
     "loose": "some top-k passage overlaps some answer span by at least one character",
 }
-BREAKDOWNS = ("language", "type", "names_api")
+BREAKDOWNS = ("type", "names_api")
+HEADLINE = "English originals only (variant_of is null); zh-TW variants appear only in the paired table"
+PAIRED = (
+    "strict hits of each English original and its zh-TW variant, per scope and k: "
+    "both hit, English only, zh-TW only, neither"
+)
+PAIR_OUTCOMES = ("both", "en_only", "zh_only", "neither")
 ALL = "all"
 
 
@@ -63,9 +73,14 @@ def _corpora(results: list[dict[str, Any]]) -> list[str]:
     return list(dict.fromkeys(question["corpus"] for question in results))
 
 
+def originals(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [q for q in results if q["variant_of"] is None]
+
+
 def groups(results: list[dict[str, Any]]) -> Iterator[tuple[str, str | None, str | None, list[dict[str, Any]]]]:
-    """`(corpus, dimension, value, questions)`: each corpus and all corpora,
-    then each breakdown value within each corpus and within all corpora."""
+    """`(corpus, dimension, value, questions)` over English originals: each corpus
+    and all corpora, then each breakdown value within each corpus and within all."""
+    results = originals(results)
     corpora = _corpora(results)
     for corpus in [*corpora, ALL]:
         yield corpus, None, None, [q for q in results if corpus in (ALL, q["corpus"])]
@@ -111,6 +126,32 @@ def context(results: list[dict[str, Any]], ks: Sequence[int]) -> list[dict[str, 
     return rows
 
 
+def _hit(question: dict[str, Any], scope: str, k: int) -> bool:
+    found = rank(question, scope, "strict")
+    return found is not None and found <= k
+
+
+def paired(results: list[dict[str, Any]], ks: Sequence[int]) -> list[dict[str, Any]]:
+    """Per scope, corpus (and all), and k: how each original and variant pair fared."""
+    by_id = {q["id"]: q for q in results}
+    pairs = [(by_id[q["variant_of"]], q) for q in results if q["variant_of"] is not None]
+    corpora = list(dict.fromkeys(original["corpus"] for original, _ in pairs))
+    rows = []
+    for scope in SCOPES:
+        for corpus in [*corpora, ALL]:
+            members = [p for p in pairs if corpus in (ALL, p[0]["corpus"])]
+            if not members:
+                continue
+            for k in ks:
+                counts = dict.fromkeys(PAIR_OUTCOMES, 0)
+                for original, variant in members:
+                    en, zh = _hit(original, scope, k), _hit(variant, scope, k)
+                    outcome = "both" if en and zh else "en_only" if en else "zh_only" if zh else "neither"
+                    counts[outcome] += 1
+                rows.append({"scope": scope, "corpus": corpus, "k": k, "pairs": len(members), **counts})
+    return rows
+
+
 def _cell(entry: dict[str, Any]) -> str:
     return f"{entry['recall']:.3f} [{entry['low']:.2f},{entry['high']:.2f}]"
 
@@ -131,7 +172,8 @@ def _metric_rows(rows: list[dict[str, Any]], ks: Sequence[int], labels: list[str
 
 def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
     """The printed tables: per scope, strict and loose by corpus, context cost,
-    then the strict breakdowns. Recall cells are `rate [95% Wilson interval]`."""
+    the strict breakdowns (all over English originals), then the paired table
+    of originals and variants. Recall cells are `rate [95% Wilson interval]`."""
     rows = metrics(results, ks)
     costs = context(results, ks)
     lines = []
@@ -158,6 +200,17 @@ def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
             lines.append(f"-- strict hit by {dimension}")
             selected = [r for r in rows if r["scope"] == scope and r["criterion"] == "strict" and r["dimension"] == dimension]
             lines += _metric_rows(selected, ks, ["corpus", dimension])
+            lines.append("")
+        pairs = [r for r in paired(results, ks) if r["scope"] == scope]
+        if pairs:
+            lines.append("-- strict hit, English original vs its zh-TW variant: both / English only / zh-TW only / neither")
+            header = ["corpus", "pairs", *(f"k={k}" for k in ks)]
+            body = []
+            for corpus in dict.fromkeys(r["corpus"] for r in pairs):
+                cells = [r for r in pairs if r["corpus"] == corpus]
+                body.append([corpus, str(cells[0]["pairs"]),
+                             *("/".join(str(r[o]) for o in PAIR_OUTCOMES) for r in cells)])
+            lines += _table([header, *body])
             lines.append("")
     return lines
 
@@ -270,6 +323,8 @@ async def evaluate(
             },
             "scoring": {
                 "ks": ks,
+                "headline_population": HEADLINE,
+                "paired": PAIRED,
                 "criteria": CRITERIA,
                 "primary": "strict",
                 "mrr": "mean of 1/rank, where rank is the smallest k that is a hit; 0 when no hit within depth",
@@ -280,6 +335,7 @@ async def evaluate(
             "questions": results,
             "metrics": metrics(results, ks),
             "context": context(results, ks),
+            "paired": paired(results, ks),
         },
     }
     run_id, run_dir = new_run_dir(runs_dir, tracer)
@@ -343,11 +399,16 @@ def print_misses(
         found = rank(question, scope, criterion)
         if found is None or found > k:
             misses.append((question, found))
-    print(f"run {run_id} scope={scope} {criterion} k={k}: {len(misses)} of {len(results)} questions missed")
+    variants = sum(1 for q, _ in misses if q["variant_of"] is not None)
+    print(
+        f"run {run_id} scope={scope} {criterion} k={k}: {len(misses)} of {len(results)} questions missed "
+        f"({len(misses) - variants} English originals, {variants} zh-TW variants)"
+    )
     for question, found in misses:
         where = f"rank {found}" if found is not None else f"no hit in top {depth}"
         print()
-        print(f"[{question['id']}] ({question['type']}, {where}) {question['question']}")
+        variant = f"zh-TW variant of {question['variant_of']}, " if question["variant_of"] else ""
+        print(f"[{question['id']}] ({variant}{question['type']}, {where}) {question['question']}")
         for span in question["answers"]:
             document = documents[span["doc_id"]]
             headings = " > ".join(document.heading_path(span["start"]))

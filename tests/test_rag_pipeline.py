@@ -502,10 +502,24 @@ def test_eval_retrieval_records_rankings_that_rescore_without_a_server(workspace
     rows = record["results"]["metrics"]
     beta = next(r for r in rows if (r["scope"], r["criterion"], r["corpus"], r["dimension"])
                 == ("corpus", "strict", "beta", None))
-    assert beta["n"] == 2
+    assert beta["n"] == 1
     assert [r["k"] for r in beta["recall"]] == [1, 3, 5]
-    assert {(r["corpus"], r["value"]) for r in rows if r["dimension"] == "language"} >= {
-        ("beta", "zh-tw"), ("alpha", "en"), ("all", "en")}
+    assert {r["n"] for r in rows if r["corpus"] == "all" and r["dimension"] is None} == {2}
+    assert {r["dimension"] for r in rows} == {None, "type", "names_api"}
+    assert {c["n"] for c in record["results"]["context"] if c["corpus"] == "all"} == {2}
+    assert "English originals only" in workload["scoring"]["headline_population"]
+    english_hit = limits["strict_rank"] is not None and limits["strict_rank"] <= 1
+    variant = results["b1-zh"]["scopes"]["corpus"]
+    variant_hit = variant["strict_rank"] is not None and variant["strict_rank"] <= 1
+    (pair,) = [r for r in record["results"]["paired"]
+               if (r["scope"], r["corpus"], r["k"]) == ("corpus", "beta", 1)]
+    expected = ("both" if english_hit and variant_hit else "en_only" if english_hit
+                else "zh_only" if variant_hit else "neither")
+    assert pair["pairs"] == 1
+    assert pair[expected] == 1
+    assert sum(pair[o] for o in ("both", "en_only", "zh_only", "neither")) == 1
+    assert {r["corpus"] for r in record["results"]["paired"]} == {"beta", "all"}
+    assert "-- strict hit, English original vs its zh-TW variant" in out
 
     names = [span["name"] for span in spans]
     assert names.count("rag.question") == 3
@@ -527,6 +541,12 @@ def test_eval_retrieval_records_rankings_that_rescore_without_a_server(workspace
                      "--criterion", "loose", *flags(workspace)[:4]]) == 0
     misses = capsys.readouterr().out
     assert "scope=all loose k=1:" in misses
+    assert cli.main(["eval-misses", record["run_id"], "-k", "1", "--corpus", "beta",
+                     "--criterion", "loose", *flags(workspace)[:4]]) == 0
+    beta_misses = capsys.readouterr().out
+    assert variant["loose_rank"] != 1
+    assert "[b1-zh] (zh-TW variant of b1, how-to, " in beta_misses
+    assert "zh-TW variants)" in beta_misses
     assert cli.main(["eval-misses", record["run_id"], "-k", "6", *flags(workspace)[:4]]) == 2
     assert "between 1 and the run's depth 5" in capsys.readouterr().err
 
