@@ -49,7 +49,7 @@
 | run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測支援 macOS 與 Linux（含 NVIDIA GPU） |
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、固定長度切塊、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋）；只有一種切塊方式與 dense 檢索 |
-| 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 未開始 |
+| 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分基線，`eval-report` 與 `eval-misses` 離線重算；其他切塊方式、BM25、hybrid 與 rerank 未實作 |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 未開始 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
@@ -545,6 +545,127 @@ Trace 的根是 `rag.index`，每份語料一個 `rag.corpus`，底下是 `rag.p
 
 Trace 的根是 `rag.ask`，底下依序是 `rag.embed_query`（屬性有問題的 token 數）、`rag.retrieve`（`k`、`corpus`、`exact`、取回的數目）與 `chat.completions`（與 `chat` 的 span 樹相同）。
 
+### 檢索評測
+
+以固定的題庫量測檢索準確率。題庫的答案以文件與字元範圍標示，評分只看檢索到的段落的 `(doc_id, start, end)`，不看 chunk ID，也不假設切塊方式，所以任何切塊方式與檢索策略都以同一套題庫與同一套算法評分。這是品質評測：執行時間只記在 trace，不作為效能數字。
+
+```
+rag questions resolve   題庫中的引文 → 字元位置（離線）
+rag questions check     題庫對照 .rag/<collection>/documents 驗證（離線）
+rag eval-retrieval      每題 embedding 一次 → 兩種範圍各取 top-20 → 評分 → run record
+rag eval-report         從 run record 的排名重算各表（離線）
+rag eval-misses         列出某次執行在某個 k 沒有命中的題目（離線）
+```
+
+#### 題庫
+
+題庫是 `questions/retrieval.jsonl`，一行一題。答案是文件 canonical text 中的一段，題庫同時保存字元位置與引文，解析器改變使文字移動時，`check` 會發現，不會悄悄以錯的段落評分。一題可以有多段答案，任一段單獨都足以回答。
+
+| 欄位 | 內容 |
+| --- | --- |
+| `id` | 穩定的 ID：英文題是 `<語料>-NNN`，繁體中文題是 `<語料>-NNN-zh` |
+| `corpus` | 題目所屬的語料，答案都在這份語料中 |
+| `question` | 問題 |
+| `language` | `en` 或 `zh-TW` |
+| `type` | 題型，見下表 |
+| `names_api` | 問題是否點名它問的 API 或頁面（例如 `_.debounce`、`isDirty`）；`false` 是只描述需求的問法 |
+| `variant_of` | 繁體中文題所翻譯的英文題 ID，英文題為 `null`。翻譯題與原題的答案相同 |
+| `answers[]` | 答案段落：`doc_id`、`start`、`end`、`quote`（等於 canonical text 的 `[start:end]`）、`source` |
+
+`source` 是 `authored`（出題時寫下的段落）或 `pooled`（看過檢索結果後補上的段落）。同一件事常在文件的多個地方寫到，題庫沒列出的地方會被算成沒命中，所以在第一次執行後讀每題兩種範圍的 top-10，把能單獨回答問題的段落補成 `pooled`。補段落時只增加段落，不改題目文字、不刪題目、不刪 `authored` 段落；只有在 `authored` 段落本身是錯的時才修正。
+
+題型：
+
+| `type` | 意思 |
+| --- | --- |
+| `definition` | 一個詞、選項、屬性或回傳值的意思，以段落文字寫出 |
+| `table-row` | 定義寫在表格的一列中（props、選項、欄位），答案就是那一列 |
+| `how-to` | 如何完成一件事，答案是步驟，或一段程式碼範例與它前面的說明 |
+| `behavior` | 某個情況下會發生什麼：預設值、邊界情況、順序、副作用 |
+| `caveat` | 文件提醒的限制、陷阱或規則 |
+
+題庫有 150 題：`lodash`、`react`、`react-hook-form` 各 35 題英文與 10 題繁體中文翻譯，`kubernetes` 15 題英文（答案只取自手寫的 concepts 與 tasks 頁面，不取自自動產生的參考頁）。每份語料至少一半的英文題 `names_api` 為 `false`。
+
+| 語料 | 英文 | 繁體中文 | `definition` | `table-row` | `how-to` | `behavior` | `caveat` | `names_api` 為 `false` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `lodash` | 35 | 10 | 3 | 0 | 12 | 14 | 6 | 20 |
+| `react` | 35 | 10 | 3 | 3 | 9 | 9 | 11 | 21 |
+| `react-hook-form` | 35 | 10 | 4 | 9 | 7 | 8 | 7 | 21 |
+| `kubernetes` | 15 | 0 | 2 | 3 | 3 | 3 | 4 | 9 |
+
+題型與 `names_api` 的欄位只計英文題；Lodash 的文件沒有表格，所以沒有 `table-row` 題。
+
+題庫引用四份語料的短句，來源與授權與語料相同：`lodash/lodash`（MIT）、`reactjs/react.dev`（CC BY 4.0）、`react-hook-form/documentation`（MIT）、`kubernetes/website`（CC BY 4.0），repo 與 commit 見 `corpora.toml`。
+
+#### 寫入與驗證題庫
+
+```bash
+uv run rag questions resolve
+uv run rag questions check
+```
+
+寫題目時，答案只寫 `doc_id` 與 `quote`，不手打位置。`resolve` 在文件的 canonical text 中找引文，填上 `start` 與 `end`；引文不存在或出現不只一次時印出錯誤，該段保持未解析，引文要加長到唯一為止。已有位置的段落不動。`resolve` 也把每題英文題的答案複製到它的翻譯題。
+
+`check` 離線驗證整份題庫，有任何問題時結束碼為 1：ID 不重複、欄位齊全且值合法、文件存在於索引且屬於題目的語料、每段的 `quote` 等於 canonical text 的 `[start:end]`、同一題沒有重複的段落、`variant_of` 指向一題英文原題且兩題的語料、題型、`names_api` 與答案都相同。引文對不上時，訊息說明引文是否仍出現在該文件的其他位置（例如解析器改變使文字位移），可以據此重新定位。
+
+兩個指令都讀 `.rag/<collection>/documents/`，`--collection`（預設 `rag-baseline`）、`--rag-dir`、`--bank` 可以覆寫。
+
+#### 執行評測
+
+```bash
+uv run rag eval-retrieval
+uv run rag eval-retrieval --collection <其他索引> --rag-dir <其他目錄>
+```
+
+需要 embedding server 與 Qdrant，不需要 LLM server。開始前先以 `check` 的規則驗證題庫，不通過時不執行（結束碼 2）；embedding 模型、模型 revision 與 Qdrant 的 point 數也要與索引相符，檢查與 `rag ask` 相同。之後每題的問題原樣 embedding 一次，以同一個向量做兩次精確搜尋，各取 top-20：
+
+- `corpus`：只從題目的語料檢索。
+- `all`：不限語料，量測跨語料混淆。
+
+最後印出各表並寫一筆 run record。`--depth` 預設 20。其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。
+
+#### 指標
+
+- 嚴格命中（strict，主要指標）：在前 k 名中，與某段答案同一份文件的段落合起來完全涵蓋那段答案。答案跨過兩個相鄰 chunk 時，兩個都取到才算。
+- 寬鬆命中（loose）：前 k 名中有任一段落與任一段答案至少重疊一個字元。
+- 一題的名次是它開始命中的最小 k；到第 20 名都沒命中時沒有名次。
+- recall@k：名次小於等於 k 的題目比例，k 為 1、3、5、10、20。旁邊印出題數 n 與 95% Wilson 區間，寫成 `0.733 [0.59,0.84]`。
+- MRR：每題 1/名次的平均，沒有名次的題目算 0。
+- 上下文成本：每題前 k 個段落的字元總數與 token 總數（取自 payload 的 `tokens`）的平均。比較不同切塊方式時，要在相同的上下文成本下比較 recall。
+
+嚴格與寬鬆各算一次。每種範圍各印：依語料的嚴格與寬鬆命中表、上下文成本表，以及嚴格命中依 `language`、`type`、`names_api` 分組的表。每張表都列出每份語料，「all」那一列是全部題目一起算，不是語料之間的平均。四份語料的題數不同，「all」主要反映三份熟悉的語料。
+
+#### 重算與列出沒命中的題目
+
+```bash
+uv run rag eval-report <run_id>
+uv run rag eval-report <run_id> -k 2 -k 7
+uv run rag eval-misses <run_id> --scope corpus -k 5
+uv run rag eval-misses <run_id> --scope all -k 10 --criterion loose --corpus react
+```
+
+Run record 保存每題兩種範圍的完整排名與答案段落，所以兩個指令都不需要 server：`eval-report` 從排名重算全部的表，`-k` 可以指定 1 到 20 之間任意的 k；`eval-misses` 列出在該範圍、k 與命中標準下沒命中的題目，每題印出問題、題型、名次、每段答案的位置、標題階層與引文，以及實際取到的前 k 個段落（名次、分數、`doc_id [start:end]`、標題階層與前 240 個字元，`--excerpt` 可改）。段落的文字與標題取自 `.rag/<collection>/documents/`，所以那個索引必須還是該次執行用的索引（`index_run_id` 相同），否則不執行。
+
+#### 紀錄
+
+`rag eval-retrieval` 的 `run.json`：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `environment.client` | 與 `chat` 相同 |
+| `environment.embedding_server`、`environment.vector_db` | 與 `rag ask` 相同，含 collection 的 point 數 |
+| `workload.questions` | 題庫的路徑、SHA-256 與題數 |
+| `workload.index` | 與 `rag ask` 相同 |
+| `workload.retrieval` | `depth`、兩種範圍與它們的意思、distance、搜尋參數（`exact: true`）、問題的前綴 |
+| `workload.scoring` | 各個 k、兩種命中標準的定義、主要指標、MRR 的定義、區間的算法（Wilson，95%，z） |
+| `results.questions[]` | 每題的 ID、語料、語言、題型、`names_api`、`variant_of`、問題、答案段落、問題的 token 數，以及每種範圍的排名（`rank`、`point_id`、`score`、`doc_id`、`start`、`end`、`tokens`）與嚴格、寬鬆命中的名次 |
+| `results.metrics[]` | 每種範圍、命中標準與分組（語料，或語料加上 `language`、`type`、`names_api` 的值）的 n、各個 k 的命中數、recall 與 Wilson 區間，以及 MRR |
+| `results.context[]` | 每種範圍與語料的各個 k 的平均字元數與 token 數 |
+
+題目內容放在 `results`，不放在 `workload`，所以補上 `pooled` 段落前後的兩次執行，`runs diff` 只顯示題庫的 SHA-256 不同（題庫在 repo 中，所以 git commit 也不同）。
+
+Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 ID 與語料），底下是 `rag.embed_query` 與兩個 `rag.retrieve`（範圍、語料、深度、`exact`、取回的數目）。
+
 ### GCP G2
 
 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
@@ -691,6 +812,6 @@ uv run pytest
 
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 
-RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查切塊的範圍與重疊；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致。
+RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查切塊的範圍與重疊；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也跑過 `rag questions`、`eval-retrieval`、`eval-report` 與 `eval-misses`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、題庫或 point 數不符時拒絕執行。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR、Wilson 區間與上下文成本；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
