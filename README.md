@@ -444,7 +444,7 @@ Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則�
 | --- | --- | --- |
 | `fixed`（基線） | 固定長度加重疊：每塊 `--chunk-size` 個字元，相鄰兩塊重疊 `--chunk-overlap` 個字元，最後一塊結束在文件結尾 | 1000、200 |
 | `paragraph` | 把文字切成區塊，依序把相鄰的區塊裝進同一個 chunk，直到再加下一個區塊會超過上限 | 上限 1000，不重疊 |
-| `heading` | 依標題樹由上而下：一節連同所有子節不超過上限時是一個 chunk；否則這一節第一個子節之前的文字以 `paragraph` 的規則裝箱，再對每個子節做同樣的事 | 上限 1000，不重疊 |
+| `heading` | 依標題樹由上而下：一節連同所有子節不超過上限時是一個 chunk；否則這一節第一個子節之前的文字以 `paragraph` 的規則裝箱，再對每個子節做同樣的事 | 上限 1000，不重疊，`--min-chunk-size` 0 |
 
 區塊的規則：
 
@@ -453,6 +453,15 @@ Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則�
 - 長於上限的區塊先切開，切出的片段再像區塊一樣裝箱：表格在列與列之間切，程式碼在行與行之間切，段落在句子之間切（句尾是 `.`、`!`、`?`、`。`、`！`、`？` 加上其後的空白）。一個句子仍然超過上限時在行與行之間切，一行仍然超過上限時才在第 1000 個字元處切。
 
 `paragraph` 不看標題的層級，標題行只是一般的區塊。`heading` 的一節是從標題行到下一個同級或更高級的標題之前；第一個標題之前的文字自成一節。一個 chunk 不會跨出它所屬的節，相鄰的小節也不合併，所以 `heading` 會產生只有一行標題或幾行文字的小 chunk。
+
+`--min-chunk-size`（`heading` 的 `min_size`，預設 0）大於 0 時，切完之後把短於它的 chunk 併入相鄰的 chunk，規則如下：
+
+- 每個 chunk 屬於產生它的那一節：整節放得下時是那一節，否則是那一節自己的文字（第一個子節之前）。文件本身是根節，第一個標題之前的文字是根節自己的文字，最上層的標題是根節的子節。
+- 相鄰的兩個 chunk 只有三種情況可以合併：同一節自己的文字切出的兩段；一節自己的文字與它第一個子節的第一個 chunk；同一個父節底下相鄰的兩個兄弟節（前一個 chunk 屬於前一個兄弟節本身，後一個 chunk 是後一個兄弟節的開頭）。其他情況都不合併，特別是一節最後一個子節的結尾不會與後面較高層級的節合併，例如 Lodash 一個函式的最後一個子節（`#### Example`）不會併入下一個函式的標題。
+- 依文件順序處理每個短 chunk：先試著併入後一個 chunk（所以標題行會跟著它後面的文字），不行時再併入前一個；合併後不能超過上限。合併後仍然太短時繼續合併。沒有可以合併的鄰居、或合併會超過上限時保持原樣。
+- 同一節自己的文字切出的兩段實際上不會合併：裝箱時已經裝到再加下一個區塊就會超過上限，所以兩段合起來一定超過上限。
+
+`min_size` 為 0 時切出的範圍與記錄的設定都與原本的 `heading` 相同；大於 0 時設定另記 `min_size` 與合併規則（`merge`）。
 
 `paragraph` 與 `heading` 的 chunk 首尾相接、互不重疊，合起來正好是 `[0, len(text))`。這對評分是必要的：嚴格命中要求取到的 chunk 合起來涵蓋答案，如果 chunk 之間有空隙，跨過空隙的答案永遠不會命中。
 
@@ -464,6 +473,7 @@ Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則�
 uv run rag index
 uv run rag index --chunker paragraph
 uv run rag index --chunker heading
+uv run rag index --chunker heading --min-chunk-size 200
 uv run rag index --corpus lodash --corpus react --chunk-size 800 --chunk-overlap 100
 ```
 
@@ -475,7 +485,8 @@ uv run rag index --corpus lodash --corpus react --chunk-size 800 --chunk-overlap
 | `--chunker` | `fixed` |
 | `--chunk-size` | 1000（`fixed` 的長度，`paragraph` 與 `heading` 的上限） |
 | `--chunk-overlap` | 200，只有 `fixed` 可用 |
-| `--collection` | 依 `--chunker`：`rag-baseline`、`rag-paragraph`、`rag-heading` |
+| `--min-chunk-size` | 0，只有 `heading` 可用 |
+| `--collection` | 依 `--chunker`：`rag-baseline`、`rag-paragraph`、`rag-heading`；`heading` 的 `--min-chunk-size` 為 N 時是 `rag-heading-minN` |
 | `--embedding-base-url` | `http://127.0.0.1:8001/v1` |
 | `--embedding-model` | `BAAI/bge-m3` |
 | `--embedding-manifest` | `.server/embedding-manifest.json` |
@@ -501,7 +512,7 @@ uv run rag chunk-stats
 uv run rag chunk-stats --collection rag-heading
 ```
 
-`rag chunk-stats` 從 Qdrant 讀回一個索引全部 point 的 `corpus`、`doc_id`、`start`、`end` 與 `tokens`（不讀向量），依語料印出：chunk 數、字元數與 token 數的分布（最小、p10、p50、p90、最大）、短於 100 個字元的 chunk 數、因長於上限而切開的區塊數（依表格、程式碼、段落分類，`character` 是在字元處切開的片段數），以及每份文件中沒有被任何 chunk 涵蓋的字元數（`gap`）與被涵蓋不只一次的字元數（`overlap`）。它也以 `index.json` 記錄的切塊設定重新切一次 `.rag/<collection>/documents/` 的文件，比對切出的範圍與 Qdrant 中的範圍。
+`rag chunk-stats` 從 Qdrant 讀回一個索引全部 point 的 `corpus`、`doc_id`、`start`、`end` 與 `tokens`（不讀向量），依語料印出：chunk 數、字元數與 token 數的分布（最小、p10、p50、p90、最大）、短於 100 個字元的 chunk 數、只有一行標題（其後只有空白）的 chunk 數、因長於上限而切開的區塊數（依表格、程式碼、段落分類，`character` 是在字元處切開的片段數），`min_size` 大於 0 時短 chunk 的去向（`merged` 是合併的次數，`kept_no_allowed_neighbour` 與 `kept_over_cap` 是最後仍然太短的 chunk：沒有可以合併的鄰居，或可以合併的鄰居都會使它超過上限），以及每份文件中沒有被任何 chunk 涵蓋的字元數（`gap`）與被涵蓋不只一次的字元數（`overlap`）。它也以 `index.json` 記錄的切塊設定重新切一次 `.rag/<collection>/documents/` 的文件，比對切出的範圍與 Qdrant 中的範圍。
 
 有下列任一情況時結束碼為 1：重新切出的範圍與 Qdrant 中的不同、有字元不在任何 chunk 中、不重疊的切塊方式有重疊、某個 chunk 的 token 數超過 embedding 模型的輸入上限。需要 Qdrant，不需要 embedding server。
 
@@ -605,7 +616,7 @@ rag eval-paired         逐題比較同一題庫的兩次執行，附符號檢�
 | `type` | 題型，見下表 |
 | `names_api` | 問題是否點名它問的 API 或頁面（例如 `_.debounce`、`isDirty`）；`false` 是只描述需求的問法 |
 | `variant_of` | 繁體中文題所翻譯的英文題 ID，英文題為 `null`。翻譯題與原題的答案相同 |
-| `answers[]` | 答案段落：`doc_id`、`start`、`end`、`quote`（等於 canonical text 的 `[start:end]`）、`source` |
+| `answers[]` | 答案段落：`doc_id`、`start`、`end`、`source`、`grade`、`quote`（等於 canonical text 的 `[start:end]`） |
 
 `source` 記錄段落的來源：
 
@@ -614,6 +625,17 @@ rag eval-paired         逐題比較同一題庫的兩次執行，附符號檢�
 | `authored` | 出題時寫下的段落，寫在任何檢索結果出現之前 |
 | `pooled` | 某次執行的 top-10 中取到、能單獨回答問題的段落 |
 | `review` | 審閱時補上的段落，不是從檢索結果的排名中取得 |
+
+`grade` 記錄段落單獨讀時能不能回答問題：
+
+| `grade` | 意思 |
+| --- | --- |
+| `direct` | 段落本身寫出答案，讀者不需要其他資訊 |
+| `indirect` | 段落與題目相關，可以推出答案，但沒有直接寫出；或只回答兩部分問題中的一部分 |
+
+`check` 要求每段都有 `grade`，且每題至少一段 `direct`。評分的主要答案集合是 `direct` 的段落。
+
+2026-12-02 依官方文件網站（lodash.com、react.dev、react-hook-form.com、kubernetes.io）審閱了全部 120 題英文題與當時的 316 段答案：每段的文字都在官方網站上（一段 Kubernetes 詞彙表的段落在另一個網址），沒有題目不成立、沒有事實錯誤、沒有翻譯不忠實。審閱者把 76 段判為 `indirect`；其中 5 段唯一的理由是 API 名稱只出現在標題階層，或沒有列出程式碼寫法，題庫擁有者改判為 `direct`，最後是 245 段 `direct`、71 段 `indirect`（`pooled` 段落 137 段中 52 段 `indirect`，`authored` 177 段中 18 段）。`react-034` 與 `react-hook-form-023` 因此沒有 `direct` 段落，各補一段 `review`、`direct`：表格的表頭列到回答的那一列。之後補 `pooled` 段落時只加符合 `direct` 標準的段落。
 
 題庫的建立順序如下。先寫好全部題目與 `authored` 段落並 commit，之後才對它跑檢索。同一件事常在文件的多個地方寫到，題庫沒列出的地方會被算成沒命中，所以在第一次執行後讀每題兩種範圍的 top-10，把能單獨回答問題的段落補成 `pooled`。補段落時只增加段落，不改題目文字、不刪題目、不刪 `authored` 段落；只有在 `authored` 段落本身是錯的時才修正。評測新的切塊方式或檢索策略時，第一次執行後也以同樣的標準讀它的 top-10 補一輪，否則只從基線結果補的段落會使比較偏向基線（見「2026-12-02 的切塊比較」）。
 
@@ -667,10 +689,11 @@ uv run rag eval-retrieval --collection <其他索引> --rag-dir <其他目錄>
 - `corpus`：只從題目的語料檢索。
 - `all`：不限語料，量測跨語料混淆。
 
-最後印出各表並寫一筆 run record。`--depth` 預設 20；比較 chunk 長度不同的切塊方式時要取得夠深（見下面的字元預算），例如 `--depth 100`。其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。
+最後印出各表並寫一筆 run record，`results` 中的指標以 `--gold`（預設 `direct`）計算。`--depth` 預設 20；比較 chunk 長度不同的切塊方式時要取得夠深（見下面的字元預算），例如 `--depth 100`。其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。
 
 #### 指標
 
+- 答案集合（`--gold`）：預設 `direct`，只以 `grade` 為 `direct` 的段落評分；`all` 以全部段落評分，用來看結論對答案嚴格程度的敏感度。同一次執行的排名兩種都能算，各表的第一行印出所用的答案集合（`gold=direct` 或 `gold=all`），`eval-compare` 與 `eval-paired` 的每張表都以同一種答案集合計算。沒有 `grade` 的舊執行只能以 `--gold all` 重算。
 - 嚴格命中（strict，主要指標）：在前 k 名中，與某段答案同一份文件的段落合起來完全涵蓋那段答案。答案跨過兩個相鄰 chunk 時，兩個都取到才算。
 - 寬鬆命中（loose）：前 k 名中有任一段落與任一段答案至少重疊一個字元。
 - 一題的名次是它開始命中的最小 k；到第 20 名都沒命中時沒有名次。
@@ -719,7 +742,7 @@ uv run rag eval-paired <run_a> <run_b> -k 10 --budget 3000
 | `workload.questions` | 題庫的路徑、SHA-256 與題數 |
 | `workload.index` | 與 `rag ask` 相同 |
 | `workload.retrieval` | `depth`、兩種範圍與它們的意思、distance、搜尋參數（`exact: true`）、問題的前綴 |
-| `workload.scoring` | 各個 k、主要數字計入的題目（`headline_population`：只計英文原題）、配對表的定義（`paired`）、兩種命中標準的定義、主要指標、MRR 的定義（含名次上限 20）、字元預算（`budgets`）與它的定義（`budget`）、區間的算法（Wilson，95%，z） |
+| `workload.scoring` | 各個 k、主要數字計入的題目（`headline_population`：只計英文原題）、配對表的定義（`paired`）、兩種命中標準的定義、主要指標、答案集合（`gold`：`set` 與定義）、MRR 的定義（含名次上限 20）、字元預算（`budgets`）與它的定義（`budget`）、區間的算法（Wilson，95%，z） |
 | `results.questions[]` | 每題的 ID、語料、語言、題型、`names_api`、`variant_of`、問題、答案段落、問題的 token 數，以及每種範圍的排名（`rank`、`point_id`、`score`、`doc_id`、`start`、`end`、`tokens`）與嚴格、寬鬆命中的名次 |
 | `results.metrics[]` | 只計英文原題：每種範圍、命中標準與分組（語料，或語料加上 `type`、`names_api` 的值）的 n、各個 k 的命中數、recall 與 Wilson 區間，以及 MRR |
 | `results.context[]` | 只計英文原題：每種範圍與語料的各個 k 的平均字元數與 token 數 |
