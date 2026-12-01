@@ -40,7 +40,7 @@ def entry(entry_id: str, quote: str, doc_id: str = "alpha/a.md", **fields) -> di
     return {
         "id": entry_id, "corpus": "alpha", "language": "en", "type": "definition",
         "names_api": False, "variant_of": None, "question": "How do I group items?",
-        "answers": [{"doc_id": doc_id, "quote": quote, "source": "authored"}],
+        "answers": [{"doc_id": doc_id, "quote": quote, "source": "authored", "grade": "direct"}],
     } | fields
 
 
@@ -136,3 +136,14 @@ def test_check_accepts_the_three_sources_only(rag_dir):
     assert problems == [
         "q2: alpha/b.md [5:14]: source 'guess' is not one of ('authored', 'pooled', 'review')"
     ]
+
+
+def test_check_requires_a_grade_and_one_direct_span(rag_dir):
+    entries = resolved(rag_dir, entry("q1", "Groups of size n."), entry("q2", "zip pairs values.", "alpha/b.md"))
+    entries[0]["answers"][0]["grade"] = "maybe"
+    entries[1]["answers"][0]["grade"] = "indirect"
+
+    problems = questions.check(entries, documents(rag_dir))
+
+    assert any("q1" in p and "grade 'maybe'" in p for p in problems)
+    assert "q2: needs at least one direct answer span" in problems

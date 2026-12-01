@@ -518,11 +518,11 @@ BANK = [
     {"id": "a1", "corpus": "alpha", "language": "en", "type": "how-to", "names_api": False,
      "variant_of": None, "question": "split an array into groups",
      "answers": [{"doc_id": "alpha/doc/README.md", "quote": "chunk splits an array into groups.",
-                  "source": "authored"}]},
+                  "source": "authored", "grade": "direct"}]},
     {"id": "b1", "corpus": "beta", "language": "en", "type": "how-to", "names_api": False,
      "variant_of": None, "question": "cpu and memory limits",
      "answers": [{"doc_id": "beta/docs/limits.md", "quote": "Set cpu and memory limits.",
-                  "source": "authored"}]},
+                  "source": "authored", "grade": "direct"}]},
     {"id": "b1-zh", "corpus": "beta", "language": "zh-TW", "type": "how-to", "names_api": False,
      "variant_of": "b1", "question": "如何限制 cpu 與記憶體", "answers": []},
 ]
@@ -633,11 +633,15 @@ def test_eval_retrieval_records_rankings_that_rescore_without_a_server(workspace
     capsys.readouterr()
     assert cli.main(["eval-report", record["run_id"], "--runs-dir", str(workspace / "runs"),
                      "-k", "2"]) == 0
-    assert "recall@2" in capsys.readouterr().out
+    report_out = capsys.readouterr().out
+    assert "recall@2" in report_out and "gold=direct:" in report_out
+    assert workload["scoring"]["gold"]["set"] == "direct"
+    assert cli.main(["eval-report", record["run_id"], "--runs-dir", str(workspace / "runs"), "--gold", "all"]) == 0
+    assert "gold=all:" in capsys.readouterr().out
     assert cli.main(["eval-misses", record["run_id"], "--scope", "all", "-k", "1",
                      "--criterion", "loose", *flags(workspace)[:4]]) == 0
     misses = capsys.readouterr().out
-    assert "scope=all loose k=1:" in misses
+    assert "scope=all loose k=1 gold=direct:" in misses
     assert cli.main(["eval-misses", record["run_id"], "-k", "1", "--corpus", "beta",
                      "--criterion", "loose", *flags(workspace)[:4]]) == 0
     beta_misses = capsys.readouterr().out
@@ -701,7 +705,7 @@ def test_eval_misses_lists_gold_and_retrieved_passages(workspace, capsys):
     assert record["results"]["questions"][0]["scopes"]["corpus"]["strict_rank"] is None
     assert "1 of 1 questions missed" in out
     assert "[a1] (how-to, no hit in top 1) zip" in out
-    assert "gold (authored): alpha/doc/README.md [" in out
+    assert "gold (authored, direct): alpha/doc/README.md [" in out
     assert "'chunk splits an array into groups.'" in out
     assert "\n   1. " in out
     assert "zip groups values." in out

@@ -3,7 +3,7 @@
 import pytest
 
 from onprem_llm_evals.rag.eval_compare import paired
-from onprem_llm_evals.rag.retrieval_eval import budgets, within_budget
+from onprem_llm_evals.rag.retrieval_eval import budgets, rank, with_gold, within_budget
 from onprem_llm_evals.rag.score import (
     Passage,
     budget_prefix,
@@ -162,3 +162,25 @@ def test_paired_counts_outcomes_and_lists_flips_over_english_originals():
     assert [qa["id"] for qa, _ in result["flips"]["k=1"]["only_b"]] == ["y"]
     budget_row = next(r for r in result["rows"] if (r["test"], r["corpus"]) == ("400 chars", "c"))
     assert budget_row["only_a"] == 1 and budget_row["only_b"] == 1
+
+
+def test_the_direct_gold_set_scores_only_direct_spans():
+    q = question("q", [(0, 400), (400, 800)], (450, 500))
+    q["answers"] = [
+        {"doc_id": A, "start": 10, "end": 20, "grade": "indirect"},
+        {"doc_id": A, "start": 450, "end": 500, "grade": "direct"},
+    ]
+
+    (direct,) = with_gold([q], "direct")
+    (everything,) = with_gold([q], "all")
+
+    assert rank(direct, "corpus", "strict") == 2
+    assert rank(everything, "corpus", "strict") == 1
+    assert len(q["answers"]) == 2, "the stored question is not changed"
+
+
+def test_a_run_without_grades_can_only_be_scored_against_all_spans():
+    q = question("q", [(0, 400)], (10, 20))
+    assert with_gold([q], "all") == [q]
+    with pytest.raises(ValueError, match="--gold all"):
+        with_gold([q], "direct")

@@ -27,6 +27,13 @@ LANGUAGES = ("en", "zh-TW")
 # - pooled: a passage retrieved in a run's top 10 that answers the question on its own;
 # - review: added during review, not taken from a retrieved ranking.
 SOURCES = ("authored", "pooled", "review")
+# How well a span answers on its own, from a review of every span against the
+# official documentation sites. The primary gold set is the `direct` spans.
+GRADES = {
+    "direct": "the span alone states the answer; a reader needs nothing else",
+    "indirect": "on topic and the answer can be worked out, but the span does not state it, "
+                "or it answers only part of a two-part question",
+}
 TYPES = {
     "definition": "what a term, option, property, or return value means, stated in prose",
     "table-row": "the definition sits in one row of a table (props, options, fields)",
@@ -35,7 +42,7 @@ TYPES = {
     "caveat": "a limitation, pitfall, or rule the docs warn about",
 }
 ENTRY_KEYS = ("id", "corpus", "language", "type", "names_api", "variant_of", "question", "answers")
-SPAN_KEYS = ("doc_id", "start", "end", "source", "quote")
+SPAN_KEYS = ("doc_id", "start", "end", "source", "grade", "quote")
 
 
 @dataclass(frozen=True)
@@ -158,6 +165,8 @@ def _span_problems(entry_id: str, corpus: str, span: dict[str, Any], documents: 
         problems.append(f"{where}: span keys are {sorted(span)}, want {sorted(SPAN_KEYS)}")
     if span.get("source") not in SOURCES:
         problems.append(f"{where}: source {span.get('source')!r} is not one of {SOURCES}")
+    if span.get("grade") not in GRADES:
+        problems.append(f"{where}: grade {span.get('grade')!r} is not one of {list(GRADES)}")
     document = documents.get(span.get("doc_id", ""))
     if document is None:
         return problems + [f"{where}: document not in the index"]
@@ -206,6 +215,8 @@ def check(entries: list[dict[str, Any]], documents: dict[str, DocumentText]) -> 
             answers = []
         for span in answers:
             problems += _span_problems(entry_id, str(entry.get("corpus")), span, documents)
+        if answers and not any(span.get("grade") == "direct" for span in answers):
+            problems.append(f"{entry_id}: needs at least one direct answer span")
         keys = [(s.get("doc_id"), s.get("start"), s.get("end")) for s in answers]
         if len(set(keys)) != len(keys):
             problems.append(f"{entry_id}: the same span is listed twice")

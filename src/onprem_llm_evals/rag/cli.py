@@ -125,12 +125,20 @@ def build_parser() -> argparse.ArgumentParser:
     _add_index_flags(eval_parser)
     eval_parser.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
     eval_parser.add_argument("--depth", type=int, default=retrieval_eval.DEFAULT_DEPTH)
+    eval_parser.add_argument(
+        "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
+        help="answer spans to score against: direct (the primary gold set) or all",
+    )
 
     report_parser = commands.add_parser(
         "eval-report", help="print a retrieval eval run's tables, recomputed from its rankings"
     )
     report_parser.add_argument("run_id")
     report_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    report_parser.add_argument(
+        "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
+        help="answer spans to score against: direct (the primary gold set) or all",
+    )
     report_parser.add_argument("-k", type=int, action="append", help="repeatable; default: the run's ks")
 
     compare_parser = commands.add_parser(
@@ -138,6 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_parser.add_argument("run_id", nargs="+")
     compare_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    compare_parser.add_argument(
+        "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
+        help="answer spans to score against: direct (the primary gold set) or all",
+    )
     compare_parser.add_argument("-k", type=int, action="append", help="repeatable; default: 1 3 5 10 20")
 
     paired_parser = commands.add_parser(
@@ -148,6 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
     paired_parser.add_argument("-k", type=int, default=5)
     paired_parser.add_argument("--budget", type=int, default=5000, help="characters")
     paired_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    paired_parser.add_argument(
+        "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
+        help="answer spans to score against: direct (the primary gold set) or all",
+    )
 
     misses_parser = commands.add_parser(
         "eval-misses", help="list the questions a retrieval eval run missed at k"
@@ -159,6 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
     misses_parser.add_argument("--corpus", action="append", help="repeatable; default: all")
     misses_parser.add_argument("--excerpt", type=int, default=240, help="characters of each passage to print")
     misses_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    misses_parser.add_argument(
+        "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
+        help="answer spans to score against: direct (the primary gold set) or all",
+    )
     misses_parser.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
     return parser
 
@@ -171,15 +191,15 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
         if args.command == "questions":
             return _questions(args)
         if args.command == "eval-report":
-            return retrieval_eval.print_report(args.runs_dir, args.run_id, args.k)
+            return retrieval_eval.print_report(args.runs_dir, args.run_id, args.k, args.gold)
         if args.command == "eval-compare":
-            return eval_compare.print_compare(args.runs_dir, args.run_id, args.k)
+            return eval_compare.print_compare(args.runs_dir, args.run_id, args.k, args.gold)
         if args.command == "eval-paired":
-            return eval_compare.print_paired(args.runs_dir, args.run_a, args.run_b, args.k, args.budget)
+            return eval_compare.print_paired(args.runs_dir, args.run_a, args.run_b, args.k, args.budget, args.gold)
         if args.command == "eval-misses":
             return retrieval_eval.print_misses(
                 args.runs_dir, args.rag_dir, args.run_id, args.scope, args.k, args.criterion,
-                args.corpus, args.excerpt,
+                args.corpus, args.excerpt, args.gold,
             )
         if args.command == "chunk-stats":
             return asyncio.run(_chunk_stats(args, transport))
@@ -265,7 +285,8 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                 )
         if args.command == "eval-retrieval":
             settings = retrieval_eval.EvalSettings(
-                bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, depth=args.depth
+                bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, depth=args.depth,
+                gold=args.gold,
             )
             return await retrieval_eval.evaluate(
                 settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir

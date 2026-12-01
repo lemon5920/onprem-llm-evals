@@ -45,6 +45,11 @@ MRR = (
     f"mean of 1/rank, where rank is the smallest k that is a hit; 0 when no hit within "
     f"the top {score.MRR_CUTOFF}"
 )
+GOLD = {
+    "direct": "only the answer spans graded direct: the span alone states the answer",
+    "all": "every answer span, graded direct or indirect",
+}
+DEFAULT_GOLD = "direct"
 BREAKDOWNS = ("type", "names_api")
 HEADLINE = "English originals only (variant_of is null); zh-TW variants appear only in the paired table"
 PAIRED = (
@@ -65,6 +70,30 @@ class EvalSettings:
     rag_dir: Path
     collection: str
     depth: int = DEFAULT_DEPTH
+    gold: str = DEFAULT_GOLD
+
+
+def with_gold(results: list[dict[str, Any]], gold: str) -> list[dict[str, Any]]:
+    """The questions with their answers cut down to the gold set.
+
+    Every score is computed from what this returns, so a table always says
+    which gold it used. A run whose spans carry no grade can only be scored
+    against `all`."""
+    if gold not in GOLD:
+        raise ValueError(f"unknown gold set {gold!r}; known: {list(GOLD)}")
+    if gold == "all":
+        return results
+    ungraded = [q["id"] for q in results if any("grade" not in span for span in q["answers"])]
+    if ungraded:
+        raise ValueError(
+            f"{len(ungraded)} questions (e.g. {ungraded[0]}) have spans without a grade; "
+            "this run predates span grades, so score it with --gold all"
+        )
+    return [{**q, "answers": [span for span in q["answers"] if span["grade"] == "direct"]} for q in results]
+
+
+def gold_line(gold: str) -> str:
+    return f"gold={gold}: {GOLD[gold]}"
 
 
 def _passages(items: Sequence[dict[str, Any]]) -> list[score.Passage]:
@@ -360,12 +389,14 @@ async def evaluate(
             results.append(_question_result(entry, query.tokens, scopes))
             if number % 25 == 0 or number == len(entries):
                 print(f"retrieved {number}/{len(entries)}", file=sys.stderr)
-    for question in results:
+    scored = with_gold(results, settings.gold)
+    for question, gold_question in zip(results, scored):
         for scope in SCOPES:
             for criterion in CRITERIA:
-                question["scopes"][scope][f"{criterion}_rank"] = rank(question, scope, criterion)
+                question["scopes"][scope][f"{criterion}_rank"] = rank(gold_question, scope, criterion)
 
-    for line in report(results, ks):
+    print(gold_line(settings.gold))
+    for line in report(scored, ks):
         print(line)
     record = {
         "schema_version": SCHEMA_VERSION,
@@ -392,6 +423,7 @@ async def evaluate(
                 "paired": PAIRED,
                 "criteria": CRITERIA,
                 "primary": "strict",
+                "gold": {"set": settings.gold, "definition": GOLD[settings.gold]},
                 "mrr": MRR,
                 "budgets": list(score.BUDGETS),
                 "budget": BUDGET,
@@ -400,10 +432,10 @@ async def evaluate(
         },
         "results": {
             "questions": results,
-            "metrics": metrics(results, ks),
-            "context": context(results, ks),
-            "budgets": budgets(results, score.BUDGETS),
-            "paired": paired(results, ks),
+            "metrics": metrics(scored, ks),
+            "context": context(scored, ks),
+            "budgets": budgets(scored, score.BUDGETS),
+            "paired": paired(scored, ks),
         },
     }
     run_id, run_dir = new_run_dir(runs_dir, tracer)
@@ -420,14 +452,16 @@ def read_eval_run(runs_dir: Path, run_id: str) -> dict[str, Any]:
     return record
 
 
-def print_report(runs_dir: Path, run_id: str, ks: Sequence[int] | None) -> int:
+def print_report(runs_dir: Path, run_id: str, ks: Sequence[int] | None, gold: str = DEFAULT_GOLD) -> int:
     record = read_eval_run(runs_dir, run_id)
     depth = record["workload"]["retrieval"]["depth"]
     ks = sorted(set(ks)) if ks else record["workload"]["scoring"]["ks"]
     if any(not 1 <= k <= depth for k in ks):
         raise ValueError(f"k must be between 1 and the run's depth {depth}")
+    scored = with_gold(record["results"]["questions"], gold)
     print(f"run {run_id}: {record['workload']['questions']['path']} sha256={record['workload']['questions']['sha256'][:12]}")
-    for line in report(record["results"]["questions"], ks):
+    print(gold_line(gold))
+    for line in report(scored, ks):
         print(line)
     return 0
 
@@ -446,6 +480,7 @@ def print_misses(
     criterion: str,
     corpora: list[str] | None,
     excerpt: int,
+    gold: str = DEFAULT_GOLD,
 ) -> int:
     """Each question that is not a hit at k, with its gold spans and what was retrieved."""
     record = read_eval_run(runs_dir, run_id)
@@ -459,7 +494,8 @@ def print_misses(
             f"run {run_id} used index {built['index_run_id']}; {rag_dir}/{built['collection']} "
             f"now holds {index['index_run_id']}, so its texts may not match the run's offsets"
         )
-    results = [q for q in record["results"]["questions"] if not corpora or q["corpus"] in corpora]
+    scored = with_gold(record["results"]["questions"], gold)
+    results = [q for q in scored if not corpora or q["corpus"] in corpora]
     needed = {q["corpus"] for q in results} if scope == "corpus" else None
     documents = questions.load_documents(rag_dir, built["collection"], needed)
     misses = []
@@ -469,7 +505,7 @@ def print_misses(
             misses.append((question, found))
     variants = sum(1 for q, _ in misses if q["variant_of"] is not None)
     print(
-        f"run {run_id} scope={scope} {criterion} k={k}: {len(misses)} of {len(results)} questions missed "
+        f"run {run_id} scope={scope} {criterion} k={k} gold={gold}: {len(misses)} of {len(results)} questions missed "
         f"({len(misses) - variants} English originals, {variants} zh-TW variants)"
     )
     for question, found in misses:
@@ -480,7 +516,8 @@ def print_misses(
         for span in question["answers"]:
             document = documents[span["doc_id"]]
             headings = " > ".join(document.heading_path(span["start"]))
-            print(f"  gold ({span['source']}): {span['doc_id']} [{span['start']}:{span['end']}]  {headings}")
+            grade = f", {span['grade']}" if "grade" in span else ""
+            print(f"  gold ({span['source']}{grade}): {span['doc_id']} [{span['start']}:{span['end']}]  {headings}")
             print(f"    {_excerpt(span['quote'], excerpt)!r}")
         for item in question["scopes"][scope]["ranking"][:k]:
             document = documents[item["doc_id"]]
