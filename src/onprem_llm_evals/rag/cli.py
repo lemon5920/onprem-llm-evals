@@ -9,9 +9,9 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.rag import embed, qdrant, questions, retrieval_eval
+from onprem_llm_evals.rag import chunk_stats, embed, qdrant, questions, retrieval_eval
 from onprem_llm_evals.rag.ask import AskSettings, IndexMismatch, ask
-from onprem_llm_evals.rag.chunk import FixedLengthChunker
+from onprem_llm_evals.rag.chunk import CHUNKERS, make_chunker
 from onprem_llm_evals.rag.corpus import (
     DEFAULT_CORPORA_DIR,
     DEFAULT_CORPORA_FILE,
@@ -20,6 +20,7 @@ from onprem_llm_evals.rag.corpus import (
     select,
 )
 from onprem_llm_evals.rag.index import (
+    CHUNKER_COLLECTIONS,
     DEFAULT_COLLECTION,
     DEFAULT_RAG_DIR,
     IndexSettings,
@@ -42,9 +43,9 @@ def _add_corpus_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corpora-dir", type=Path, default=DEFAULT_CORPORA_DIR)
 
 
-def _add_index_flags(parser: argparse.ArgumentParser) -> None:
+def _add_index_flags(parser: argparse.ArgumentParser, collection: str | None = DEFAULT_COLLECTION) -> None:
     parser.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
-    parser.add_argument("--collection", default=DEFAULT_COLLECTION)
+    parser.add_argument("--collection", default=collection)
     parser.add_argument("--qdrant-url", default=qdrant.DEFAULT_URL)
     parser.add_argument("--embedding-base-url", default=embed.DEFAULT_BASE_URL)
     parser.add_argument("--embedding-manifest", type=Path, default=DEFAULT_EMBEDDING_MANIFEST)
@@ -63,10 +64,14 @@ def build_parser() -> argparse.ArgumentParser:
         "index", help="build the collection from scratch: parse, chunk, embed, write"
     )
     _add_corpus_flags(index_parser)
-    _add_index_flags(index_parser)
+    _add_index_flags(index_parser, collection=None)
     index_parser.add_argument("--corpus", action="append", help="repeatable; default: all")
-    index_parser.add_argument("--chunk-size", type=int, default=1000)
-    index_parser.add_argument("--chunk-overlap", type=int, default=200)
+    index_parser.add_argument("--chunker", choices=CHUNKERS, default="fixed")
+    index_parser.add_argument(
+        "--chunk-size", type=int, default=1000,
+        help="characters per window (fixed) or the most per chunk (paragraph, heading)",
+    )
+    index_parser.add_argument("--chunk-overlap", type=int, help="fixed only; default 200")
     index_parser.add_argument("--embedding-model", default=embed.DEFAULT_MODEL)
     index_parser.add_argument("--embedding-concurrency", type=int, default=embed.DEFAULT_CONCURRENCY)
 
@@ -91,6 +96,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--question", action="append",
         help="repeatable, as TEXT or CORPUS=TEXT; default: a built-in set of 8",
     )
+    stats_parser = commands.add_parser(
+        "chunk-stats",
+        help="chunk length and token distributions per corpus, read from Qdrant; checks the stored chunks",
+    )
+    stats_parser.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
+    stats_parser.add_argument("--collection", default=DEFAULT_COLLECTION)
+    stats_parser.add_argument("--qdrant-url", default=qdrant.DEFAULT_URL)
+
     questions_parser = commands.add_parser("questions", help="validate or resolve the question bank")
     question_commands = questions_parser.add_subparsers(dest="questions_command", required=True)
     for name, text in (
@@ -144,6 +157,8 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
                 args.runs_dir, args.rag_dir, args.run_id, args.scope, args.k, args.criterion,
                 args.corpus, args.excerpt,
             )
+        if args.command == "chunk-stats":
+            return asyncio.run(_chunk_stats(args, transport))
         return asyncio.run(_async_main(args, transport))
     except retrieval_eval.InvalidBank as error:
         print(f"error: {error}", file=sys.stderr)
@@ -180,6 +195,17 @@ def _questions(args: argparse.Namespace) -> int:
     return 1 if problems else 0
 
 
+async def _chunk_stats(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
+    async with _client(args.qdrant_url, transport) as qdrant_client:
+        stats = await chunk_stats.chunk_stats(args.rag_dir, args.collection, qdrant_client)
+    for line in chunk_stats.report(stats):
+        print(line)
+    found = chunk_stats.problems(stats)
+    for problem in found:
+        print(f"problem: {problem}")
+    return 1 if found else 0
+
+
 async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
     async with (
         _client(args.embedding_base_url, transport) as embed_client,
@@ -188,11 +214,11 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
         if args.command == "index":
             settings = IndexSettings(
                 corpora=select(load_corpora(args.corpora_file), args.corpus),
-                chunker=FixedLengthChunker(args.chunk_size, args.chunk_overlap),
+                chunker=make_chunker(args.chunker, args.chunk_size, args.chunk_overlap),
                 embedding=embed.EmbeddingSettings.for_model(args.embedding_model),
                 corpora_dir=args.corpora_dir,
                 rag_dir=args.rag_dir,
-                collection=args.collection,
+                collection=args.collection or CHUNKER_COLLECTIONS[args.chunker],
                 concurrency=args.embedding_concurrency,
             )
             await build(settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir)

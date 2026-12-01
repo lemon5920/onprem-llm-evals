@@ -19,7 +19,7 @@ import httpx
 from onprem_llm_evals.chat import describe_server
 from onprem_llm_evals.load import percentile
 from onprem_llm_evals.rag import embed, qdrant
-from onprem_llm_evals.rag.chunk import Chunk, FixedLengthChunker, chunk_document
+from onprem_llm_evals.rag.chunk import Chunk, Chunker, chunk_document
 from onprem_llm_evals.rag.corpus import Corpus, source_files
 from onprem_llm_evals.rag.parse import Document, parse
 from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, write_run
@@ -27,6 +27,9 @@ from onprem_llm_evals.trace import Span, Tracer
 
 DEFAULT_RAG_DIR = Path(".rag")
 DEFAULT_COLLECTION = "rag-baseline"
+# `rag index` builds into a collection named after its chunker unless told
+# otherwise, so a new chunker never overwrites the baseline by default.
+CHUNKER_COLLECTIONS = {"fixed": DEFAULT_COLLECTION, "paragraph": "rag-paragraph", "heading": "rag-heading"}
 INDEX_FILE = "index.json"
 STAGES = ("parse", "chunk", "embed", "write")
 
@@ -110,7 +113,7 @@ def _document_record(document: Document) -> dict[str, Any]:
 @dataclass(frozen=True)
 class IndexSettings:
     corpora: list[Corpus]
-    chunker: FixedLengthChunker
+    chunker: Chunker
     embedding: embed.EmbeddingSettings
     corpora_dir: Path
     rag_dir: Path

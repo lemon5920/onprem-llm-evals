@@ -124,8 +124,9 @@ class FakeQdrant:
             rest = [pid for pid in ids if pid > page[-1]] if page else []
             return httpx.Response(200, json={"result": {
                 "points": [
-                    {"id": pid, "payload": {"corpus": points[pid]["payload"]["corpus"]},
-                     "vector": points[pid]["vector"]}
+                    {"id": pid,
+                     "payload": {key: points[pid]["payload"][key] for key in body["with_payload"]},
+                     **({"vector": points[pid]["vector"]} if body["with_vector"] else {})}
                     for pid in page
                 ],
                 "next_page_offset": rest[0] if rest else None,
@@ -294,6 +295,77 @@ def test_index_writes_offsets_counts_and_a_run_record(workspace, capsys):
     assert {span["name"] for span in spans} == {
         "rag.index", "rag.corpus", "rag.parse", "rag.chunk", "rag.embed", "rag.write"
     }
+
+
+@pytest.mark.parametrize("chunker", ["paragraph", "heading"])
+def test_a_structural_chunker_builds_its_own_collection_and_tiles_each_document(workspace, capsys, chunker):
+    servers = Servers()
+    build_index(workspace, servers)
+    baseline = dict(servers.qdrant.collections["rag-baseline"])
+    code = cli.main(
+        ["index", *corpus_flags(workspace), *flags(workspace), "--chunker", chunker, "--chunk-size", "120"],
+        transport=servers.transport(),
+    )
+    assert code == 0
+
+    assert servers.qdrant.collections["rag-baseline"] == baseline
+    index = json.loads((workspace / f".rag/rag-{chunker}/index.json").read_text())
+    assert index["collection"] == f"rag-{chunker}"
+    assert index["chunker"]["method"] == chunker
+    assert index["chunker"]["max_size"] == 120
+    assert index["chunker"]["overlap"] == 0
+    record = json.loads((run_dirs(workspace)[-1] / "run.json").read_text())
+    assert record["workload"]["index"]["chunker"] == index["chunker"]
+    by_doc: dict[str, list[tuple[int, int]]] = {}
+    for point in servers.qdrant.collections[f"rag-{chunker}"].values():
+        payload = point["payload"]
+        by_doc.setdefault(payload["doc_id"], []).append((payload["start"], payload["end"]))
+    texts = {}
+    for name in DOCS:
+        for line in (workspace / f".rag/rag-{chunker}/documents/{name}.jsonl").read_text().splitlines():
+            document = json.loads(line)
+            texts[document["doc_id"]] = document["text"]
+    assert set(by_doc) == set(texts)
+    for doc_id, spans in by_doc.items():
+        ends = [0]
+        for start, end in sorted(spans):
+            assert start == ends[-1] and end - start <= 120
+            ends.append(end)
+        assert ends[-1] == len(texts[doc_id])
+    capsys.readouterr()
+
+    code = cli.main(
+        ["chunk-stats", "--rag-dir", str(workspace / ".rag"), "--collection", f"rag-{chunker}"],
+        transport=servers.transport(),
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert "problem" not in out
+    assert f"rag-{chunker}" in out and "alpha" in out and "beta" in out
+
+
+def test_chunk_stats_finds_overlap_in_a_fixed_index_and_flags_a_moved_chunk(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    stats_flags = ["chunk-stats", "--rag-dir", str(workspace / ".rag")]
+    assert cli.main(stats_flags, transport=servers.transport()) == 0
+    assert "problem" not in capsys.readouterr().out
+
+    point = next(iter(servers.qdrant.collections["rag-baseline"].values()))
+    point["payload"]["end"] -= 1
+
+    assert cli.main(stats_flags, transport=servers.transport()) == 1
+    assert "differ from a re-chunk" in capsys.readouterr().out
+
+
+def test_index_refuses_an_overlap_for_a_structural_chunker(workspace, capsys):
+    code = cli.main(
+        ["index", *corpus_flags(workspace), *flags(workspace), "--chunker", "heading", "--chunk-overlap", "50"],
+        transport=Servers().transport(),
+    )
+    assert code == 2
+    assert "no overlap" in capsys.readouterr().err
 
 
 def ask(workspace: Path, servers: Servers, question: str, *extra: str) -> tuple[int, dict, list[dict]]:

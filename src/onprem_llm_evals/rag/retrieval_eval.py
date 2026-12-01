@@ -156,7 +156,7 @@ def _cell(entry: dict[str, Any]) -> str:
     return f"{entry['recall']:.3f} [{entry['low']:.2f},{entry['high']:.2f}]"
 
 
-def _table(rows: list[list[str]]) -> list[str]:
+def table(rows: list[list[str]]) -> list[str]:
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     return ["  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip() for row in rows]
 
@@ -167,7 +167,7 @@ def _metric_rows(rows: list[dict[str, Any]], ks: Sequence[int], labels: list[str
     for row in rows:
         label = [row["corpus"]] if len(labels) == 1 else [row["corpus"], str(row["value"])]
         body.append([*label, str(row["n"]), *(_cell(r) for r in row["recall"]), f"{row['mrr']:.3f}"])
-    return _table([header, *body])
+    return table([header, *body])
 
 
 def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
@@ -194,7 +194,7 @@ def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
                 for c in cost["top_k"]
             ]
             body.append([cost["corpus"], str(cost["n"]), *cells])
-        lines += _table([header, *body])
+        lines += table([header, *body])
         lines.append("")
         for dimension in BREAKDOWNS:
             lines.append(f"-- strict hit by {dimension}")
@@ -210,7 +210,7 @@ def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
                 cells = [r for r in pairs if r["corpus"] == corpus]
                 body.append([corpus, str(cells[0]["pairs"]),
                              *("/".join(str(r[o]) for o in PAIR_OUTCOMES) for r in cells)])
-            lines += _table([header, *body])
+            lines += table([header, *body])
             lines.append("")
     return lines
 

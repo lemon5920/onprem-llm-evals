@@ -88,23 +88,31 @@ async def search(
     ]
 
 
+async def _scroll(client: httpx.AsyncClient, name: str, body: dict[str, Any], page: int) -> list[dict[str, Any]]:
+    points: list[dict[str, Any]] = []
+    offset = None
+    while True:
+        request = {"limit": page, **body}
+        if offset is not None:
+            request["offset"] = offset
+        data = await _request(client, "POST", f"/collections/{name}/points/scroll", json=request)
+        points.extend(data["result"]["points"])
+        offset = data["result"].get("next_page_offset")
+        if offset is None:
+            return points
+
+
 async def scroll_vectors(
     client: httpx.AsyncClient, name: str, page: int = 1000
 ) -> list[tuple[int, str, list[float]]]:
     """Every point's id, corpus, and stored vector."""
-    points: list[tuple[int, str, list[float]]] = []
-    offset = None
-    while True:
-        body: dict[str, Any] = {
-            "limit": page,
-            "with_payload": ["corpus"],
-            "with_vector": True,
-        }
-        if offset is not None:
-            body["offset"] = offset
-        data = await _request(client, "POST", f"/collections/{name}/points/scroll", json=body)
-        for point in data["result"]["points"]:
-            points.append((point["id"], point["payload"]["corpus"], point["vector"]))
-        offset = data["result"].get("next_page_offset")
-        if offset is None:
-            return points
+    points = await _scroll(client, name, {"with_payload": ["corpus"], "with_vector": True}, page)
+    return [(point["id"], point["payload"]["corpus"], point["vector"]) for point in points]
+
+
+async def scroll_payloads(
+    client: httpx.AsyncClient, name: str, fields: list[str], page: int = 1000
+) -> list[dict[str, Any]]:
+    """The named payload fields of every point, without vectors."""
+    points = await _scroll(client, name, {"with_payload": fields, "with_vector": False}, page)
+    return [point["payload"] for point in points]
