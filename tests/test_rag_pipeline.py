@@ -345,6 +345,31 @@ def test_a_structural_chunker_builds_its_own_collection_and_tiles_each_document(
     assert f"rag-{chunker}" in out and "alpha" in out and "beta" in out
 
 
+def test_a_minimum_chunk_size_builds_its_own_collection_next_to_heading(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    index_flags = ["index", *corpus_flags(workspace), *flags(workspace), "--chunker", "heading", "--chunk-size", "120"]
+    assert cli.main(index_flags, transport=servers.transport()) == 0
+    heading = dict(servers.qdrant.collections["rag-heading"])
+
+    assert cli.main([*index_flags, "--min-chunk-size", "40"], transport=servers.transport()) == 0
+
+    assert servers.qdrant.collections["rag-heading"] == heading
+    index = json.loads((workspace / ".rag/rag-heading-min40/index.json").read_text())
+    assert index["chunker"]["min_size"] == 40 and "merge" in index["chunker"]
+    assert "min_size" not in json.loads((workspace / ".rag/rag-heading/index.json").read_text())["chunker"]
+    assert len(servers.qdrant.collections["rag-heading-min40"]) <= len(heading)
+    capsys.readouterr()
+    stats = ["chunk-stats", "--rag-dir", str(workspace / ".rag"), "--collection", "rag-heading-min40"]
+    assert cli.main(stats, transport=servers.transport()) == 0
+    out = capsys.readouterr().out
+    assert "under min_size" in out and "problem" not in out
+
+    paragraph = ["index", *corpus_flags(workspace), *flags(workspace), "--chunker", "paragraph", "--min-chunk-size", "40"]
+    assert cli.main(paragraph, transport=servers.transport()) == 2
+    assert "only the heading chunker" in capsys.readouterr().err
+
+
 def test_chunk_stats_finds_overlap_in_a_fixed_index_and_flags_a_moved_chunk(workspace, capsys):
     servers = Servers()
     build_index(workspace, servers)

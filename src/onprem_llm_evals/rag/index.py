@@ -30,6 +30,12 @@ DEFAULT_COLLECTION = "rag-baseline"
 # `rag index` builds into a collection named after its chunker unless told
 # otherwise, so a new chunker never overwrites the baseline by default.
 CHUNKER_COLLECTIONS = {"fixed": DEFAULT_COLLECTION, "paragraph": "rag-paragraph", "heading": "rag-heading"}
+
+
+def default_collection(chunker: str, min_size: int = 0) -> str:
+    """The collection `rag index` builds into without `--collection`."""
+    name = CHUNKER_COLLECTIONS[chunker]
+    return f"{name}-min{min_size}" if min_size else name
 INDEX_FILE = "index.json"
 STAGES = ("parse", "chunk", "embed", "write")
 

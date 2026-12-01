@@ -2,9 +2,10 @@
 
 For each corpus: the chunk count, the distribution of chunk length in
 characters and in tokens (the embedding server's count, stored per point),
-how many chunks are under 100 characters, how many blocks the chunker had to
-split because they were longer than its cap, and the largest chunk against
-the embedding model's input limit.
+how many chunks are under 100 characters, how many are a single heading line
+and nothing else, how many blocks the chunker had to split because they were
+longer than its cap, what became of chunks under the heading chunker's
+`min_size`, and the largest chunk against the embedding model's input limit.
 
 It also checks the stored chunks. Re-chunking the index's documents with the
 chunker the index description names must give exactly the stored
@@ -67,10 +68,17 @@ async def chunk_stats(rag_dir: Path, collection: str, qdrant_client: httpx.Async
         for point in points:
             by_doc[point["doc_id"]].append((point["start"], point["end"]))
         forced: Counter[str] = Counter()
-        mismatched = gaps = overlaps = 0
+        short: Counter[str] = Counter()
+        mismatched = gaps = overlaps = heading_only = 0
         for document in (d for d in documents.values() if d.corpus == corpus):
             result = chunker.split(document.text, document.headings)
             forced.update(result.forced)
+            short.update(result.short)
+            heading_starts = {heading.start for heading in document.headings}
+            heading_only += sum(
+                1 for start, end in by_doc.get(document.doc_id, [])
+                if start in heading_starts and "\n" not in document.text[start:end].strip()
+            )
             mismatched += sorted(result.spans) != sorted(by_doc.get(document.doc_id, []))
             doc_gaps, doc_overlaps = gaps_and_overlaps(by_doc.get(document.doc_id, []), len(document.text))
             gaps += doc_gaps
@@ -83,7 +91,9 @@ async def chunk_stats(rag_dir: Path, collection: str, qdrant_client: httpx.Async
             "chars": spread(chars),
             "tokens": spread(tokens),
             "under_100_chars": sum(1 for c in chars if c < SHORT),
+            "heading_only": heading_only,
             "forced_splits": dict(sorted(forced.items())),
+            "short_chunks": dict(sorted(short.items())),
             "documents_not_matching_rechunk": mismatched,
             "gap_chars": gaps,
             "overlap_chars": overlaps,
@@ -124,13 +134,22 @@ def report(stats: dict[str, Any]) -> list[str]:
         f"embedding input limit {stats['max_input_tokens']} tokens",
         "chars and tokens are min/p10/p50/p90/max",
     ]
-    header = ["corpus", "chunks", "chars", "tokens", f"<{SHORT} chars", "forced splits", "gap", "overlap", "rechunk"]
+    header = [
+        "corpus", "chunks", "chars", "tokens", f"<{SHORT} chars", "heading only", "forced splits", "gap", "overlap",
+        "rechunk",
+    ]
+    if any(row["short_chunks"] for row in stats["corpora"]):
+        header.append("under min_size")
     body = []
     for row in stats["corpora"]:
         forced = " ".join(f"{kind}={count}" for kind, count in row["forced_splits"].items()) or "none"
         rechunk = "same" if not row["documents_not_matching_rechunk"] else f"{row['documents_not_matching_rechunk']} differ"
-        body.append([
+        cells = [
             row["corpus"], str(row["chunks"]), _five(row["chars"]), _five(row["tokens"]),
-            str(row["under_100_chars"]), forced, str(row["gap_chars"]), str(row["overlap_chars"]), rechunk,
-        ])
+            str(row["under_100_chars"]), str(row["heading_only"]), forced, str(row["gap_chars"]),
+            str(row["overlap_chars"]), rechunk,
+        ]
+        if len(header) > len(cells):
+            cells.append(" ".join(f"{kind}={count}" for kind, count in row["short_chunks"].items()) or "none")
+        body.append(cells)
     return lines + table([header, *body])

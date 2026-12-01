@@ -20,11 +20,11 @@ from onprem_llm_evals.rag.corpus import (
     select,
 )
 from onprem_llm_evals.rag.index import (
-    CHUNKER_COLLECTIONS,
     DEFAULT_COLLECTION,
     DEFAULT_RAG_DIR,
     IndexSettings,
     build,
+    default_collection,
     read_index,
 )
 from onprem_llm_evals.rag.verify import DEFAULT_QUESTIONS, verify
@@ -72,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="characters per window (fixed) or the most per chunk (paragraph, heading)",
     )
     index_parser.add_argument("--chunk-overlap", type=int, help="fixed only; default 200")
+    index_parser.add_argument(
+        "--min-chunk-size", type=int, default=0,
+        help="heading only: merge chunks shorter than this into an allowed neighbour; default 0 (off)",
+    )
     index_parser.add_argument("--embedding-model", default=embed.DEFAULT_MODEL)
     index_parser.add_argument("--embedding-concurrency", type=int, default=embed.DEFAULT_CONCURRENCY)
 
@@ -234,11 +238,11 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
         if args.command == "index":
             settings = IndexSettings(
                 corpora=select(load_corpora(args.corpora_file), args.corpus),
-                chunker=make_chunker(args.chunker, args.chunk_size, args.chunk_overlap),
+                chunker=make_chunker(args.chunker, args.chunk_size, args.chunk_overlap, args.min_chunk_size),
                 embedding=embed.EmbeddingSettings.for_model(args.embedding_model),
                 corpora_dir=args.corpora_dir,
                 rag_dir=args.rag_dir,
-                collection=args.collection or CHUNKER_COLLECTIONS[args.chunker],
+                collection=args.collection or default_collection(args.chunker, args.min_chunk_size),
                 concurrency=args.embedding_concurrency,
             )
             await build(settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir)
