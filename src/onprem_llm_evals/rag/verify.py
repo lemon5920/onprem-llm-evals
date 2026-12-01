@@ -45,8 +45,12 @@ def _normalize(vector: list[float]) -> list[float]:
 
 def brute_force_top_k(
     query: list[float], points: list[tuple[int, str, list[float]]], k: int, corpus: str | None
-) -> list[tuple[int, float]]:
-    """`(point id, cosine score)` of the k best points, best first, ties by id."""
+) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+    """`(point id, cosine score)` of the k best points, best first, ties by id,
+    and the points past rank k that tie the k-th score within the tolerance.
+
+    A group of tied points can straddle the cutoff, and then any of its members
+    may fill the last ranks; the second list lets `compare` accept them."""
     q = _normalize(query)
     scored = [
         (point_id, sum(map(operator.mul, q, _normalize(vector))))
@@ -54,7 +58,9 @@ def brute_force_top_k(
         if corpus is None or point_corpus == corpus
     ]
     scored.sort(key=lambda item: (-item[1], item[0]))
-    return scored[:k]
+    top, rest = scored[:k], scored[k:]
+    tied = [item for item in rest if top and top[-1][1] - item[1] <= SCORE_TOLERANCE]
+    return top, tied
 
 
 def compare(
@@ -62,9 +68,12 @@ def compare(
     corpus: str | None,
     got: list[qdrant.Hit],
     expected: list[tuple[int, float]],
+    tied: list[tuple[int, float]] = (),
 ) -> Check:
     """Agree when both lists have the same length, the scores match rank by rank,
-    and the ids match except where two candidates tie within the tolerance."""
+    and the ids match except where two candidates tie within the tolerance. A
+    candidate is any point in `expected`, or in `tied`: past the cutoff but tied
+    with the k-th score."""
     diffs = [abs(hit.score - score) for hit, (_, score) in zip(got, expected)]
     max_diff = max(diffs, default=0.0)
     same_length = len(got) == len(expected)
@@ -73,7 +82,7 @@ def compare(
         hit.point_id == point_id
         or any(
             other_id == hit.point_id and abs(other_score - score) <= SCORE_TOLERANCE
-            for other_id, other_score in expected
+            for other_id, other_score in (*expected, *tied)
         )
         for hit, (point_id, score) in zip(got, expected)
     )
@@ -104,8 +113,8 @@ async def verify(
         query = await embed.embed(embed_client, model, query_prefix + question)
         for scope in dict.fromkeys((corpus, None)):
             got = await qdrant.search(qdrant_client, collection, query.vector, k, scope)
-            expected = brute_force_top_k(query.vector, points, k, scope)
-            check = compare(question, scope, got, expected)
+            expected, tied = brute_force_top_k(query.vector, points, k, scope)
+            check = compare(question, scope, got, expected, tied)
             checks.append(check)
             print(
                 f"{'ok  ' if check.ok else 'DIFF'} corpus={scope or 'all'} "

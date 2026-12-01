@@ -539,7 +539,7 @@ uv run rag verify-search
 uv run rag verify-search -k 20 --question "react=What is a ref?" --question "What is a Pod?"
 ```
 
-`rag verify-search` 從 Qdrant 讀回全部的向量，對每個問題以純 Python 計算 cosine 相似度的 top-k，與 Qdrant 精確搜尋的結果比較，限定問題的語料與不限語料各比一次。兩邊的 point ID 要逐名次相同（分數差在 1e-5 以內的並列可以互換），分數差要在 1e-5 以內。全部相符時結束碼為 0，否則為 1。預設的 8 個問題涵蓋四份語料，其中 3 個是繁體中文；`--question` 可以寫成 `<語料>=<問題>`。
+`rag verify-search` 從 Qdrant 讀回全部的向量，對每個問題以純 Python 計算 cosine 相似度的 top-k，與 Qdrant 精確搜尋的結果比較，限定問題的語料與不限語料各比一次。兩邊的分數要逐名次相同（差在 1e-5 以內），point ID 也要逐名次相同，但分數差在 1e-5 以內的並列可以互換。一組並列的 point 可能跨過第 k 名（例如 Kubernetes 參考頁中文字相同的 chunk），這時 Qdrant 取哪幾個都對，所以純 Python 那邊也列出第 k 名之後、與第 k 名分數差在 1e-5 以內的 point，Qdrant 回傳其中任何一個都算相符；不是並列的 ID 或分數不同仍算不符。全部相符時結束碼為 0，否則為 1。預設的 8 個問題涵蓋四份語料，其中 3 個是繁體中文；`--question` 可以寫成 `<語料>=<問題>`。
 
 #### 紀錄
 

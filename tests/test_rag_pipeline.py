@@ -721,8 +721,37 @@ def test_compare_accepts_ties_in_either_order():
 def test_brute_force_top_k_filters_by_corpus_and_normalizes():
     points = [(0, "a", [1.0, 0.0]), (1, "b", [2.0, 0.1]), (2, "a", [0.0, 3.0])]
 
-    assert [pid for pid, _ in brute_force_top_k([1.0, 0.0], points, 2, None)] == [0, 1]
-    assert [pid for pid, _ in brute_force_top_k([1.0, 0.0], points, 2, "a")] == [0, 2]
+    assert [pid for pid, _ in brute_force_top_k([1.0, 0.0], points, 2, None)[0]] == [0, 1]
+    assert [pid for pid, _ in brute_force_top_k([1.0, 0.0], points, 2, "a")[0]] == [0, 2]
+
+
+def tie_across_cutoff() -> tuple[list[tuple[int, str, list[float]]], list[float]]:
+    """Point 0 is best; points 1 to 4 share one vector, so they tie; point 5 is worse."""
+    points = [(0, "a", [1.0, 0.0]), *((i, "a", [1.0, 1.0]) for i in range(1, 5)), (5, "a", [0.0, 1.0])]
+    return points, [1.0, 0.2]
+
+
+def test_a_tie_group_crossing_the_cutoff_accepts_any_of_its_members():
+    points, query = tie_across_cutoff()
+    expected, tied = brute_force_top_k(query, points, 3, None)
+    assert [pid for pid, _ in expected] == [0, 1, 2]
+    assert [pid for pid, _ in tied] == [3, 4]
+    tie_score = expected[1][1]
+    got = [Hit(0, expected[0][1], {}), Hit(4, tie_score, {}), Hit(3, tie_score, {})]
+
+    assert compare("q", None, got, expected, tied).ok
+    assert not compare("q", None, got, expected).ok
+
+
+def test_an_untied_id_or_a_different_score_still_fails():
+    points, query = tie_across_cutoff()
+    expected, tied = brute_force_top_k(query, points, 3, None)
+    tie_score = expected[1][1]
+
+    untied_id = [Hit(0, expected[0][1], {}), Hit(1, tie_score, {}), Hit(5, tie_score, {})]
+    assert not compare("q", None, untied_id, expected, tied).ok
+    wrong_score = [Hit(0, expected[0][1], {}), Hit(1, tie_score, {}), Hit(3, tie_score - 1e-3, {})]
+    assert not compare("q", None, wrong_score, expected, tied).ok
 
 
 def test_a_different_embedding_model_or_revision_is_refused():
