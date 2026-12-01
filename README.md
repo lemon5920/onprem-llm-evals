@@ -900,7 +900,7 @@ Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 I
 觀察：
 
 - 兩種答案集合下，字元預算的排序相同：`heading` 與 `min200` 最高，`paragraph` 其次，`fixed` 最低。依名次（k=5）時 `all` 下 `paragraph` 最高，`direct` 下 `paragraph`、`heading`、`min200` 同為 0.800。`fixed` 對 `heading` 在 `corpus` 範圍、5,000 字元的 p 值從 0.031（`all`）變成 0.064（`direct`）；這些都是沒有校正多重比較的 p 值。
-- 改用 `direct` 時 recall@5 下降最多的是 `react` 與 `react-hook-form` 的 `paragraph`，以及 `react-hook-form` 的 `min200`（各降 3 題，0.086）。這是推測：第二輪從新切塊方式的結果補的 `pooled` 段落中有較多被判為 `indirect`，所以改用 `direct` 時這些切塊方式失去較多命中。
+- 改用 `direct` 時，`corpus` 範圍 k=5 失去的命中：`fixed` 3 題、`paragraph` 6 題、`heading` 2 題、`min200` 4 題；這些題目原本命中的段落，除了 `min200` 的一段 `authored` 之外都是 `indirect` 的 `pooled` 段落。`paragraph` 失去的 6 題都在 `react` 與 `react-hook-form`（`react-005`、`react-007`、`react-016`、`react-hook-form-001`、`-011`、`-015`）。
 - `min200` 與 `heading` 在 5,000 字元內命中的題目完全相同，k=5 時各只差一題。合併小 chunk 讓前 5 名中短於 100 字元的段落從 4.7% 降到 0.2%（`corpus` 範圍；`all` 範圍 6.7% 降到 0.3%），Kubernetes 的 MRR 從 0.529 回到 0.590（主要是 `kubernetes-010` 從第 11 名到第 2 名），但 `react-hook-form` 的 recall@10 仍是 0.657（基線 0.800）：落後的是表格列題（001、004、008）與兩題長節的注意事項（030、033），與小 chunk 無關。
 
 完整的表：`uv run rag eval-compare <四次 run>` 與 `--gold all`。
