@@ -54,6 +54,8 @@ def parse_torch_cuda_version(version_py: str) -> str | None:
 
 MLX = Backend("mlx", lambda: _package_version("mlx"))
 CUDA = Backend("cuda", lambda: _torch_cuda_version())
+# Torch's Metal Performance Shaders backend on Apple Silicon; Torch is its version.
+MPS = Backend("mps", lambda: _package_version("torch"))
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,16 @@ ENGINES = {
         ),
         max_len_flag="--max-model-len",
         env_prefixes=("CUDA_VISIBLE_DEVICES", "VLLM_ATTENTION_BACKEND"),
+    ),
+    # The reranker server (scripts/serve-reranker.sh). Infinity has no
+    # max-length flag and its model list reports none, so there is nothing to
+    # cross-check; the flag below never appears in its argv.
+    "infinity": EngineSpec(
+        engine="infinity-emb",
+        backend=MPS,
+        packages=("infinity-emb", "torch", "transformers", "sentence-transformers"),
+        max_len_flag="--max-model-len",
+        env_prefixes=("INFINITY_ANONYMOUS_USAGE_STATS", "DO_NOT_TRACK"),
     ),
     "sglang-cuda": EngineSpec(
         engine="sglang",
