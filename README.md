@@ -48,8 +48,8 @@
 | 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 可用：M1 Pro 上的 vLLM-Metal 與 SGLang（MLX runtime），以及 GCP G2（L4）上的 vLLM 與 SGLang（CUDA） |
 | run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測支援 macOS 與 Linux（含 NVIDIA GPU） |
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
-| RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題）；只有 dense 檢索 |
-| 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；BM25、hybrid 與 rerank 未實作 |
+| RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
+| 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 未開始 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
@@ -653,6 +653,8 @@ rag eval-paired         逐題比較同一題庫的兩次執行，附符號檢�
 
 題庫的建立順序如下。先寫好全部題目與 `authored` 段落並 commit，之後才對它跑檢索。同一件事常在文件的多個地方寫到，題庫沒列出的地方會被算成沒命中，所以在第一次執行後讀每題兩種範圍的 top-10，把能單獨回答問題的段落補成 `pooled`。補段落時只增加段落，不改題目文字、不刪題目、不刪 `authored` 段落；只有在 `authored` 段落本身是錯的時才修正。評測新的切塊方式或檢索策略時，第一次執行後也以同樣的標準讀它的 top-10 補一輪，否則只從基線結果補的段落會使比較偏向基線（見「2026-12-02 的切塊比較」）。
 
+每一輪補段落時讀過的段落都記在 `questions/judgements.jsonl`（納入版控），一行一個段落：`id`、`doc_id`、`start`、`end`（審閱者讀到的檢索段落範圍）、`round`、`standard`（`answers on its own` 或 `direct`）、`outcome`（`pooled` 或 `none`）、`spans`（從這個段落加入題庫的段落範圍）與 `reconstructed`。之後的一輪只讀不在帳上的段落：一題的候選段落若完全落在帳上同一題的某個段落之內就跳過，已含 `direct` 答案的段落也跳過。前三輪（基線、`paragraph` 與 `heading`、`heading` 的 `min_size` 200）是事後依各輪的候選規則、當時的 run 與題庫 commit 重建的，標為 `reconstructed: true`：後兩輪加入的 72 段都落在重建的段落內；第一輪（基線）加入的 70 段有 62 段落在重建的段落內，其餘 8 段當時審閱的範圍與重建的規則不同，所以基線那一輪的帳只是近似。之後每一輪直接記錄，包括沒有加入任何段落的候選段落。
+
 看過結果之後，經題庫擁有者同意，做過兩項修改。第一項是表格列的答案：長於 400 字元的表格列段落（`authored` 與 `pooled` 都算）保留原本的起點（該列開頭的 `|`，所以名稱欄還在），終點提前到回答該題所需的最後一句，丟掉其後的附註、連結與程式碼；400 字元以內的列與不是表格列的段落不動。第二項是把審閱時在 top-10 以外找到的答案段落以 `review` 加入。兩項修改的清單與修改前後的分數記在 ticket #7 的報告中。
 
 題型：
@@ -732,6 +734,8 @@ BM25 的細節：
 每個策略都把問題 embedding 一次（記錄問題的 token 數），`environment.embedding_server` 與 `vector_db` 的檢查與 `dense` 相同；重排序另外記錄 `environment.reranker_server`（端點的事實與 server manifest，伺服器沒有提供該模型時不執行）。策略與它全部的設定記在 `workload.retrieval.strategy`。重排序的排名中每個段落另記 `first_stage_rank` 與 `first_stage_score`，`score` 是重排序的分數（前 N 名）或第一階段的分數（其餘）。Trace 中每題的 `rag.retrieve` 帶 `strategy` 屬性，重排序是 `rag.rerank`（屬性有成對的數目），BM25 讀 point 是 `rag.read_points`；每題的兩種範圍只送一次重排序請求，涵蓋兩種範圍前 N 名的聯集。
 
 `eval-compare` 與 `eval-paired` 以 `<collection>/<策略>` 標示每次執行，例如 `rag-baseline/hybrid+rerank`。
+
+重排序的分數會存進 `.cache/rerank-scores.sqlite`（不納入版控）：key 是模型、server manifest 記錄的 revision 與 dtype、問題與段落文字的 SHA-256，之後的執行遇到同一對就直接讀出，不再送給伺服器。同一個請求重算時分數逐位元相同；同一對放在不同的請求（批次的組成不同）裡時，float16 下偶爾差一個捨入單位（取樣 1,445 對中 2 對，最多 0.00098）。每次執行在 `results.rerank_cache` 記錄路徑與命中、未命中的數目；`--no-rerank-cache` 每一對都送給伺服器，`--rerank-cache` 指定其他路徑。快取的內容只影響要不要重算，不寫進 `workload`，所以 `runs diff` 不會因為快取而不同。
 
 #### 指標
 
@@ -947,6 +951,46 @@ Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 I
 
 完整的表：`uv run rag eval-compare <四次 run>` 與 `--gold all`。
 
+#### 2026-12-02 的檢索策略比較
+
+四個索引（`rag-baseline`、`rag-paragraph`、`rag-heading`、`rag-heading-min200`）各以五種策略評測，`--depth 200`，都以同一份題庫（SHA-256 `f9fdf933…`，460 段，英文題 289 段 `direct`）。題庫在這一輪先從 BM25 與 `hybrid` 的第一次評測補段落（只有 BM25 取到的段落只看它的前 5 名；讀了 2,288 個候選段落，加入 21 段），再從兩種重排序策略的第一次評測補段落（讀了 1,336 個，加入 16 段），全部是 `pooled`、`direct`，每個讀過的段落都記在 `questions/judgements.jsonl`。之後 20 種組合都以最終題庫各跑兩次，兩次的排名與指標完全相同，排名也與各自的第一次評測相同；重排序的兩次都從快取讀出全部分數。
+
+英文原題、嚴格命中、`direct`、`corpus` 範圍、全部語料一起（每格的語料細分在 ticket #7 的報告中）：
+
+| 索引 | 策略 | recall@1 | recall@5 | recall@10 | MRR | 5,000 字元內 | `all` 範圍 5,000 字元內 | `all` 答案集合 recall@5 / 5,000 字元內 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `rag-baseline` | `dense` | 0.450 | 0.758 | 0.867 | 0.592 | 0.767 | 0.700 | 0.783 / 0.792 |
+| `rag-baseline` | `bm25` | 0.458 | 0.700 | 0.817 | 0.571 | 0.708 | 0.692 | 0.742 / 0.742 |
+| `rag-baseline` | `hybrid` | 0.492 | 0.792 | 0.883 | 0.632 | 0.792 | 0.775 | 0.825 / 0.825 |
+| `rag-baseline` | `dense+rerank` | 0.558 | 0.850 | 0.883 | 0.684 | 0.850 | 0.808 | 0.875 / 0.875 |
+| `rag-baseline` | `hybrid+rerank` | 0.575 | 0.867 | 0.900 | 0.703 | 0.867 | 0.825 | 0.892 / 0.892 |
+| `rag-paragraph` | `dense` | 0.483 | 0.800 | 0.867 | 0.617 | 0.800 | 0.733 | 0.850 / 0.850 |
+| `rag-paragraph` | `bm25` | 0.367 | 0.725 | 0.808 | 0.523 | 0.733 | 0.725 | 0.758 / 0.758 |
+| `rag-paragraph` | `hybrid` | 0.533 | 0.833 | 0.917 | 0.663 | 0.850 | 0.808 | 0.858 / 0.867 |
+| `rag-paragraph` | `dense+rerank` | 0.592 | 0.892 | 0.942 | 0.714 | 0.908 | 0.825 | 0.917 / 0.925 |
+| `rag-paragraph` | `hybrid+rerank` | 0.600 | 0.892 | 0.942 | 0.724 | 0.908 | 0.858 | 0.917 / 0.925 |
+| `rag-heading` | `dense` | 0.467 | 0.800 | 0.867 | 0.621 | 0.842 | 0.792 | 0.817 / 0.875 |
+| `rag-heading` | `bm25` | 0.425 | 0.683 | 0.792 | 0.542 | 0.725 | 0.700 | 0.717 / 0.750 |
+| `rag-heading` | `hybrid` | 0.500 | 0.842 | 0.908 | 0.638 | 0.858 | 0.833 | 0.858 / 0.875 |
+| `rag-heading` | `dense+rerank` | 0.592 | 0.867 | 0.942 | 0.712 | 0.892 | 0.850 | 0.900 / 0.917 |
+| `rag-heading` | `hybrid+rerank` | 0.583 | 0.875 | 0.942 | 0.707 | 0.900 | 0.875 | 0.900 / 0.917 |
+| `rag-heading-min200` | `dense` | 0.483 | 0.800 | 0.875 | 0.632 | 0.842 | 0.792 | 0.833 / 0.875 |
+| `rag-heading-min200` | `bm25` | 0.417 | 0.683 | 0.783 | 0.535 | 0.725 | 0.692 | 0.708 / 0.742 |
+| `rag-heading-min200` | `hybrid` | 0.492 | 0.817 | 0.892 | 0.632 | 0.850 | 0.825 | 0.833 / 0.858 |
+| `rag-heading-min200` | `dense+rerank` | 0.583 | 0.867 | 0.933 | 0.707 | 0.892 | 0.850 | 0.900 / 0.917 |
+| `rag-heading-min200` | `hybrid+rerank` | 0.575 | 0.875 | 0.942 | 0.703 | 0.900 | 0.858 | 0.900 / 0.917 |
+
+觀察：
+
+- 重排序在四個索引上都提高命中：`rag-baseline` 的 `dense` 對 `dense+rerank`，`corpus` 範圍 k=5 只有 `dense` 命中 5 題、只有重排序命中 16 題（符號檢定 p = 0.027），`all` 範圍 3 比 17（p = 0.003）。在 `heading` 與 `heading-min200` 上，`corpus` 範圍的差距較小（5 比 13，p = 0.096）。
+- 最好的組合是 `rag-paragraph` 的 `hybrid+rerank`（MRR 最高，recall@5 與 5,000 字元內並列最高）。它對 `rag-baseline` 的 `dense`：`corpus` 範圍 5,000 字元內只有基線命中 3 題、只有它命中 20 題，`all` 範圍 4 比 23（兩者 p < 0.001）；以 `all` 答案集合是 4 比 20 與 4 比 23。`rag-paragraph` 的 `dense+rerank` 在 `corpus` 範圍與它相同，`all` 範圍較低（5,000 字元內 0.825 對 0.858）。
+- BM25 單獨使用時比 `dense` 差，在 `heading` 與 `heading-min200` 上 `corpus` 範圍 k=5 有 24 題只有 `dense` 命中、10 題只有 BM25 命中（p = 0.024）。`hybrid` 在 `rag-baseline` 的 `all` 範圍有幫助（3 比 13，p = 0.021），其他組合的差距在檢定上不明顯。
+- 繁體中文題：BM25 幾乎沒有字詞與英文文件重疊。`rag-baseline` 的 `corpus` 範圍 k=5，30 組原題與翻譯題中兩題都命中的組數是 `dense` 22、BM25 11、`hybrid` 21、`dense+rerank` 24；BM25 有 12 組只有英文命中（`dense` 1 組）。
+- `react-hook-form` 的同名表格列（`corpus` 範圍的名次）：`control`（react-hook-form-013）在 `rag-baseline` 與 `rag-paragraph` 上從 `dense` 的第 21、15 名進到 BM25 與 `hybrid` 的第 1 至 3 名、重排序的第 3 至 5 名，在 `heading` 系列上重排序後仍在第 14 名之後；`disabled`（react-hook-form-027）在 BM25 與兩種重排序下四個索引都是第 1 名；`isDirty`（react-hook-form-001）在 `rag-baseline` 的 `dense+rerank` 下從第 7 名退到第 13 名，在其他三個索引上重排序後是第 8 或 9 名。
+- 不限語料時 `lodash` 前 5 名被其他語料占去的比例：`rag-baseline` 的 `dense` 47%、BM25 37%、`hybrid` 33%、`dense+rerank` 30%，k=5 命中 24、24、28、27 題（共 35 題）。
+
+這些 p 值沒有校正多重比較。完整的矩陣（每份語料、兩種範圍、兩種答案集合）與逐題比較記在 ticket #7 的報告中；同一批執行可用 `uv run rag eval-compare` 與 `uv run rag eval-paired` 重算。
+
 ### GCP G2
 
 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
@@ -1093,6 +1137,6 @@ uv run pytest
 
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 
-RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。
+RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。`tests/test_rag_bm25.py` 以三份文件的小語料檢查 tokenizer（camelCase、snake_case、中文兩字一組）與手算的 BM25 分數、同分時的順序與各範圍各自的統計量；`tests/test_rag_strategies.py` 檢查 reciprocal rank fusion 與重排序後的順序；`tests/test_rag_pipeline.py` 另以假的重排序伺服器跑過 `bm25`、`hybrid` 與 `hybrid+rerank`，檢查 BM25 的排名與直接計算的相同、`hybrid` 等於兩個排名的融合、重排序只重排前 N 名且每題只送一次請求、第二次執行全部從快取讀出、兩種策略的 `runs diff` 只有策略設定不同，以及執行中途題庫被改寫時 run record 仍記錄評分用的那份題庫。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
