@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.rag import chunk_stats, embed, qdrant, questions, retrieval_eval
+from onprem_llm_evals.rag import chunk_stats, embed, eval_compare, qdrant, questions, retrieval_eval
 from onprem_llm_evals.rag.ask import AskSettings, IndexMismatch, ask
 from onprem_llm_evals.rag.chunk import CHUNKERS, make_chunker
 from onprem_llm_evals.rag.corpus import (
@@ -129,6 +129,22 @@ def build_parser() -> argparse.ArgumentParser:
     report_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     report_parser.add_argument("-k", type=int, action="append", help="repeatable; default: the run's ks")
 
+    compare_parser = commands.add_parser(
+        "eval-compare", help="put retrieval eval runs on the same bank side by side"
+    )
+    compare_parser.add_argument("run_id", nargs="+")
+    compare_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    compare_parser.add_argument("-k", type=int, action="append", help="repeatable; default: 1 3 5 10 20")
+
+    paired_parser = commands.add_parser(
+        "eval-paired", help="compare two retrieval eval runs on the same bank question by question"
+    )
+    paired_parser.add_argument("run_a")
+    paired_parser.add_argument("run_b")
+    paired_parser.add_argument("-k", type=int, default=5)
+    paired_parser.add_argument("--budget", type=int, default=5000, help="characters")
+    paired_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+
     misses_parser = commands.add_parser(
         "eval-misses", help="list the questions a retrieval eval run missed at k"
     )
@@ -152,6 +168,10 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
             return _questions(args)
         if args.command == "eval-report":
             return retrieval_eval.print_report(args.runs_dir, args.run_id, args.k)
+        if args.command == "eval-compare":
+            return eval_compare.print_compare(args.runs_dir, args.run_id, args.k)
+        if args.command == "eval-paired":
+            return eval_compare.print_paired(args.runs_dir, args.run_a, args.run_b, args.k, args.budget)
         if args.command == "eval-misses":
             return retrieval_eval.print_misses(
                 args.runs_dir, args.rag_dir, args.run_id, args.scope, args.k, args.criterion,
@@ -163,7 +183,7 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
     except retrieval_eval.InvalidBank as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    except (FileNotFoundError, ValueError, RuntimeError, IndexMismatch) as error:
+    except (FileNotFoundError, ValueError, RuntimeError, IndexMismatch, eval_compare.BankMismatch) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
 

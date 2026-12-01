@@ -623,6 +623,42 @@ def test_eval_retrieval_records_rankings_that_rescore_without_a_server(workspace
     assert "between 1 and the run's depth 5" in capsys.readouterr().err
 
 
+def test_compare_and_paired_read_runs_on_one_bank_and_refuse_two_banks(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    assert cli.main(
+        ["index", *corpus_flags(workspace), *flags(workspace), "--chunker", "heading", "--chunk-size", "120"],
+        transport=servers.transport(),
+    ) == 0
+    bank = resolved_bank(workspace)
+    _, shallow, _ = eval_retrieval(workspace, servers, "--depth", "20")
+    _, deep, _ = eval_retrieval(workspace, servers, "--depth", "40")
+    _, heading, _ = eval_retrieval(workspace, servers, "--depth", "40", "--collection", "rag-heading")
+    assert deep["results"]["metrics"] == shallow["results"]["metrics"]
+    assert {r["corpus"] for r in deep["results"]["budgets"]} == {"alpha", "beta", "all"}
+    assert [b["budget"] for b in deep["results"]["budgets"][0]["budgets"]] == [1000, 3000, 5000, 10000]
+    runs_flag = ["--runs-dir", str(workspace / "runs")]
+    capsys.readouterr()
+
+    assert cli.main(["eval-compare", deep["run_id"], heading["run_id"], *runs_flag]) == 0
+    out = capsys.readouterr().out
+    assert "rag-baseline" in out and "rag-heading" in out
+    assert "-- strict hit within a character budget" in out
+    assert cli.main(["eval-paired", deep["run_id"], heading["run_id"], "-k", "1", "--budget", "300", *runs_flag]) == 0
+    out = capsys.readouterr().out
+    assert "A = rag-baseline, B = rag-heading" in out
+    assert "-- k=1, hit only in A" in out and "-- 300 chars, hit only in B" in out
+
+    entries = [json.loads(line) for line in bank.read_text().splitlines()]
+    entries[0]["answers"][0]["source"] = "pooled"
+    bank.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+    _, edited, _ = eval_retrieval(workspace, servers, "--depth", "40")
+    for command in (["eval-compare", deep["run_id"], edited["run_id"]],
+                    ["eval-paired", deep["run_id"], edited["run_id"]]):
+        assert cli.main([*command, *runs_flag]) == 2
+        assert "different question banks" in capsys.readouterr().err
+
+
 def test_eval_misses_lists_gold_and_retrieved_passages(workspace, capsys):
     servers = Servers()
     build_index(workspace, servers)

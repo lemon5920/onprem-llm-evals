@@ -11,7 +11,13 @@ chunk id or the chunker, so any chunker or retriever is scored the same way.
 
 A question's rank is the smallest k at which it becomes a hit, or None when it
 is not a hit within the retrieved depth. recall@k is the fraction of questions
-with rank <= k; MRR is the mean of 1/rank, counting None as 0.
+with rank <= k; MRR is the mean of 1/rank, counting a rank past
+`MRR_CUTOFF` or None as 0, so it does not change with the retrieved depth.
+
+Passages differ in length between chunkers, so k passages are not the same
+amount of context. A question is a strict hit at a budget of B characters
+when it is a strict hit within the longest prefix of its ranking whose
+passages total at most B characters.
 """
 
 import math
@@ -19,6 +25,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 KS = (1, 3, 5, 10, 20)
+MRR_CUTOFF = 20
+BUDGETS = (1000, 3000, 5000, 10000)
 CRITERIA = ("strict", "loose")
 # Two-sided 95% normal quantile, for the Wilson score interval.
 Z_95 = 1.959963984540054
@@ -96,7 +104,27 @@ def recall(ranks: Sequence[int | None], k: int) -> dict[str, float | int | None]
 def mrr(ranks: Sequence[int | None]) -> float | None:
     if not ranks:
         return None
-    return sum(1 / rank for rank in ranks if rank is not None) / len(ranks)
+    return sum(1 / rank for rank in ranks if rank is not None and rank <= MRR_CUTOFF) / len(ranks)
+
+
+def budget_prefix(lengths: Sequence[int], budget: int) -> int:
+    """How many leading passages fit in `budget` characters together."""
+    total = 0
+    for count, length in enumerate(lengths):
+        total += length
+        if total > budget:
+            return count
+    return len(lengths)
+
+
+def sign_test(only_a: int, only_b: int) -> float:
+    """Exact two-sided sign test on discordant pairs: the probability, under
+    Binomial(n, 1/2) with n = only_a + only_b, of a split at least as uneven."""
+    n = only_a + only_b
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, i) for i in range(min(only_a, only_b) + 1))
+    return min(1.0, 2 * tail / 2**n)
 
 
 def summarize(ranks: Sequence[int | None], ks: Iterable[int] = KS) -> dict[str, object]:

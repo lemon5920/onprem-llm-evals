@@ -2,12 +2,16 @@
 
 import pytest
 
+from onprem_llm_evals.rag.eval_compare import paired
+from onprem_llm_evals.rag.retrieval_eval import budgets, within_budget
 from onprem_llm_evals.rag.score import (
     Passage,
+    budget_prefix,
     context_cost,
     loose_rank,
     mrr,
     recall,
+    sign_test,
     strict_rank,
     wilson,
 )
@@ -86,3 +90,75 @@ def test_a_span_longer_than_the_overlap_needs_both_overlapping_chunks():
     span = [Passage(A, 700, 1100)]
     assert strict_rank(span, [Passage(A, 800, 1800), Passage(A, 0, 1000)]) == 2
     assert strict_rank(span, [Passage(A, 800, 1800), Passage(A, 1600, 2600)]) is None
+
+
+def test_mrr_counts_ranks_past_the_cutoff_as_misses():
+    assert mrr([1, 20, 21, None]) == pytest.approx((1 + 1 / 20) / 4)
+
+
+@pytest.mark.parametrize("budget, fit", [(299, 0), (300, 1), (699, 1), (700, 2), (1200, 3), (5000, 3)])
+def test_budget_prefix_is_the_longest_prefix_within_the_budget(budget, fit):
+    assert budget_prefix([300, 400, 500], budget) == fit
+
+
+def question(qid, ranking, gold, corpus="c", variant_of=None):
+    items = [{"doc_id": A, "start": s, "end": e} for s, e in ranking]
+    return {
+        "id": qid, "corpus": corpus, "variant_of": variant_of, "type": "how-to", "names_api": False,
+        "question": qid, "answers": [{"doc_id": A, "start": gold[0], "end": gold[1]}],
+        "scopes": {"corpus": {"ranking": items}, "all": {"ranking": items}},
+    }
+
+
+def test_a_budget_hit_needs_the_answer_inside_the_passages_that_fit():
+    # Three 400-character passages; the answer is in the second.
+    q = question("q", [(0, 400), (400, 800), (800, 1200)], (450, 500))
+
+    assert within_budget(q, "corpus", 799) == (False, 1, False)
+    assert within_budget(q, "corpus", 800) == (True, 2, False)
+    assert within_budget(q, "corpus", 5000) == (True, 3, True)
+
+
+def test_budget_rows_count_hits_passages_and_depth_limited_questions():
+    hit_second = question("a", [(0, 400), (400, 800), (800, 1200)], (450, 500))
+    hit_never = question("b", [(0, 400), (400, 800)], (2000, 2100))
+    variant = question("a-zh", [(400, 800)], (450, 500), variant_of="a")
+
+    rows = budgets([hit_second, hit_never, variant], [400, 1000])
+
+    (row,) = [r for r in rows if (r["scope"], r["corpus"]) == ("corpus", "c")]
+    assert row["n"] == 2
+    at_400, at_1000 = row["budgets"]
+    assert (at_400["hits"], at_400["mean_passages"], at_400["depth_limited"]) == (0, 1.0, 0)
+    assert (at_1000["hits"], at_1000["mean_passages"], at_1000["depth_limited"]) == (1, 2.0, 1)
+    assert at_1000["recall"] == 0.5
+
+
+@pytest.mark.parametrize("only_a, only_b, p", [
+    (0, 0, 1.0),
+    (5, 0, 2 / 32),
+    (3, 1, 10 / 16),
+    (2, 10, 2 * (1 + 12 + 66) / 4096),
+    (6, 6, 1.0),
+])
+def test_sign_test_is_the_exact_two_sided_binomial(only_a, only_b, p):
+    assert sign_test(only_a, only_b) == pytest.approx(p)
+
+
+def test_paired_counts_outcomes_and_lists_flips_over_english_originals():
+    gold = (450, 500)
+    first, second = [(400, 800), (0, 400)], [(0, 400), (400, 800)]
+    a = [question("x", first, gold), question("y", second, gold), question("z", first, gold),
+         question("x-zh", first, gold, variant_of="x")]
+    b = [question("x", second, gold), question("y", first, gold), question("z", first, gold),
+         question("x-zh", second, gold, variant_of="x")]
+
+    result = paired(a, b, "corpus", 1, 400)
+
+    row = next(r for r in result["rows"] if (r["test"], r["corpus"]) == ("k=1", "all"))
+    assert (row["n"], row["both"], row["only_a"], row["only_b"], row["neither"]) == (3, 1, 1, 1, 0)
+    assert row["p"] == 1.0
+    assert [qa["id"] for qa, _ in result["flips"]["k=1"]["only_a"]] == ["x"]
+    assert [qa["id"] for qa, _ in result["flips"]["k=1"]["only_b"]] == ["y"]
+    budget_row = next(r for r in result["rows"] if (r["test"], r["corpus"]) == ("400 chars", "c"))
+    assert budget_row["only_a"] == 1 and budget_row["only_b"] == 1

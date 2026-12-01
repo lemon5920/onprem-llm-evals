@@ -37,6 +37,14 @@ CRITERIA = {
     "strict": "some answer span lies entirely inside the union of the top-k passages from its document",
     "loose": "some top-k passage overlaps some answer span by at least one character",
 }
+BUDGET = (
+    "strict hit within the longest prefix of the ranking whose passages total at most B characters; "
+    "depth_limited counts questions whose whole ranking fit, so the depth, not B, ended the prefix"
+)
+MRR = (
+    f"mean of 1/rank, where rank is the smallest k that is a hit; 0 when no hit within "
+    f"the top {score.MRR_CUTOFF}"
+)
 BREAKDOWNS = ("type", "names_api")
 HEADLINE = "English originals only (variant_of is null); zh-TW variants appear only in the paired table"
 PAIRED = (
@@ -126,9 +134,41 @@ def context(results: list[dict[str, Any]], ks: Sequence[int]) -> list[dict[str, 
     return rows
 
 
-def _hit(question: dict[str, Any], scope: str, k: int) -> bool:
+def hit_at_k(question: dict[str, Any], scope: str, k: int) -> bool:
     found = rank(question, scope, "strict")
     return found is not None and found <= k
+
+
+def within_budget(question: dict[str, Any], scope: str, budget: int) -> tuple[bool, int, bool]:
+    """Whether the question is a strict hit at the budget, how many passages
+    fit in it, and whether the whole ranking fit (the depth ended the prefix)."""
+    ranking = question["scopes"][scope]["ranking"]
+    fit = score.budget_prefix([item["end"] - item["start"] for item in ranking], budget)
+    found = rank(question, scope, "strict")
+    return found is not None and found <= fit, fit, fit == len(ranking)
+
+
+def budgets(results: list[dict[str, Any]], amounts: Sequence[int]) -> list[dict[str, Any]]:
+    rows = []
+    for scope in SCOPES:
+        for corpus, dimension, _, members in groups(results):
+            if dimension is not None:
+                continue
+            cells = []
+            for amount in amounts:
+                outcomes = [within_budget(q, scope, amount) for q in members]
+                hits = sum(1 for hit, _, _ in outcomes if hit)
+                interval = score.wilson(hits, len(members))
+                cells.append({
+                    "budget": amount, "n": len(members), "hits": hits,
+                    "recall": hits / len(members) if members else None,
+                    "low": interval[0] if interval else None,
+                    "high": interval[1] if interval else None,
+                    "mean_passages": sum(fit for _, fit, _ in outcomes) / len(members) if members else None,
+                    "depth_limited": sum(1 for _, _, limited in outcomes if limited),
+                })
+            rows.append({"scope": scope, "corpus": corpus, "n": len(members), "budgets": cells})
+    return rows
 
 
 def paired(results: list[dict[str, Any]], ks: Sequence[int]) -> list[dict[str, Any]]:
@@ -145,7 +185,7 @@ def paired(results: list[dict[str, Any]], ks: Sequence[int]) -> list[dict[str, A
             for k in ks:
                 counts = dict.fromkeys(PAIR_OUTCOMES, 0)
                 for original, variant in members:
-                    en, zh = _hit(original, scope, k), _hit(variant, scope, k)
+                    en, zh = hit_at_k(original, scope, k), hit_at_k(variant, scope, k)
                     outcome = "both" if en and zh else "en_only" if en else "zh_only" if zh else "neither"
                     counts[outcome] += 1
                 rows.append({"scope": scope, "corpus": corpus, "k": k, "pairs": len(members), **counts})
@@ -170,12 +210,31 @@ def _metric_rows(rows: list[dict[str, Any]], ks: Sequence[int], labels: list[str
     return table([header, *body])
 
 
-def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
-    """The printed tables: per scope, strict and loose by corpus, context cost,
-    the strict breakdowns (all over English originals), then the paired table
-    of originals and variants. Recall cells are `rate [95% Wilson interval]`."""
+def budget_lines(rows: list[dict[str, Any]], labels: Sequence[str] = ()) -> list[str]:
+    """Budget rows as a table; `labels`, when given, name each row's run."""
+    header = ["corpus", *(["run"] if labels else []), "n", *(f"{b['budget']} chars" for b in rows[0]["budgets"])]
+    body = []
+    for index, row in enumerate(rows):
+        cells = [f"{_cell(b)} {b['mean_passages']:.1f}" for b in row["budgets"]]
+        body.append([row["corpus"], *([labels[index]] if labels else []), str(row["n"]), *cells])
+    lines = table([header, *body])
+    limited = [
+        f"{row['corpus']} {b['budget']}: {b['depth_limited']}"
+        for row in rows for b in row["budgets"] if b["depth_limited"]
+    ]
+    if limited:
+        lines.append("depth-limited questions (the whole ranking fit the budget): " + ", ".join(limited))
+    return lines
+
+
+def report(results: list[dict[str, Any]], ks: Sequence[int], amounts: Sequence[int] = score.BUDGETS) -> list[str]:
+    """The printed tables: per scope, strict and loose by corpus, strict within
+    character budgets, context cost, the strict breakdowns (all over English
+    originals), then the paired table of originals and variants. Recall cells
+    are `rate [95% Wilson interval]`."""
     rows = metrics(results, ks)
     costs = context(results, ks)
+    budget_rows = budgets(results, amounts)
     lines = []
     for scope, scope_text in SCOPES.items():
         lines.append(f"== scope={scope}: {scope_text}")
@@ -185,6 +244,12 @@ def report(results: list[dict[str, Any]], ks: Sequence[int]) -> list[str]:
             selected = [r for r in rows if r["scope"] == scope and r["criterion"] == criterion and r["dimension"] is None]
             lines += _metric_rows(selected, ks, ["corpus"])
             lines.append("")
+        lines.append(
+            "-- strict hit within a character budget: the longest prefix of the ranking that fits, "
+            "then the mean number of passages in it"
+        )
+        lines += budget_lines([r for r in budget_rows if r["scope"] == scope])
+        lines.append("")
         lines.append("-- context cost of the top-k: mean total characters / mean total tokens per question")
         header = ["corpus", "n", *(f"top-{k}" for k in ks)]
         body = []
@@ -327,7 +392,9 @@ async def evaluate(
                 "paired": PAIRED,
                 "criteria": CRITERIA,
                 "primary": "strict",
-                "mrr": "mean of 1/rank, where rank is the smallest k that is a hit; 0 when no hit within depth",
+                "mrr": MRR,
+                "budgets": list(score.BUDGETS),
+                "budget": BUDGET,
                 "interval": {"method": "wilson", "confidence": 0.95, "z": score.Z_95},
             },
         },
@@ -335,6 +402,7 @@ async def evaluate(
             "questions": results,
             "metrics": metrics(results, ks),
             "context": context(results, ks),
+            "budgets": budgets(results, score.BUDGETS),
             "paired": paired(results, ks),
         },
     }
