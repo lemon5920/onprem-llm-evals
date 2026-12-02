@@ -15,6 +15,7 @@ from onprem_llm_evals.rag import (
     embed,
     eval_compare,
     generation_eval,
+    judge,
     qdrant,
     questions,
     rerank,
@@ -180,6 +181,8 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "check":
             sub.add_argument("--facts", type=Path,
                              help=f"the key facts file, checked against the bank; default: {questions.FACTS_NAME} next to the bank")
+            sub.add_argument("--labels", type=Path,
+                             help=f"the judge's labelled set, checked against the bank and the facts; default: {judge.LABELS_NAME} next to the bank")
         sub.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
         sub.add_argument("--collection", default=DEFAULT_COLLECTION)
 
@@ -286,7 +289,29 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"repeatable NAME=true|false; NAME one of {list(generation_eval.CHECKS)}",
     )
     answers_parser.add_argument("--trace", action="store_true", help="print each question's span tree")
+    answers_parser.add_argument("--judge", help="a judge run of this generation run: print its verdicts")
+    answers_parser.add_argument("--outcome", choices=list(judge.OUTCOMES), help="with --judge: only this outcome")
     answers_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    judge_parser = commands.add_parser(
+        "eval-judge", help="judge every answer of a generation run against the key facts with an LLM"
+    )
+    judge_parser.add_argument("generation_run")
+    judge_parser.add_argument("--facts", type=Path, default=Path("questions") / questions.FACTS_NAME)
+    judge_parser.add_argument("--base-url", default=chat.DEFAULT_BASE_URL)
+    judge_parser.add_argument("--model", required=True, help="the judge model, as the server names it")
+    judge_parser.add_argument("--max-tokens", type=int, default=judge.DEFAULT_MAX_TOKENS)
+    judge_parser.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
+    judge_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+
+    judge_report_parser = commands.add_parser(
+        "eval-judge-report", help="a judge run's outcome-by-retrieval table, its calibration, and its repeatability"
+    )
+    judge_report_parser.add_argument("run_id")
+    judge_report_parser.add_argument(
+        "--labels", type=Path, help=f"score the judge against this labelled set, e.g. questions/{judge.LABELS_NAME}"
+    )
+    judge_report_parser.add_argument("--against", help="another judge run of the same answers: count repeats")
+    judge_report_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
 
 
@@ -314,9 +339,17 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
             return generation_eval.print_report(args.runs_dir, args.run_id)
         if args.command == "eval-answers":
             hit = None if args.hit is None else args.hit == "yes"
+            if args.outcome and not args.judge:
+                raise ValueError("--outcome needs --judge")
+            judged = judge.outcomes_by_id(args.runs_dir, args.judge, args.run_id) if args.judge else None
             return generation_eval.print_answers(
                 args.runs_dir, args.run_id, args.corpus, args.language, hit, args.gold, args.check, args.trace,
+                judged, args.outcome,
             )
+        if args.command == "eval-judge-report":
+            return judge.print_report(args.runs_dir, args.run_id, args.labels, args.against)
+        if args.command == "eval-judge":
+            return asyncio.run(_judge(args, transport))
         if args.command == "chunk-stats":
             return asyncio.run(_chunk_stats(args, transport))
         return asyncio.run(_async_main(args, transport))
@@ -367,7 +400,29 @@ def _questions(args: argparse.Namespace) -> int:
         )
     else:
         print(f"{facts_path}: no key facts file; not checked")
-    return 1 if problems or fact_problems else 0
+    labels_path = args.labels or args.bank.with_name(judge.LABELS_NAME)
+    label_problems = []
+    if (labels_path.exists() or args.labels) and facts_path.exists():
+        labels = judge.read_labels(labels_path)
+        facts, _ = judge.read_facts(facts_path)
+        label_problems = judge.check_labels(labels, facts, entries)
+        for problem in label_problems:
+            print(problem)
+        print(
+            f"{labels_path}: {len({line.get('id') for line in labels})} answers, {len(labels)} labelled facts, "
+            f"{len(label_problems)} problem(s) against {args.bank} and {facts_path}"
+        )
+    else:
+        print(f"{labels_path}: no judge labels file; not checked")
+    return 1 if problems or fact_problems or label_problems else 0
+
+
+async def _judge(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
+    settings = judge.JudgeSettings(
+        generation_run=args.generation_run, facts=args.facts, model=args.model, max_tokens=args.max_tokens,
+    )
+    async with _client(args.base_url, transport) as client:
+        return await judge.judge(settings, client, args.server_manifest, args.runs_dir)
 
 
 async def _chunk_stats(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:

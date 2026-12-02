@@ -428,10 +428,16 @@ def print_answers(
     gold: str,
     wanted: Sequence[str],
     show_trace: bool,
+    judged: dict[str, dict[str, Any]] | None = None,
+    outcome: str | None = None,
 ) -> int:
-    """Each question in the cell with its trace id, checks, passages, and full answer."""
+    """Each question in the cell with its trace id, checks, passages, and full
+    answer; with a judge run's questions (`judged`), its outcome and verdicts,
+    and only the given outcome when one is given."""
     record = read_generation_run(runs_dir, run_id)
     chosen = select(record["results"]["questions"], corpus, lang, hit, gold, wanted)
+    if judged is not None:
+        chosen = [q for q in chosen if outcome is None or judged[q["id"]]["outcome"] == outcome]
     spans = read_trace(runs_dir / run_id) if show_trace else []
     print(f"run {run_id}: {len(chosen)} of {len(record['results']['questions'])} questions")
     for q in chosen:
@@ -442,6 +448,16 @@ def print_answers(
               f"tokens={q['prompt_tokens']}+{q['completion_tokens']}")
         print(f"  question: {q['question']}")
         print("  checks: " + " ".join(f"{k}={v}" for k, v in computed.items() if v is not None))
+        if judged is not None:
+            verdict = judged[q["id"]]
+            print(f"  judge: outcome={verdict['outcome']}"
+                  + (f" ({verdict['wrong']})" if verdict["wrong"] else "")
+                  + (" abstention_appended" if verdict["abstention_appended"] else ""))
+            for fact in verdict["facts"]:
+                shown = fact["verdict"] or ("malformed" if fact["malformed"] else f"error: {fact['error']}")
+                print(f"    fact {fact['fact_index']}: {shown}: {fact['fact']}")
+                if fact["reason"]:
+                    print(f"      reason: {fact['reason']}")
         for item in q["passages"]:
             mark = "cited" if item["rank"] in q["cited"] else "     "
             print(f"  [{item['rank']}] {mark} {item['score']:.4f} {item['doc_id']} [{item['start']}:{item['end']}]")
