@@ -11,8 +11,14 @@ fi
 INSTANCE="llm-evals-g2"
 MACHINE_TYPE="g2-standard-8"
 ACCELERATOR="type=nvidia-l4,count=1"
-# Tried in order when a zone has no L4 capacity.
-ZONES=(us-central1-a us-central1-b us-central1-c)
+# Tried in order when a zone has no L4 capacity. The project's exception to
+# constraints/compute.vmExternalIpAccess names this instance in these zones.
+ZONES=(
+  us-central1-a us-central1-b us-central1-c
+  us-east1-b us-east1-c us-east1-d
+  us-west1-a us-west1-b us-west1-c
+  us-east4-a us-east4-c
+)
 BOOT_DISK_SIZE="100GB"
 BOOT_DISK_TYPE="pd-balanced"
 # Deep Learning VM with the NVIDIA 580 driver and CUDA 12.9, pinned to one
