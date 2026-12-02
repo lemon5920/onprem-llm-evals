@@ -1132,6 +1132,64 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 
 `eval-answers` 列出某一格的題目，條件可以組合：`--corpus`、`--language`、`--hit yes|no`（以 `--gold`，預設 `direct`）、可重複的 `--check 名稱=true|false`。每題印出 ID、`trace_id`、命中情況、`finish_reason`、token 數、各項檢查、k 個段落（標出被引用的）、各階段耗時與完整的回答；`--trace` 另外從 `trace.jsonl` 印出這一題的 span 樹與每個 span 的耗時。
 
+#### 量測結果
+
+在 Apple M1 Pro（32 GB 記憶體）上，三個模型伺服器與 Qdrant 同時執行，以預設 pipeline 跑完整個題庫（150 題）。耗時的執行是 `20261202T111919459Z-b2abc2`（`--no-rerank-cache`）。答案與檢查的數字不受記憶體狀況影響：較早一次在不同的記憶體狀況下執行，150 個回答逐字相同（見下面的確定性）。
+
+確定性檢查（通過數／適用題數）：
+
+| 語料 | 語言 | 題數 | `answered` | `abstained` | `citations_in_range` | `cites_direct_gold` | `chinese` | `no_simplified` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| lodash | en | 35 | 35 | 2 | 35 | 19 | - | - |
+| lodash | zh-TW | 10 | 10 | 0 | 10 | 6 | 10 | 8 |
+| react | en | 35 | 35 | 1 | 35 | 30 | - | - |
+| react | zh-TW | 10 | 10 | 0 | 10 | 5 | 10 | 8 |
+| react-hook-form | en | 35 | 35 | 5 | 35 | 26 | - | - |
+| react-hook-form | zh-TW | 10 | 10 | 0 | 10 | 7 | 10 | 7 |
+| kubernetes | en | 15 | 15 | 2 | 15 | 11 | - | - |
+| 全部 | | 150 | 150 | 10 | 150 | 104 | 30 | 23 |
+
+交給模型的 5 個段落是否含有 `direct` 答案，以及回答的情況：
+
+| 語料 | 題數 | 命中 | 命中但放棄 | 命中且引用答案段落 | 未命中 | 未命中而放棄 | 未命中仍回答 | 命中（全部段落） |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| lodash | 45 | 42 | 1 | 25 | 3 | 1 | 2 | 42 |
+| react | 45 | 40 | 0 | 35 | 5 | 1 | 4 | 42 |
+| react-hook-form | 45 | 36 | 2 | 33 | 9 | 3 | 6 | 39 |
+| kubernetes | 15 | 13 | 0 | 11 | 2 | 2 | 0 | 13 |
+| 全部 | 150 | 131 | 3 | 104 | 19 | 7 | 12 | 136 |
+
+各列的意思與限制：
+
+- 沒有回答因 `max_tokens` 被截斷（150 題都是 `stop`，輸出最多 417 個 token）。
+- 命中卻放棄的 3 題：`lodash-013`、`react-hook-form-009`、`react-hook-form-026`。其中 `react-hook-form-009` 先正確回答再接上放棄的句子；`kubernetes-008`（未命中）在放棄的句子前列出引用編號。`abstained` 只看是否含有那句話，所以這兩題都算放棄。
+- 7 題繁體中文題用了簡體字：`lodash-006-zh`、`lodash-030-zh`、`react-006-zh`、`react-011-zh`、`react-hook-form-010-zh`、`react-hook-form-015-zh`、`react-hook-form-022-zh`。多半是一句中途轉成簡體，或把「資料來源」寫成簡體。字表只看字形，以繁體字寫的大陸用語（數據、組件、用戶、字段）沒有算進去，所以 23/30 是上限，不是「用台灣的繁體中文回答」的題數。
+- `cites_direct_gold` 不是正確性：沒有引用的回答（`lodash-015`、`lodash-020`）與引用了相鄰段落的正確回答都不通過。正確與否要等 LLM judge。
+
+階段耗時（每題平均；佔比是各列總和除以總時間總和）：
+
+| 階段 | 這次的平均 ms | 這次的佔比 | 較早一次的佔比 |
+| --- | --- | --- | --- |
+| embedding | 5699 | 20.1% | 3.4% |
+| Qdrant 搜尋 | 227 | 0.8% | 0.7% |
+| BM25 | 17 | 0.1% | 0.1% |
+| 重排序（50 對） | 7149 | 25.2% | 33.6% |
+| prefill | 12514 | 44.2% | 42.6% |
+| decode | 2676 | 9.4% | 19.3% |
+| 其餘 | 46 | 0.2% | 0.3% |
+| 總計 | 28327 | 100% | 100% |
+
+這張表要小心讀。兩次執行的程式、題目與回答都相同，每題的總時間卻差一倍：這次平均 28.3 秒，較早一次（`20261202T053748357Z-86c0f6`）14.7 秒。兩次都在記憶體不足下執行：三個模型伺服器約佔 14 GB，執行後量到 Docker Desktop 的 VM（Qdrant 在其中）約 17 GB。swap 總量約 15 GB。較早一次的 swap 從 11.2 GB 增加到 15.5 GB；這次在 10.2 到 14.3 GB 之間，開始與結束都約 14 GB，沒有再增加，但可用記憶體在 5% 與 80% 之間來回。decode 兩次差不多（2.7 與 2.8 秒）。變慢的是每個階段的開頭：embedding 從 0.5 秒變成 5.7 秒，prefill 從 6.3 秒變成 12.5 秒。推論是每個伺服器的權重在其他伺服器執行時被換出，下次使用時要先換入，這沒有量測證實。所以這些毫秒數不是各階段在這台機器上的延遲，連佔比也隨記憶體狀況改變（embedding 3.4% 對 20.1%）。可以確定的只有：生成（prefill + decode）與重排序加起來佔每題時間的大部分，兩次都超過 75%；檢索本身（Qdrant、BM25、合併）不到 1%。
+
+確定性（temperature 0，三次執行，程式、題庫、索引與模型都相同；每次的前 5 個段落與分數完全相同，也與票 7 的檢索執行 `20261202T003802081Z-9f007e` 相同）：
+
+| 比較 | 逐字相同的回答 | `runs diff` |
+| --- | --- | --- |
+| `20261202T053748357Z-86c0f6` 對 `20261202T111919459Z-b2abc2`（兩次之間重新啟動了伺服器） | 150/150 | 較早一次的紀錄還沒有 `rerank_cache` 欄位 |
+| `20261202T111919459Z-b2abc2` 對 `20261202T123049110Z-378ff4`（同一組伺服器，第二次使用重排序快取） | 122/150 | 只有 `workload.retrieval.rerank_cache`：`off` → `on` |
+
+第二次的 28 題不同，送出的 prompt 卻逐字相同（段落、分數與 prompt token 數都一樣）。LLM server（vLLM-Metal）預設開啟 prefix caching：第二次執行時每題的 prompt 已在快取中，prefill 平均從 12.5 秒降到 0.67 秒，server 記錄的 prefix cache 命中率累計 53%。推論是從快取讀出的 KV 與重新計算的在數值上略有不同，使 greedy decoding 在某個 token 選了另一個字；這沒有以關閉 prefix caching 的 server 驗證。不同多半是用字或句子長短，只有 3 題的檢查結果改變（`lodash-004` 的 `cites_direct_gold`、`react-003-zh` 的 `cites_direct_gold`、`lodash-016-zh` 的 `no_simplified`）。所以同一個 server 上重跑同一份題庫，回答不保證逐字相同；要比較兩次執行的回答，兩次都應在剛啟動的 LLM server 上執行。第二次執行的階段耗時不能代表重排序（全部來自快取）或 prefill（全部命中 prefix cache）。
+
 ### GCP G2
 
 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
