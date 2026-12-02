@@ -1,5 +1,7 @@
 """The rag commands end to end against fake servers and a local git repository."""
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -11,6 +13,10 @@ import httpx
 import pytest
 
 from onprem_llm_evals import runs
+from onprem_llm_evals.agent import cli as agent_cli
+from onprem_llm_evals.agent.docs import RetrievalDocsSearch
+from onprem_llm_evals.agent.tools import search_docs_tool
+from onprem_llm_evals.mcp.protocol import CallContext
 from onprem_llm_evals.rag import bm25, cli, generation_eval, prompt
 from onprem_llm_evals.rag.ask import IndexMismatch, check_embedding_server
 from onprem_llm_evals.rag.qdrant import Hit
@@ -1153,3 +1159,32 @@ def test_questions_check_validates_the_facts_file_next_to_the_bank(workspace, ca
     (workspace / "facts.jsonl").write_text("".join(json.dumps(line) + "\n" for line in facts))
     assert cli.main(rag) == 1
     assert "b1 fact 1: must be an object" in capsys.readouterr().out
+
+
+def test_search_docs_returns_the_passages_rag_ask_retrieves(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    question = "How do I split an array into groups?"
+    _, record, _ = ask(workspace, servers, question, "-k", "3")
+    args = agent_cli.build_parser().parse_args([
+        "serve", *flags(workspace), "--collection", "rag-baseline",
+        "--reranker-manifest", str(workspace / "reranker-manifest.json"), "--rerank-cache", str(workspace / "cache.sqlite"),
+    ])
+
+    async def search():
+        async with contextlib.AsyncExitStack() as stack:
+            docs = await agent_cli.open_docs(args, servers.transport(), stack)
+            assert isinstance(docs, RetrievalDocsSearch)
+            result = await search_docs_tool(docs).handler({"query": question, "k": 3}, CallContext())
+            return docs, result
+
+    docs, result = asyncio.run(search())
+    passages = result.structured["passages"]
+    assert [(p["doc_id"], p["start"], p["end"]) for p in passages] == [
+        (r["doc_id"], r["start"], r["end"]) for r in record["results"]["retrieved"]
+    ]
+    assert passages[0]["source"].startswith("alpha: doc/README.md")
+    assert docs.corpora == ["alpha", "beta"]
+    described = docs.describe()
+    assert described["retrieval"]["strategy"] == record["workload"]["retrieval"]["strategy"]
+    assert described["collection"] == "rag-baseline" and described["rerank_cache"] == "on"

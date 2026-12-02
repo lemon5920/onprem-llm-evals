@@ -11,6 +11,7 @@ chat = "onprem_llm_evals.chat:main"
 runs = "onprem_llm_evals.runs:main"
 sweep = "onprem_llm_evals.sweep:main"
 rag = "onprem_llm_evals.rag.cli:main"
+agent = "onprem_llm_evals.agent.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

@@ -1,0 +1,264 @@
+"""`agent run` against a scripted chat endpoint and the tools behind a dispatcher:
+what it prints, what it sends back to the model, and what the run records."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from agent_fakes import LLM_URL, MCP_URL, MODEL, FakeChat, FakeDocs, FakeHost, Routes, completion, dispatcher, tool_call
+
+from onprem_llm_evals import runs
+from onprem_llm_evals.agent import cli, loop
+from onprem_llm_evals.mcp.client import McpClient
+from onprem_llm_evals.run_record import read_run
+from onprem_llm_evals.trace import Tracer
+
+
+def agent_run(tmp_path, script, *extra, docs=None, host=None, raise_for=None, task="Is the disk full?"):
+    chat = FakeChat(script)
+    routes = Routes(chat, dispatcher(tmp_path, docs, host), raise_for)
+    runs_dir = tmp_path / "runs"
+    code = cli.main([
+        "run", task, "--mcp-url", MCP_URL, "--base-url", LLM_URL, "--model", MODEL,
+        "--runs-dir", str(runs_dir), "--server-manifest", str(tmp_path / "no-manifest.json"), *extra,
+    ], transport=routes)
+    (run_dir,) = [path for path in runs_dir.iterdir()]
+    trace = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    return code, read_run(run_dir), trace, chat, routes
+
+
+def test_a_direct_answer_takes_one_step_and_records_the_settings(tmp_path, capsys):
+    code, record, trace, chat, routes = agent_run(tmp_path, [completion("The disk is fine.")])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "step 1: answer (prompt 100 tokens, completion 10, finish_reason=stop)" in out
+    assert "Answer:\nThe disk is fine." in out
+    assert "stop: answer after 1 step(s); tool calls 0, errors 0" in out
+
+    (sent,) = chat.requests
+    assert sent["temperature"] == 0.0 and sent["stream"] is False and sent["tool_choice"] == "auto"
+    assert [t["function"]["name"] for t in sent["tools"]] == ["search_docs", "host_status", "create_ticket"]
+    assert sent["tools"][1]["function"]["parameters"]["properties"]["check"]["enum"][0] == "uptime"
+    assert [m["role"] for m in sent["messages"]] == ["system", "user"]
+    assert [m["method"] for m in routes.mcp_messages] == ["initialize", "notifications/initialized", "tools/list"]
+
+    assert record["command"] == "agent run"
+    mcp = record["environment"]["mcp_server"]
+    assert mcp["protocol_version"] == "2025-11-25" and mcp["server_info"]["name"] == "onprem-llm-evals-tools"
+    assert "onprem-llm-evals/settings" in mcp["meta"]
+    workload = record["workload"]
+    assert workload["task"] == "Is the disk full?"
+    assert workload["request"] == {"model": MODEL, "max_tokens": loop.DEFAULT_MAX_TOKENS, "temperature": 0.0,
+                                   "tool_choice": "auto", "stream": False}
+    assert workload["tools"]["sha256"] == loop.tools_sha256(workload["tools"]["definitions"])
+    assert workload["tools"]["format"]["name"] == "native"
+    assert (workload["max_steps"], workload["gate"]) == (8, {"name": "allow_all"})
+    results = record["results"]
+    assert (results["stop_reason"], results["steps_taken"], results["answer"]) == ("answer", 1, "The disk is fine.")
+    assert results["tokens"] == {"prompt": 100, "completion": 10}
+    assert [m["role"] for m in results["messages"]] == ["system", "user", "assistant"]
+    assert results["requests"][0]["prompt_tokens"] == 100
+
+
+def test_one_tool_call_runs_through_mcp_and_its_result_goes_back_as_a_tool_message(tmp_path, capsys):
+    docs = FakeDocs()
+    script = [
+        completion(None, [tool_call("search_docs", {"query": "pod", "k": 1}, "c1")]),
+        completion("A Pod is passage 1 [kubernetes/doc1.md]."),
+    ]
+    code, record, trace, chat, _ = agent_run(tmp_path, script, docs=docs)
+    out = capsys.readouterr().out
+    assert code == 0 and docs.queries == [("pod", None, 1)]
+    assert '  -> search_docs {"query": "pod", "k": 1}' in out
+    assert "     <- " in out and "A Pod is passage 1." in out
+
+    second = chat.requests[1]["messages"]
+    assert second[2] == {"role": "assistant", "content": "", "tool_calls": [tool_call("search_docs", {"query": "pod", "k": 1}, "c1")]}
+    assert second[3]["role"] == "tool" and second[3]["tool_call_id"] == "c1"
+    assert json.loads(second[3]["content"])["passages"][0]["doc_id"] == "kubernetes/doc1.md"
+
+    (step1, step2) = record["results"]["steps"]
+    (entry,) = step1["tool_calls"]
+    assert (entry["name"], entry["outcome"], entry["result_chars"]) == ("search_docs", "ok", len(second[3]["content"]))
+    assert entry["duration_ms"] > 0
+    assert step2["tool_calls"] == [] and step2["content"].startswith("A Pod")
+    assert record["results"]["tokens"] == {"prompt": 200, "completion": 20}
+
+
+def test_several_calls_in_one_turn_run_in_order_and_the_ticket_names_the_run(tmp_path, capsys):
+    host = FakeHost()
+    script = [
+        completion("Checking.", [
+            tool_call("host_status", {"check": "disk"}, "a"),
+            tool_call("create_ticket", {"title": "Disk check", "body": "ran df", "severity": "low"}, "b"),
+        ]),
+        completion("Opened TKT-0001."),
+    ]
+    code, record, _, chat, routes = agent_run(tmp_path, script, host=host)
+    assert code == 0 and host.calls[0][0] == ("df", "-h")
+    calls = [m for m in routes.mcp_messages if m.get("method") == "tools/call"]
+    assert [c["params"]["name"] for c in calls] == ["host_status", "create_ticket"]
+    assert all(c["params"]["_meta"] == {"onprem-llm-evals/run_id": record["run_id"]} for c in calls)
+    (ticket,) = [json.loads(line) for line in (tmp_path / "tickets.jsonl").read_text().splitlines()]
+    assert ticket["run_id"] == record["run_id"]
+    roles = [(m["role"], m.get("tool_call_id")) for m in chat.requests[1]["messages"]]
+    assert roles[2:] == [("assistant", None), ("tool", "a"), ("tool", "b")]
+
+
+def test_bad_arguments_and_unknown_tools_go_back_to_the_model_as_errors_and_are_counted(tmp_path, capsys):
+    host = FakeHost()
+    script = [
+        completion(None, [
+            tool_call("search_docs", '{"query": ', "j"),
+            tool_call("host_status", {"check": "reboot"}, "s"),
+            tool_call("host_status", '["disk"]', "l"),
+            tool_call("delete_everything", {}, "u"),
+        ]),
+        completion("I could not check."),
+    ]
+    code, record, trace, chat, routes = agent_run(tmp_path, script, host=host)
+    out = capsys.readouterr().out
+    assert code == 0 and host.calls == []
+    replies = {m["tool_call_id"]: m["content"] for m in chat.requests[1]["messages"] if m["role"] == "tool"}
+    assert replies["j"].startswith("Error: the arguments are not valid JSON")
+    assert replies["s"].startswith("Error: invalid arguments for host_status: arguments.check: 'reboot' is not one of")
+    assert replies["l"] == "Error: the arguments must be a JSON object, not list."
+    assert replies["u"].startswith("Error: there is no tool named 'delete_everything'")
+    assert [m["method"] for m in routes.mcp_messages].count("tools/call") == 0, "nothing invalid reached the server"
+    assert record["results"]["errors"] == {
+        "invalid_json": 1, "invalid_arguments": 2, "unknown_tool": 1, "denied": 0,
+        "tool_error": 0, "timeout": 0, "protocol_error": 0, "transport_error": 0,
+    }
+    assert "     <- invalid_json: Error: the arguments are not valid JSON" in out
+    spans = [s for s in trace if s["name"] == "agent.tool_call"]
+    assert [s["attributes"]["tool.outcome"] for s in spans] == ["invalid_json", "invalid_arguments", "invalid_arguments", "unknown_tool"]
+    assert all(s["status"] == "error" and s["attributes"]["tool.is_error"] for s in spans)
+
+
+def test_tool_errors_timeouts_and_refusals_are_results_the_model_sees(tmp_path):
+    host = FakeHost({"uptime": FileNotFoundError("uptime")})
+    script = [
+        completion(None, [
+            tool_call("search_docs", {"query": "x"}, "e"),
+            tool_call("host_status", {"check": "uptime"}, "m"),
+            tool_call("host_status", {"check": "disk"}, "t"),
+        ]),
+        completion("Nothing worked."),
+    ]
+    timeouts = {"host_status": lambda request: httpx.ReadTimeout("slow", request=request)}
+
+    code, record, _, chat, _ = agent_run(tmp_path, script, docs=FakeDocs(failure="index down"), host=host)
+    replies = {m["tool_call_id"]: m["content"] for m in chat.requests[1]["messages"] if m["role"] == "tool"}
+    assert replies["e"] == "Error: search_docs: index down"
+    assert replies["m"] == "Error: check 'uptime': uptime is not installed on this host"
+    assert record["results"]["errors"]["tool_error"] == 2
+
+    code, record, _, chat, _ = agent_run(tmp_path / "t", script, raise_for=timeouts, docs=FakeDocs())
+    replies = {m["tool_call_id"]: m["content"] for m in chat.requests[1]["messages"] if m["role"] == "tool"}
+    assert replies["t"] == f"Error: host_status did not answer within {loop.DEFAULT_TOOL_TIMEOUT_S:g} s."
+    assert record["results"]["errors"]["timeout"] == 2 and code == 0
+
+
+def test_the_step_limit_stops_the_loop_and_leaves_the_last_calls_unrun(tmp_path, capsys):
+    host = FakeHost()
+    script = [completion(None, [tool_call("host_status", {"check": "uptime"}, f"c{i}")]) for i in range(3)]
+    code, record, trace, chat, _ = agent_run(tmp_path, script, "--max-steps", "3", host=host)
+    out = capsys.readouterr().out
+    assert code == 1 and len(chat.requests) == 3 and len(host.calls) == 2
+    assert "stop: step limit of 3 reached with 1 tool call(s) not run" in out
+    assert "stop: step_limit after 3 step(s); tool calls 2, errors 0" in out
+    results = record["results"]
+    assert (results["stop_reason"], results["answer"]) == ("step_limit", None)
+    assert results["steps"][-1]["tool_calls"] == [{"id": "c2", "name": "host_status", "arguments": '{"check": "uptime"}', "outcome": "not_run"}]
+    assert record["workload"]["max_steps"] == 3
+
+
+def test_a_failed_model_call_stops_the_run(tmp_path, capsys):
+    code, record, _, _, _ = agent_run(tmp_path, [500])
+    assert code == 1 and record["results"]["stop_reason"] == "model_error"
+    assert "step 1: model call failed: EndpointError" in capsys.readouterr().out
+
+
+def test_every_model_and_tool_call_is_a_span_in_one_trace(tmp_path):
+    script = [completion(None, [tool_call("host_status", {"check": "kernel"}, "k")]), completion("Linux.")]
+    _, record, trace, _, _ = agent_run(tmp_path, script)
+    assert len({span["trace_id"] for span in trace}) == 1
+    (root,) = [span for span in trace if span["parent_id"] is None]
+    assert root["name"] == "agent.run" and root["attributes"]["agent.stop_reason"] == "answer"
+    children = [span["name"] for span in trace if span["parent_id"] == root["span_id"]]
+    assert children == ["mcp.initialize", "mcp.tools_list", "chat.completions", "agent.tool_call", "chat.completions"]
+    models = [span for span in trace if span["name"] == "chat.completions"]
+    assert [m["attributes"]["agent.step"] for m in models] == [1, 2]
+    assert models[0]["attributes"]["gen_ai.usage.input_tokens"] == 100
+    (tool,) = [span for span in trace if span["name"] == "agent.tool_call"]
+    assert tool["attributes"] | {"tool.result_chars": 0} == {
+        "agent.step": 1, "tool.name": "host_status", "tool.call_id": "k", "tool.arguments": '{"check": "kernel"}',
+        "policy.allowed": True, "tool.outcome": "ok", "tool.is_error": False, "tool.result_chars": 0,
+    }
+    assert tool["attributes"]["tool.result_chars"] > 0 and tool["end_ns"] > tool["start_ns"]
+    assert record["results"]["steps"][0]["tool_calls"][0]["span_id"] == tool["span_id"]
+
+
+def test_runs_diff_of_two_agent_runs_shows_settings_only(tmp_path):
+    _, first, _, _, _ = agent_run(tmp_path / "a", [completion("yes")])
+    _, second, _, _, _ = agent_run(tmp_path / "b", [completion(None, [tool_call("host_status", {"check": "disk"}, "d")]), completion("no")])
+    _, third, _, _, _ = agent_run(tmp_path / "c", [completion("yes")], "--max-steps", "4", task="Other task")
+    for record in (first, second, third):  # each test run has its own ticket file
+        record["environment"]["mcp_server"]["meta"]["onprem-llm-evals/settings"]["create_ticket"]["path"] = "tickets.jsonl"
+    assert runs.differences(first, second) == []
+    assert [path for path, _, _ in runs.differences(first, third)] == ["workload.max_steps", "workload.task"]
+
+
+def test_an_unreachable_mcp_server_fails_before_any_model_call(tmp_path, capsys):
+    chat = FakeChat([])
+
+    def down(request):
+        if request.url.host == "mcp.test":
+            raise httpx.ConnectError("refused", request=request)
+        return chat.handle(request)
+
+    code = cli.main(["run", "t", "--mcp-url", MCP_URL, "--base-url", LLM_URL, "--runs-dir", str(tmp_path / "runs"),
+                     "--server-manifest", str(tmp_path / "none.json")], transport=httpx.MockTransport(down))
+    assert code == 2 and chat.requests == []
+    assert "error: MCP server at http://mcp.test/mcp" in capsys.readouterr().err
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
+def test_a_gate_can_refuse_a_call_before_it_runs(tmp_path):
+    class NoTickets:
+        async def check(self, call, arguments, tool):
+            if tool["annotations"].get("readOnlyHint"):
+                return loop.GateDecision(True)
+            return loop.GateDecision(False, "create_ticket needs approval")
+
+        def describe(self):
+            return {"name": "no_tickets"}
+
+    chat = FakeChat([
+        completion(None, [tool_call("create_ticket", {"title": "t", "body": "b", "severity": "low"}, "x")]),
+        completion("Not allowed."),
+    ])
+    routes = Routes(chat, dispatcher(tmp_path))
+
+    async def scenario():
+        tracer = Tracer()
+        async with McpClient(MCP_URL, {"name": "t", "version": "1"}, transport=routes) as mcp, \
+                httpx.AsyncClient(base_url=LLM_URL, transport=routes) as llm:
+            await mcp.initialize()
+            definitions = await mcp.list_tools()
+            agent = loop.Agent(loop.AgentSettings(model=MODEL), llm, mcp, definitions, tracer, "run-x",
+                               gate=NoTickets(), emit=lambda line: None)
+            with tracer.span("agent.run") as root:
+                return await agent.run("open a ticket", root)
+
+    outcome = asyncio.run(scenario())
+    assert outcome.errors == {"denied": 1} and outcome.stop_reason == "answer"
+    assert outcome.messages[3]["content"] == "Error: this call was not allowed: create_ticket needs approval"
+    assert not (tmp_path / "tickets.jsonl").exists()
+
+
+@pytest.mark.parametrize("steps", [0, -1])
+def test_the_step_limit_must_allow_one_model_call(steps):
+    with pytest.raises(ValueError):
+        loop.AgentSettings(model=MODEL, max_steps=steps)
