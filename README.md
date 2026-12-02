@@ -50,7 +50,7 @@
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
-| 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）；以 LLM judge 為答案評分與四類歸因表未實作 |
+| 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop（引擎原生的 tool call 格式）與紀錄；尚未以真的模型執行，權限控管與人工核准未實作 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
@@ -718,7 +718,7 @@ uv run rag questions check
 
 寫題目時，答案只寫 `doc_id` 與 `quote`，不手打位置。`resolve` 在文件的 canonical text 中找引文，填上 `start` 與 `end`；引文不存在或出現不只一次時印出錯誤，該段保持未解析，引文要加長到唯一為止。已有位置的段落不動。`resolve` 也把每題英文題的答案複製到它的翻譯題。
 
-`check` 離線驗證整份題庫與關鍵事實，有任何問題時結束碼為 1。題庫：ID 不重複、欄位齊全且值合法、文件存在於索引且屬於題目的語料、每段的 `quote` 等於 canonical text 的 `[start:end]`、同一題沒有重複的段落、`variant_of` 指向一題英文原題且兩題的語料、題型、`names_api` 與答案都相同。引文對不上時，訊息說明引文是否仍出現在該文件的其他位置（例如解析器改變使文字位移），可以據此重新定位。關鍵事實（`--facts`，預設是題庫旁的 `facts.jsonl`，不存在時印出一行說明、不檢查）：每題英文原題有 1 到 3 個事實、其他題目沒有、每個事實不是空的、每個 `support` 指向該題的一段答案且等級是 `direct`、`quote` 在那段答案的文字中。
+`check` 離線驗證整份題庫與關鍵事實，有任何問題時結束碼為 1。題庫：ID 不重複、欄位齊全且值合法、文件存在於索引且屬於題目的語料、每段的 `quote` 等於 canonical text 的 `[start:end]`、同一題沒有重複的段落、`variant_of` 指向一題英文原題且兩題的語料、題型、`names_api` 與答案都相同。引文對不上時，訊息說明引文是否仍出現在該文件的其他位置（例如解析器改變使文字位移），可以據此重新定位。關鍵事實（`--facts`，預設是題庫旁的 `facts.jsonl`，不存在時印出一行說明、不檢查）：每題英文原題有 1 到 3 個事實、其他題目沒有、每個事實不是空的、每個 `support` 指向該題的一段答案且等級是 `direct`、`quote` 在那段答案的文字中。judge 的標註集（`--labels`，預設是題庫旁的 `judge-labels.jsonl`）：每行欄位齊全、題目在題庫中、`fact_index` 指向該題（翻譯題是其原題）的事實且文字相同、語言與題庫相同、`answer_sha256` 是回答的 SHA-256、標註是三種之一、兩位標註者的標註與 `resolution` 一致（`agreed` 時兩者相同且等於標註），同一個 (題目, 事實) 不重複。
 
 兩個指令都讀 `.rag/<collection>/documents/`，`--collection`（預設 `rag-baseline`）、`--rag-dir`、`--bank` 可以覆寫。
 
@@ -1136,6 +1136,46 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 
 `eval-answers` 列出某一格的題目，條件可以組合：`--corpus`、`--language`、`--hit yes|no`（以 `--gold`，預設 `direct`）、可重複的 `--check 名稱=true|false`。每題印出 ID、`trace_id`、命中情況、`finish_reason`、token 數、各項檢查、k 個段落（標出被引用的）、各階段耗時與完整的回答；`--trace` 另外從 `trace.jsonl` 印出這一題的 span 樹與每個 span 的耗時。
 
+#### 判斷答案是否正確（LLM judge）
+
+```bash
+uv run rag eval-judge <generation_run> --model Qwen/Qwen2.5-14B-Instruct-AWQ --control questions/judge-control.jsonl
+uv run rag eval-judge-report <judge_run> --labels questions/judge-labels.jsonl
+uv run rag eval-judge-report <judge_run> --against <另一次 judge_run>
+uv run rag eval-answers <generation_run> --judge <judge_run> --outcome wrong --hit yes
+```
+
+`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，回覆必須剛好是兩行：
+
+```
+VERDICT: STATED 或 NOT_STATED 或 CONTRADICTED
+REASON: 一句話
+```
+
+`STATED` 是回答表達了事實的內容（任何措辭或語言，可以更詳細，明確示範它的程式碼也算，但要明確說出，含糊的提及不算）；`CONTRADICTED` 是回答說了與事實不相容的內容，包括對事實所回答的那一點給了另一個答案（另一個函式或選項、相反的是非、另一個值或行為），回答同時說出事實又說了不相容的內容時也是 `CONTRADICTED`；其餘是 `NOT_STATED`。回覆嚴格解析：多一行、少一行、大小寫不同、加了 markdown、或因 `max_tokens` 被截斷，都記為 `malformed`，不猜測。
+
+每個回答的結果：
+
+| 結果 | 條件 |
+| --- | --- |
+| `correct` | 每個事實都是 `STATED`，沒有 `CONTRADICTED` |
+| `wrong` | 有事實是 `CONTRADICTED`（`contradicted`），或有事實不是 `STATED`（`incomplete`） |
+| `abstained` | 回答只有放棄回答的那一句；由程式判斷，不問 judge |
+| `unjudged` | 有事實的回覆是 `malformed` 或請求失敗 |
+| `no_answer` | 生成請求失敗 |
+
+回答了內容又接上放棄回答的句子時，以內容判斷，並標記 `abstention_appended`。run record 記錄 judge 的 server 與 manifest、生成執行的 run ID、事實檔的 SHA-256、prompt 全文與雜湊、請求參數，以及每個事實的判斷、理由、原始回覆、token 數與耗時。
+
+`eval-judge-report` 印出結果與檢索的交叉表：每份語料的每種語言、語料內合計與全部，欄位是命中且正確、命中但錯、未命中且錯、未命中但正確、命中而放棄、未命中而放棄、`unjudged`（含 `no_answer`），以及接上放棄句子的題數；「命中」是交給模型的 k 個段落含有 `direct` 答案（嚴格命中）。`--labels` 另外以標註集評分 judge：只計 judge 被問到的標註（只有放棄句子的回答由程式判斷，列為略過），印出一致率、Cohen's kappa、`malformed` 數、依標註類別與依語言的一致數、混淆表（列是標註、欄是 judge），以及依標註推得的回答結果與 judge 的結果相同的題數。標註的回答與 judge 判斷的回答 SHA-256 不同時拒絕計算。`--against` 比較同一批回答的另一次 judge 執行，印出相同的判斷數、相同的原始回覆數與相同的回答結果數。
+
+`eval-answers --judge <judge_run>` 在每題下印出 judge 的結果與每個事實的判斷及理由，`--outcome` 只列出某種結果，可與 `--hit`、`--corpus`、`--language` 組合，列出交叉表任一格的題目（judge 執行必須是同一次生成執行的）。
+
+標註集 `questions/judge-labels.jsonl`（納入版控）是評分 judge 的參考，涵蓋一次生成執行（`20261202T162432361Z-acede8`，關閉 prefix caching，可重現）的全部 150 個回答、190 個 (回答, 事實)。每一對由兩位互不知道對方結果、也看不到任何 judge 判斷的標註者獨立標註（看到問題、事實、回答與事實的出處引文），不一致時由第三位判定。分兩批標註：先是分層抽出的 60 個回答（全部 18 題檢索未命中與全部放棄回答的題目，其餘依語料與語言以固定亂數種子抽樣），77 對中兩位一致 76 對（Cohen's kappa 0.964）；再是其餘 90 個回答，113 對中一致 112 對（kappa 0.913）。每批的兩位標註者不同，欄位 `labellers` 的 `A`、`B` 是該行的第一與第二位。合計 190 對中一致 188 對（kappa 0.951）；標註為 `stated` 168、`not_stated` 12、`contradicted` 10。每行記錄題目、事實、回答全文與其 SHA-256、標註與理由、兩位標註者的標註，以及 `resolution`（`agreed` 或 `third_pass`）。
+
+標註高度不平衡，所以一致率本身不足以評分 judge：一個永遠回答 `STATED` 的 judge 在 judge 被問到的對上也有很高的一致率。`eval-judge-report --labels` 因此只計 judge 被問到的對（由程式判斷的只有放棄句子的回答另計並說明數目），並把每個數字與「永遠 STATED」的基準並列：三種判斷的一致率與 kappa、每一類的 precision（judge 判為這一類的對中，標註也是這一類的比例）與 recall（標註為這一類的對中，judge 也判為這一類的比例）、把 `not_stated` 與 `contradicted` 合併為「沒有說出」的二元判斷（這決定回答是否正確）的同樣數字，以及回答結果（`correct` 或 `wrong`）的一致率、precision 與 recall。標註涵蓋 judge 執行的全部回答時，另印出以標註決定每個回答的交叉表作為參考，以及 judge 與標註把同一題放在同一格的題數與不同的題目。
+
+對照組 `questions/judge-control.jsonl`（納入版控，與標註分開）有 40 對刻意錯配的 (回答, 事實)：同一次生成執行中每份語料 10 個不是放棄句子的回答，各配上另一份語料的一個關鍵事實，所以正確的判斷必然是 `NOT_STATED`。`eval-judge --control questions/judge-control.jsonl` 另外判斷這 40 對，結果記在 run record 的 `results.control`，報告印出 judge 在對照組上判為 `STATED` 或 `CONTRADICTED` 的比例。`rag questions check` 也驗證對照組：欄位齊全、兩題都在題庫中且在不同語料、事實取自英文原題且文字相同、預期判斷是 `not_stated`、每個回答只出現一次。
+
 #### 量測結果
 
 在 Apple M1 Pro（32 GB 記憶體）上，三個模型伺服器與 Qdrant 同時執行，以預設 pipeline 跑完整個題庫（150 題）。耗時的執行是 `20261202T111919459Z-b2abc2`（`--no-rerank-cache`）。答案與檢查的數字不受記憶體狀況影響：較早一次在不同的記憶體狀況下執行，150 個回答逐字相同（見下面的確定性）。
@@ -1168,7 +1208,7 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 - 沒有回答因 `max_tokens` 被截斷（150 題都是 `stop`，輸出最多 417 個 token）。
 - 命中卻放棄的 3 題：`lodash-013`、`react-hook-form-009`、`react-hook-form-026`。其中 `react-hook-form-009` 先正確回答再接上放棄的句子；`kubernetes-008`（未命中）在放棄的句子前列出引用編號。`abstained` 只看是否含有那句話，所以這兩題都算放棄。
 - 7 題繁體中文題用了簡體字：`lodash-006-zh`、`lodash-030-zh`、`react-006-zh`、`react-011-zh`、`react-hook-form-010-zh`、`react-hook-form-015-zh`、`react-hook-form-022-zh`。多半是一句中途轉成簡體，或把「資料來源」寫成簡體。字表只看字形，以繁體字寫的大陸用語（數據、組件、用戶、字段）沒有算進去，所以 23/30 是上限，不是「用台灣的繁體中文回答」的題數。
-- `cites_direct_gold` 不是正確性：沒有引用的回答（`lodash-015`、`lodash-020`）與引用了相鄰段落的正確回答都不通過。正確與否要等 LLM judge。
+- `cites_direct_gold` 不是正確性：沒有引用的回答（`lodash-015`、`lodash-020`）與引用了相鄰段落的正確回答都不通過。回答是否正確見「GCP G2」的「2026-12-02 在 VM 上評選 judge 與歸因」（VM 上的生成執行）。
 
 階段耗時（每題平均；佔比是各列總和除以總時間總和）：
 
@@ -1537,7 +1577,60 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 | 開啟 prefix caching，兩個分別啟動的 server（參考執行對重新啟動的 server） | 110/150 |
 | 關閉對開啟 prefix caching | 73 到 80/150 |
 
-關閉 prefix caching 時兩次執行逐字相同；開啟時同一個 server 上的兩次執行就有 15 題不同，而每一對送出的 prompt 都相同。所以在這套環境中，回答在兩次執行之間不同的原因是 prefix caching：命中快取的 KV 區塊與重新計算的結果在數值上略有不同（推論，沒有讀 vLLM 的實作確認）。開啟時 server 記錄的 prefix cache 命中率累計約 7%，因為 KV 快取只有 11,312 到 20,928 個 token，裝不下上一次執行的 150 個 prompt，命中的主要是相同的 system message。所以要逐題比較兩次執行的回答時，LLM server 要以 `rag-stack-cuda.sh up chat -- --disable-prefix-caching` 啟動。兩個預設 server 的 KV 快取大小不同（第一次在 GPU 上只有 LLM 時啟動是 11,312 個 token，其他兩個伺服器已載入後重新啟動是 20,928 個 token，份額都是 0.75），這沒有解釋；不同大小的快取淘汰的區塊不同，可能是兩個預設 server 之間只有 110 題相同的原因之一。關閉 prefix caching 時，兩次分別啟動的 server 之間是否逐字相同沒有驗證。
+關閉 prefix caching 時兩次執行逐字相同；開啟時同一個 server 上的兩次執行就有 15 題不同，而每一對送出的 prompt 都相同。所以在這套環境中，回答在兩次執行之間不同的原因是 prefix caching：命中快取的 KV 區塊與重新計算的結果在數值上略有不同（推論，沒有讀 vLLM 的實作確認）。開啟時 server 記錄的 prefix cache 命中率累計約 7%，因為 KV 快取只有 11,312 到 20,928 個 token，裝不下上一次執行的 150 個 prompt，命中的主要是相同的 system message。所以要逐題比較兩次執行的回答時，LLM server 要以 `rag-stack-cuda.sh up chat -- --disable-prefix-caching` 啟動。兩個預設 server 的 KV 快取大小不同（第一次在 GPU 上只有 LLM 時啟動是 11,312 個 token，其他兩個伺服器已載入後重新啟動是 20,928 個 token，份額都是 0.75），這沒有解釋；不同大小的快取淘汰的區塊不同，可能是兩個預設 server 之間只有 110 題相同的原因之一。關閉 prefix caching 時，VM 重新開機後另外啟動的 server 執行（`20261202T162432361Z-acede8`）與上表兩次關閉 prefix caching 的執行 150/150 逐字相同。
+
+#### 2026-12-02 在 VM 上評選 judge 與歸因
+
+判斷的對象是 `20261202T162432361Z-acede8`（關閉 prefix caching 的生成執行，150 個回答，其中 6 個只有放棄句子，由程式判斷，judge 實際被問 182 對）。每個候選以 `scripts/serve-vllm-cuda.sh --max-model-len 4096 -- --gpu-memory-utilization 0.92 --disable-prefix-caching` 單獨啟動（GPU 上沒有其他伺服器），以 `eval-judge --control questions/judge-control.jsonl` 判斷兩次。
+
+| 候選 | 權重佔 GPU | KV 快取 | 第一次啟動（下載與載入） | 每次判斷 | `malformed` | 兩次的判斷 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Qwen/Qwen2.5-7B-Instruct`（bf16） | 14.29 GiB | 81,456 token | 185 秒（權重已在磁碟上） | 2.35 秒 | 0/182（對照組 2/40） | 182/182 相同 |
+| `Qwen/Qwen2.5-32B-Instruct-AWQ` | 18.14 GiB | 無法配置 | 約 315 秒後失敗 | - | - | - |
+| `Qwen/Qwen2.5-14B-Instruct-AWQ` | 9.38 GiB | 47,120 token | 190 秒 | 1.57 秒 | 0/182 | 182/182 相同 |
+| `ibm-granite/granite-3.3-8b-instruct`（bf16） | 15.27 GiB | 26,480 token | 約 205 秒 | 2.90 秒 | 0/182 | 182/182 相同 |
+
+32B 的權重載入後，在 `--gpu-memory-utilization 0.92` 下沒有剩餘的記憶體給 KV 快取，server 啟動失敗（`No available memory for the cache blocks`），所以改用 14B。granite 第一次啟動時 VM 的磁碟（100 GB）已滿，下載失敗；從 Hugging Face 快取刪掉無法使用的 32B 權重（19 GB）後再啟動，表中是第二次的時間（從工作開始到 server 就緒，由時間戳推得）。每個 server 的 GPU 記憶體最多約 19.8 到 20.8 GB，主要由 `--gpu-memory-utilization` 決定，不能用來比較模型大小；權重的大小見上表。兩次判斷的原始回覆也逐字相同，回答結果 150/150 相同。
+
+以標註集評分（182 對；「永遠 STATED」是永遠回答 `STATED` 的基準）：
+
+| 量測 | 7B | 14B AWQ | granite 8B | 永遠 STATED |
+| --- | --- | --- | --- | --- |
+| 三種判斷的一致率 | 0.841 | 0.907 | 0.890 | 0.923 |
+| 三種判斷的 kappa | 0.329 | 0.420 | 0.316 | 0 |
+| 說出與否（二元）的一致率 | 0.863 | 0.940 | 0.929 | 0.923 |
+| 說出與否的 kappa | 0.404 | 0.612 | 0.542 | 0 |
+| `not_stated`（二元）precision | 11/33 | 10/17 | 9/17 | - |
+| `not_stated`（二元）recall | 11/14 | 10/14 | 9/14 | 0/14 |
+| `contradicted` recall | 5/10 | 1/10 | 0/10 | 0/10 |
+| 回答結果的一致率（144 題） | 0.861 | 0.938 | 0.917 | 0.910 |
+| 回答結果的 kappa | 0.431 | 0.632 | 0.526 | 0 |
+| `wrong` 的 precision | 10/27 | 9/14 | 8/15 | - |
+| `wrong` 的 recall | 10/13 | 9/13 | 8/13 | 0/13 |
+| 繁體中文題的一致率與 kappa（37 對） | 0.838、0.439 | 0.919、0.592 | 0.838、0.392 | - |
+| 對照組判為 `STATED` 或 `CONTRADICTED` | 13/40 | 0/40 | 12/40 | 40/40 |
+
+三種判斷的一致率三個候選都低於永遠回答 `STATED` 的基準，所以不能單獨看它。選用 `Qwen/Qwen2.5-14B-Instruct-AWQ`：它是唯一在二元判斷與回答結果上都高於基準的候選，kappa 最高，對照組沒有誤判，也最快。它的限制：幾乎不判 `CONTRADICTED`（標註為 `contradicted` 的 10 對中 6 對判為 `NOT_STATED`、3 對判為 `STATED`），所以 `wrong` 的兩種原因（`contradicted` 與 `incomplete`）不能以它區分，只有回答是否正確可用。繁體中文題以英文事實判斷，一致率與 kappa 不低於英文題（0.919 對 0.903，kappa 0.592 對 0.360），但只有 37 對。7B 與 granite 在對照組上有約三成判為說出或矛盾，表示它們會把不相關的回答判為說出了事實。
+
+以 14B AWQ（`20261202T200838521Z-bd63f2`）判斷的結果與檢索的交叉表，與以標註決定的參考並列（「命中」是 5 個段落含有 `direct` 答案）：
+
+| 語料 | 語言 | 題數 | 命中且正確 | 命中但錯 | 未命中且錯 | 未命中但正確 | 命中而放棄 | 未命中而放棄 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| lodash | en | 35 | 28 | 2 | 0 | 1 | 3 | 1 |
+| lodash | zh-TW | 10 | 9 | 0 | 0 | 1 | 0 | 0 |
+| react | en | 35 | 30 | 4 | 0 | 1 | 0 | 0 |
+| react | zh-TW | 10 | 6 | 1 | 2 | 1 | 0 | 0 |
+| react-hook-form | en | 35 | 25 | 3 | 1 | 4 | 0 | 2 |
+| react-hook-form | zh-TW | 10 | 8 | 0 | 0 | 2 | 0 | 0 |
+| kubernetes | en | 15 | 12 | 1 | 0 | 2 | 0 | 0 |
+| 全部（judge） | | 150 | 118 | 11 | 3 | 12 | 3 | 3 |
+| 全部（標註） | | 150 | 120 | 9 | 4 | 11 | 3 | 3 |
+
+- 沒有正確回答的題目，judge 判為 20 題、標註 19 題。檢索未命中的（未命中且錯或放棄）judge 6 題、標註 7 題；命中卻沒有正確回答的（生成的問題）judge 14 題、標註 12 題。兩種判斷都是生成的失敗多於檢索。
+- judge 與標註把 141 題放在同一格。不同的 9 題：`lodash-003`、`react-015`、`react-hook-form-013` 標註為錯、judge 判為正確；`lodash-018`、`react-002`、`react-013`、`react-002-zh`、`react-hook-form-026` 標註為正確、judge 判為錯；`react-hook-form-017-zh`（未命中）標註為錯、judge 判為正確。
+- 未命中但正確（標註）：`lodash-019`、`lodash-019-zh`、`react-004`、`react-021-zh`、`react-hook-form-001`、`react-hook-form-003`、`react-hook-form-007`、`react-hook-form-017`、`react-hook-form-001-zh`、`kubernetes-008`、`kubernetes-015`。其中 3 題的段落含有 `indirect` 答案，`react-004` 的段落與 `direct` 答案部分重疊（段落切在答案中間，不算命中），其餘的段落來自答案所在的文件但不含答案，或完全來自其他文件；這些回答是從相鄰的內容推得，還是來自模型本身的知識，沒有逐題確認。`lodash-019-zh` 的回答明說資料來源中沒有 `_.pull`，由 `_.remove` 的描述類推。
+- 命中而放棄的 3 題是 `lodash-012`、`lodash-013`、`lodash-025`；沒有回答接上放棄的句子。停在 `max_tokens` 的 `react-033` 照原樣判斷，judge 與標註都判為正確。
+- judge 對繁體中文回答寫的理由是簡體中文；判斷的格式不受影響。
 
 #### 量測
 
@@ -1607,6 +1700,8 @@ uv run pytest
 RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較與逐個排名的一致性（前 k 名的順序與內容、嚴格名次、分數差）；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。`tests/test_rag_bm25.py` 以三份文件的小語料檢查 tokenizer（camelCase、snake_case、中文兩字一組）與手算的 BM25 分數、同分時的順序與各範圍各自的統計量；`tests/test_rag_strategies.py` 檢查 reciprocal rank fusion 與重排序後的順序；`tests/test_rag_pipeline.py` 另以假的重排序伺服器跑過 `bm25`、`hybrid` 與 `hybrid+rerank`，檢查 BM25 的排名與直接計算的相同、`hybrid` 等於兩個排名的融合、重排序只重排前 N 名且每題只送一次請求、第二次執行全部從快取讀出、兩種策略的 `runs diff` 只有策略設定不同，以及執行中途題庫被改寫時 run record 仍記錄評分用的那份題庫。
 
 `tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
+
+`tests/test_rag_judge.py` 檢查 judge 回覆的嚴格解析（只有剛好兩行的格式通過）、由各事實的判斷推得回答結果（含只有放棄句子、生成失敗與 `malformed`）、Cohen's kappa、標註集的每一類錯誤、以標註評分時略過程式判斷的放棄回答並拒絕回答不同的 judge 執行，並以假的 judge server 跑過 `eval-judge`：每個事實問一次、不問只有放棄句子的回答、繁體中文題用原題的英文事實、`malformed` 的原始回覆照樣記錄、以及 `--against` 比較同一次執行時判斷全部相同。
 
 `tests/test_torch_memory_fraction.py` 以假的 `torch` 套件在子行程中檢查 `scripts/torch-memory-fraction/sitecustomize.py`：設定 `TORCH_CUDA_MEMORY_FRACTION` 時，份額在 CUDA 初始化時才設定，而不是在匯入時；沒設定時不匯入 Torch；值不在 0 到 1 之間或無法匯入 Torch 時行程結束，不會在沒有上限的情況下啟動。`tests/test_run_record.py` 另檢查 `infinity-cuda` 的 manifest 記錄 backend `cuda` 與這個變數。
 
