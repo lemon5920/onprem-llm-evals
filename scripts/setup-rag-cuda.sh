@@ -28,14 +28,18 @@ if ! .engines/infinity-cuda/bin/python -I -c 'import infinity_emb' 2>/dev/null; 
   scripts/install-infinity-cuda.sh
 fi
 
-echo "=== Docker (for scripts/qdrant.sh)"
-if docker info --format '{{.ServerVersion}}' 2>/dev/null; then
-  echo "docker: usable without sudo"
-elif sudo -n docker info --format '{{.ServerVersion}}' 2>/dev/null; then
-  echo "docker: usable through sudo"
+echo "=== Qdrant (scripts/qdrant.sh)"
+if command -v docker >/dev/null; then
+  if docker info --format '{{.ServerVersion}}' 2>/dev/null; then
+    echo "docker: usable without sudo"
+  elif sudo -n docker info --format '{{.ServerVersion}}' 2>/dev/null; then
+    echo "docker: usable through sudo"
+  else
+    echo "error: Docker is installed but not usable; scripts/qdrant.sh needs it" >&2
+    exit 1
+  fi
 else
-  echo "error: Docker is not usable; scripts/qdrant.sh needs it" >&2
-  exit 1
+  echo "no Docker: scripts/qdrant.sh runs the pinned release binary"
 fi
 
 echo "=== Installed"

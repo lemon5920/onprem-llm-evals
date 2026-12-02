@@ -27,3 +27,6 @@ runs/
 .gcp/
 
 .env
+
+# Qdrant binary data on hosts without Docker (scripts/qdrant.sh)
+.qdrant/

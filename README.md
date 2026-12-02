@@ -379,7 +379,7 @@ vLLM-Metal 以 CLS pooling 並正規化產生 1024 維向量（取自模型的 s
 
 `--cache-limit-mb`（預設 1024）限制 MLX 的 buffer cache。vLLM-Metal 只在 decoder 模型啟動時設定這個上限，encoder 模型沒有設定，cache 會隨每個新的輸入長度增加：在 M1 Pro 上 embed 242 個 chunk 後，engine 的記憶體從 2 GB 增加到 18 GB，之後與 LLM server 同時執行時大量換頁。腳本把 `scripts/mlx-cache-limit` 加到 `PYTHONPATH`，其中的 `sitecustomize.py` 在每個 engine 程序啟動時讀 `MLX_CACHE_LIMIT_MB` 並呼叫 `mlx.core.set_cache_limit`。設為 1024 後，同樣 242 個 chunk 結束時是 3.1 GB，embedding 吞吐量少約 6%。Manifest 的 `launch.env` 記錄 `MLX_CACHE_LIMIT_MB`。
 
-`qdrant.sh` 以 Docker 執行 Qdrant 1.20.2，映像檔以 digest 固定，REST port 只綁定 `127.0.0.1:6333`，資料放在 Docker volume `onprem-llm-evals-qdrant`，並關閉 telemetry。Container 與 volume 都叫 `onprem-llm-evals-qdrant`，腳本不動其他 container、映像檔或 volume。
+`qdrant.sh` 以 Docker 執行 Qdrant 1.20.2（沒有 Docker 的 Linux 主機見「在 VM 上執行 RAG 評測」），映像檔以 digest 固定，REST port 只綁定 `127.0.0.1:6333`，資料放在 Docker volume `onprem-llm-evals-qdrant`，並關閉 telemetry。Container 與 volume 都叫 `onprem-llm-evals-qdrant`，腳本不動其他 container、映像檔或 volume。
 
 ```bash
 scripts/qdrant.sh status
@@ -1292,9 +1292,9 @@ Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA �
 | LLM | `serve-vllm-cuda.sh`（vLLM 0.33.0） | `Qwen/Qwen2.5-7B-Instruct`（bf16） | 8000 | `--gpu-memory-utilization 0.75` |
 | embedding | `serve-embedding-cuda.sh`（vLLM 0.33.0） | `BAAI/bge-m3`，revision 與 `serve-embedding.sh` 相同，float16 | 8001 | `--gpu-memory-utilization 0.10` |
 | 重排序 | `serve-reranker-cuda.sh`（Infinity 0.0.80） | `BAAI/bge-reranker-v2-m3`，revision 與 `serve-reranker.sh` 相同，float16，batch 32 | 8002 | Torch 的 `set_per_process_memory_fraction(0.10)` |
-| Qdrant | `qdrant.sh`（Docker） | | 6333 | |
+| Qdrant | `qdrant.sh`（VM 的映像檔沒有 Docker，所以是固定 SHA-256 的 1.20.2 執行檔） | | 6333 | |
 
-份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。
+份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載 `qdrant-x86_64-unknown-linux-gnu.tar.gz`，比對 GitHub 列出的 SHA-256（`c5c2a4b3…`）後解到 `.engines/qdrant-v1.20.2/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
 
 `setup-rag-cuda.sh` 在 VM 上安裝缺少的部分，不假設 VM 上已有任何東西（例如重建 VM 之後）：沒有 `g++` 時以 `apt-get` 安裝與 `gcc` 同版的 `g++`、`uv sync`、引擎環境無法匯入 vLLM 或 Infinity 時執行 `install-vllm-cuda.sh` 或 `install-infinity-cuda.sh`，最後確認 Docker 可用（直接或經 `sudo`）並印出版本與 GPU。
 
