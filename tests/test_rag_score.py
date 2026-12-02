@@ -2,7 +2,7 @@
 
 import pytest
 
-from onprem_llm_evals.rag.eval_compare import paired
+from onprem_llm_evals.rag.eval_compare import agreement, paired
 from onprem_llm_evals.rag.retrieval_eval import budgets, rank, with_gold, within_budget
 from onprem_llm_evals.rag.score import (
     Passage,
@@ -184,3 +184,37 @@ def test_a_run_without_grades_can_only_be_scored_against_all_spans():
     assert with_gold([q], "all") == [q]
     with pytest.raises(ValueError, match="--gold all"):
         with_gold([q], "direct")
+
+
+def scored(qid, spans_and_scores, gold):
+    q = question(qid, [span for span, _ in spans_and_scores], gold)
+    for item, (_, value) in zip(q["scopes"]["corpus"]["ranking"], spans_and_scores):
+        item["score"] = value
+    return q
+
+
+def test_agreement_counts_rankings_that_keep_their_top_and_rank_and_measures_score_gaps():
+    spans = [(i * 100, i * 100 + 100) for i in range(12)]
+    gold = (150, 160)  # inside the second passage
+    same = [(span, 1.0 - i / 100) for i, span in enumerate(spans)]
+    # Ranks 4 and 5 swap: the top 5 holds the same passages in another order.
+    swapped = same[:3] + [same[4], same[3]] + same[5:]
+    # The answer passage drops to rank 3 (same top-5 set) and a new passage
+    # replaces rank 10.
+    moved = [same[0], same[2], same[1]] + same[3:9] + [((5000, 5100), 0.5)] + same[10:]
+    a = [scored("x", same, gold), scored("y", same, gold), scored("z", same, gold)]
+    b = [scored("x", [(s, v + 0.25) for s, v in same], gold), scored("y", swapped, gold),
+         scored("z", moved, gold)]
+
+    found = agreement(a, b, "corpus")
+
+    assert found["n"] == 3
+    assert (found["top5_order"], found["top5_set"]) == (1, 3)
+    assert (found["top10_order"], found["top10_set"]) == (1, 2)
+    assert found["same_rank"] == 2
+    assert found["differ"] == ["y", "z"]
+    diffs = found["diffs"]["score"]
+    # 12 shared passages in x (each 0.25 apart), 12 in y, 11 in z.
+    assert len(diffs) == 35
+    assert max(diffs) == pytest.approx(0.25)
+    assert "first_stage_score" not in found["diffs"]

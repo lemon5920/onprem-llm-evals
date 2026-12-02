@@ -624,6 +624,7 @@ rag eval-report         從 run record 的排名重算各表（離線）
 rag eval-misses         列出某次執行在某個 k 沒有命中的題目（離線）
 rag eval-compare        並列同一題庫的多次執行（離線）
 rag eval-paired         逐題比較同一題庫的兩次執行，附符號檢定（離線）
+rag eval-agree          逐個排名比較同一設定的兩次執行，例如在兩台機器上（離線）
 ```
 
 #### 題庫
@@ -797,13 +798,16 @@ Run record 保存每題兩種範圍的完整排名與答案段落，所以這兩
 uv run rag eval-compare <baseline_run> <paragraph_run> <heading_run>
 uv run rag eval-paired <run_a> <run_b>
 uv run rag eval-paired <run_a> <run_b> -k 10 --budget 3000
+uv run rag eval-agree <run_a> <run_b>
 ```
 
-兩個指令只接受以同一份題庫（SHA-256 相同）評分的執行，否則結束碼為 2：題庫不同時答案段落不同，數字不能比較。
+三個指令只接受以同一份題庫（SHA-256 相同）評分的執行，否則結束碼為 2：題庫不同時答案段落不同，數字不能比較。
 
 `eval-compare` 對每種範圍印三張表，每份語料與 all 各列出每次執行一列：嚴格命中的 recall@k 與 MRR、字元預算內的嚴格命中與平均段落數、上下文成本。每次執行以 collection 名稱標示，同一個 collection 出現兩次時加上 run ID 的末六碼。
 
 `eval-paired` 逐題比較兩次執行 A 與 B，只計英文原題。對每種範圍、每份語料與合計，在 `-k`（預設 5）與 `--budget`（預設 5,000 個字元）各列出四種情況的題數：兩者都嚴格命中、只有 A、只有 B、兩者都沒有，以及只有一方命中的題目上的精確雙尾符號檢定 p 值：在 n = 只有 A + 只有 B、成功機率 1/2 的二項分布下，出現至少這麼不平均的結果的機率（以二項係數直接計算）。之後列出每個方向翻轉的題目，附上兩邊的嚴格名次與放得進預算的段落數。
+
+`eval-agree` 比較同一設定（collection 與策略相同，否則結束碼為 2）的兩次執行，例如在 Mac 與 GCP VM 上，看換了硬體或引擎之後排名是否相同。每題（含繁體中文題）在每種範圍各是一個排名，段落以 `doc_id`、`start`、`end` 比對（point ID 取決於寫入索引的順序）。每種範圍列出：前 5 名與前 10 名順序相同、內容相同（不計順序）的排名數，以及嚴格名次相同的排名數；兩邊排名前 50 名中都有的段落的分數差的絕對值（最大、p50、p90、p99，nearest-rank），重排序時另列第一階段分數的差；最後列出前 5 名不同的題目。
 
 #### 紀錄
 
@@ -1382,7 +1386,7 @@ uv run pytest
 
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 
-RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。`tests/test_rag_bm25.py` 以三份文件的小語料檢查 tokenizer（camelCase、snake_case、中文兩字一組）與手算的 BM25 分數、同分時的順序與各範圍各自的統計量；`tests/test_rag_strategies.py` 檢查 reciprocal rank fusion 與重排序後的順序；`tests/test_rag_pipeline.py` 另以假的重排序伺服器跑過 `bm25`、`hybrid` 與 `hybrid+rerank`，檢查 BM25 的排名與直接計算的相同、`hybrid` 等於兩個排名的融合、重排序只重排前 N 名且每題只送一次請求、第二次執行全部從快取讀出、兩種策略的 `runs diff` 只有策略設定不同，以及執行中途題庫被改寫時 run record 仍記錄評分用的那份題庫。
+RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較與逐個排名的一致性（前 k 名的順序與內容、嚴格名次、分數差）；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。`tests/test_rag_bm25.py` 以三份文件的小語料檢查 tokenizer（camelCase、snake_case、中文兩字一組）與手算的 BM25 分數、同分時的順序與各範圍各自的統計量；`tests/test_rag_strategies.py` 檢查 reciprocal rank fusion 與重排序後的順序；`tests/test_rag_pipeline.py` 另以假的重排序伺服器跑過 `bm25`、`hybrid` 與 `hybrid+rerank`，檢查 BM25 的排名與直接計算的相同、`hybrid` 等於兩個排名的融合、重排序只重排前 N 名且每題只送一次請求、第二次執行全部從快取讀出、兩種策略的 `runs diff` 只有策略設定不同，以及執行中途題庫被改寫時 run record 仍記錄評分用的那份題庫。
 
 `tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
 

@@ -217,6 +217,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_parser.add_argument("-k", type=int, action="append", help="repeatable; default: 1 3 5 10 20")
 
+    agree_parser = commands.add_parser(
+        "eval-agree",
+        help="compare two runs of one retrieval configuration (e.g. on two machines) ranking by ranking",
+    )
+    agree_parser.add_argument("run_a")
+    agree_parser.add_argument("run_b")
+    agree_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    agree_parser.add_argument(
+        "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
+        help="answer spans to score against: direct (the primary gold set) or all",
+    )
+
     paired_parser = commands.add_parser(
         "eval-paired", help="compare two retrieval eval runs on the same bank question by question"
     )
@@ -289,6 +301,8 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
             return retrieval_eval.print_report(args.runs_dir, args.run_id, args.k, args.gold)
         if args.command == "eval-compare":
             return eval_compare.print_compare(args.runs_dir, args.run_id, args.k, args.gold)
+        if args.command == "eval-agree":
+            return eval_compare.print_agree(args.runs_dir, args.run_a, args.run_b, args.gold)
         if args.command == "eval-paired":
             return eval_compare.print_paired(args.runs_dir, args.run_a, args.run_b, args.k, args.budget, args.gold)
         if args.command == "eval-misses":

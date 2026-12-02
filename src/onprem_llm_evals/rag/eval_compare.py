@@ -7,7 +7,12 @@ scope and corpus, at one k and one budget, how many English originals both
 runs hit, only one hit, or neither, with an exact two-sided sign test on the
 discordant questions, and which questions flipped.
 
-Both refuse runs whose banks differ (by SHA-256), since a different bank
+`rag eval-agree` compares two runs of the same configuration made on
+different machines (or engines) ranking by ranking: how many of the rankings
+have the same top 5 and top 10 passages and the same strict rank, and how far
+the scores of the passages both rankings hold apart.
+
+All refuse runs whose banks differ (by SHA-256), since a different bank
 changes the gold spans each question is scored against.
 """
 
@@ -15,6 +20,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from onprem_llm_evals.load import percentile
 from onprem_llm_evals.rag import score
 from onprem_llm_evals.rag.retrieval_eval import (
     ALL,
@@ -214,5 +220,91 @@ def print_paired(runs_dir: Path, run_a: str, run_b: str, k: int, amount: int, go
     if amount <= 0:
         raise ValueError(f"the budget must be positive, got {amount}")
     for line in paired_report(records, k, amount, gold):
+        print(line)
+    return 0
+
+
+# Rankings agree on a passage when it is the same span of the same document;
+# point ids depend on the order the index was written in.
+def _key(item: dict[str, Any]) -> tuple[str, int, int]:
+    return (item["doc_id"], item["start"], item["end"])
+
+
+AGREE_TOPS = (5, 10)
+# Score differences are taken over the passages both rankings hold in their
+# first SCORED_TOP places, the depth that reranking reorders.
+SCORED_TOP = 50
+
+
+def agreement(a: list[dict[str, Any]], b: list[dict[str, Any]], scope: str) -> dict[str, Any]:
+    """Per scope: rankings with the same top k (in order, and as a set), the
+    same strict rank, and the absolute score differences of shared passages.
+    Every question counts, variants included: each is its own ranking."""
+    b_by_id = {q["id"]: q for q in b}
+    found: dict[str, Any] = {"scope": scope, "n": 0, "same_rank": 0, "differ": [], "diffs": {}}
+    for k in AGREE_TOPS:
+        found[f"top{k}_order"] = found[f"top{k}_set"] = 0
+    for qa in a:
+        qb = b_by_id[qa["id"]]
+        ra, rb = qa["scopes"][scope]["ranking"], qb["scopes"][scope]["ranking"]
+        found["n"] += 1
+        for k in AGREE_TOPS:
+            ka, kb = [_key(i) for i in ra[:k]], [_key(i) for i in rb[:k]]
+            found[f"top{k}_order"] += ka == kb
+            found[f"top{k}_set"] += set(ka) == set(kb)
+        if [_key(i) for i in ra[:5]] != [_key(i) for i in rb[:5]]:
+            found["differ"].append(qa["id"])
+        found["same_rank"] += rank(qa, scope, "strict") == rank(qb, scope, "strict")
+        b_items = {_key(i): i for i in rb[:SCORED_TOP]}
+        for item in ra[:SCORED_TOP]:
+            other = b_items.get(_key(item))
+            if other is None:
+                continue
+            for field in ("score", "first_stage_score"):
+                if field in item and field in other:
+                    found["diffs"].setdefault(field, []).append(abs(item[field] - other[field]))
+    return found
+
+
+def agree_report(records: list[dict[str, Any]], gold: str = DEFAULT_GOLD) -> list[str]:
+    a, b = records
+    name_a, name_b = (label(record) for record in records)
+    if name_a != name_b:
+        raise ValueError(f"the runs use different configurations: {name_a} and {name_b}")
+    questions_a, questions_b = (with_gold(r["results"]["questions"], gold) for r in records)
+    if {q["id"] for q in questions_a} != {q["id"] for q in questions_b}:
+        raise ValueError("the runs ranked different questions")
+    lines = [*_runs_header(records), gold_line(gold)]
+    lines.append(
+        f"A = {a['run_id']}, B = {b['run_id']}; every question (variants included) is one ranking per scope; "
+        "passages match by doc_id, start, and end"
+    )
+    rows = [["scope", "rankings", "top5 same order", "top5 same set", "top10 same order", "top10 same set",
+             "same strict rank"]]
+    results = [agreement(questions_a, questions_b, scope) for scope in SCOPES]
+    for found in results:
+        rows.append([
+            found["scope"], str(found["n"]),
+            *(str(found[f"top{k}_{kind}"]) for k in AGREE_TOPS for kind in ("order", "set")),
+            str(found["same_rank"]),
+        ])
+    lines += table(rows)
+    lines.append(f"-- |score A - score B| over the passages both rankings hold in their top {SCORED_TOP}")
+    rows = [["scope", "score", "pairs", "max", "p50", "p90", "p99"]]
+    for found in results:
+        for field, diffs in found["diffs"].items():
+            rows.append([
+                found["scope"], field, str(len(diffs)),
+                *(f"{value:.3g}" for value in (max(diffs), *(percentile(diffs, p) for p in (50, 90, 99)))),
+            ])
+    lines += table(rows)
+    for found in results:
+        lines.append(f"-- scope={found['scope']}: top 5 differs in order or content ({len(found['differ'])}): "
+                     + (" ".join(found["differ"]) or "none"))
+    return lines
+
+
+def print_agree(runs_dir: Path, run_a: str, run_b: str, gold: str = DEFAULT_GOLD) -> int:
+    for line in agree_report(read_runs(runs_dir, [run_a, run_b]), gold):
         print(line)
     return 0
