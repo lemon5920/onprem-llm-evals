@@ -300,6 +300,10 @@ def build_parser() -> argparse.ArgumentParser:
     judge_parser.add_argument("--base-url", default=chat.DEFAULT_BASE_URL)
     judge_parser.add_argument("--model", required=True, help="the judge model, as the server names it")
     judge_parser.add_argument("--max-tokens", type=int, default=judge.DEFAULT_MAX_TOKENS)
+    judge_parser.add_argument(
+        "--control", type=Path,
+        help=f"also judge these mismatched pairs, whose right verdict is not_stated, e.g. questions/{judge.CONTROL_NAME}",
+    )
     judge_parser.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     judge_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
 
@@ -414,12 +418,22 @@ def _questions(args: argparse.Namespace) -> int:
         )
     else:
         print(f"{labels_path}: no judge labels file; not checked")
-    return 1 if problems or fact_problems or label_problems else 0
+    control_path = args.bank.with_name(judge.CONTROL_NAME)
+    control_problems = []
+    if control_path.exists() and facts_path.exists():
+        control = judge.read_labels(control_path)
+        facts, _ = judge.read_facts(facts_path)
+        control_problems = judge.check_control(control, facts, entries)
+        for problem in control_problems:
+            print(problem)
+        print(f"{control_path}: {len(control)} control pairs, {len(control_problems)} problem(s)")
+    return 1 if problems or fact_problems or label_problems or control_problems else 0
 
 
 async def _judge(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
     settings = judge.JudgeSettings(
         generation_run=args.generation_run, facts=args.facts, model=args.model, max_tokens=args.max_tokens,
+        control=args.control,
     )
     async with _client(args.base_url, transport) as client:
         return await judge.judge(settings, client, args.server_manifest, args.runs_dir)

@@ -148,6 +148,30 @@ class JudgeSettings:
     model: str
     max_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float = 0.0
+    # Mismatched (answer, fact) pairs whose right verdict is not_stated.
+    control: Path | None = None
+
+
+async def _ask(
+    client: httpx.AsyncClient, request: ChatRequest, tracer: Tracer, root: Any,
+    question: str, fact: str, answer: str,
+) -> dict[str, Any]:
+    """One judge request and what came back, parsed strictly."""
+    asked = replace(request, messages=messages(question, fact, answer))
+    started = time.perf_counter_ns()
+    result = await call(client, asked, tracer, parent=root)
+    elapsed = (time.perf_counter_ns() - started) / 1e6
+    verdict, reason = (None, None)
+    if result.error is None and result.finish_reason != "length":
+        verdict, reason = parse(result.content)
+    return {
+        "fact": fact, "verdict": verdict, "reason": reason,
+        "malformed": result.error is None and verdict is None, "error": result.error,
+        "raw": result.content, "finish_reason": result.finish_reason,
+        "prompt_tokens": result.usage.prompt_tokens if result.usage else None,
+        "completion_tokens": result.usage.completion_tokens if result.usage else None,
+        "duration_ms": round(elapsed, 3), "trace_id": result.trace_id,
+    }
 
 
 async def judge(
@@ -173,21 +197,8 @@ async def judge(
         if q["error"] is None and not pure_abstention(q["answer"]):
             with tracer.span("rag.judge_answer", attributes={"id": q["id"]}) as root:
                 for index, fact in enumerate(texts):
-                    asked = replace(request, messages=messages(q["question"], fact, q["answer"]))
-                    started = time.perf_counter_ns()
-                    result = await call(client, asked, tracer, parent=root)
-                    elapsed = (time.perf_counter_ns() - started) / 1e6
-                    verdict, reason = (None, None)
-                    if result.error is None and result.finish_reason != "length":
-                        verdict, reason = parse(result.content)
-                    judged.append({
-                        "fact_index": index, "fact": fact, "verdict": verdict, "reason": reason,
-                        "malformed": result.error is None and verdict is None, "error": result.error,
-                        "raw": result.content, "finish_reason": result.finish_reason,
-                        "prompt_tokens": result.usage.prompt_tokens if result.usage else None,
-                        "completion_tokens": result.usage.completion_tokens if result.usage else None,
-                        "duration_ms": round(elapsed, 3), "trace_id": result.trace_id,
-                    })
+                    asked = await _ask(client, request, tracer, root, q["question"], fact, q["answer"])
+                    judged.append({"fact_index": index, **asked})
         result_outcome, wrong = outcome(q, [j["verdict"] for j in judged])
         results.append({
             **{key: q[key] for key in ("id", "corpus", "language", "variant_of", "question", "trace_id")},
@@ -204,6 +215,20 @@ async def judge(
         if number % 25 == 0 or number == len(generated):
             print(f"judged {number}/{len(generated)}", file=sys.stderr)
 
+    control, control_file = [], None
+    if settings.control is not None:
+        by_id = {q["id"]: q for q in generated}
+        data = settings.control.read_bytes()
+        control_file = {"path": str(settings.control), "sha256": hashlib.sha256(data).hexdigest()}
+        for line in map(json.loads, data.decode().splitlines()):
+            q = by_id[line["id"]]
+            if sha256(q["answer"]) != line["answer_sha256"]:
+                raise ValueError(f"control {line['id']}: the generation run's answer is not the one the control names")
+            with tracer.span("rag.judge_control", attributes={"id": line["id"]}) as root:
+                asked = await _ask(client, request, tracer, root, q["question"], line["fact"], q["answer"])
+            control.append({**{key: line[key] for key in ("id", "fact_from", "fact_index")}, **asked})
+        print(f"judged {len(control)} control pairs", file=sys.stderr)
+
     record = {
         "schema_version": SCHEMA_VERSION,
         "command": COMMAND,
@@ -217,6 +242,7 @@ async def judge(
                 "questions": generation["workload"]["questions"],
             },
             "facts": facts_file,
+            "control": control_file,
             "prompt": {"template_sha256": TEMPLATE_SHA256, "template": TEMPLATE, "sees": "question, fact, answer"},
             "request": request.parameters(),
             "concurrency": 1,
@@ -232,9 +258,11 @@ async def judge(
                     "no_answer": "the generation request failed",
                 },
                 "variants": "judged against their original's English facts",
+                "control": "an answer paired with a fact of a question in another corpus; the right verdict "
+                           "is not_stated by construction",
             },
         },
-        "results": {"questions": results},
+        "results": {"questions": results, "control": control},
     }
     run_id, run_dir = new_run_dir(runs_dir, tracer)
     record = {"run_id": run_id, **record}
@@ -360,67 +388,190 @@ def kappa(pairs: list[tuple[str, str]]) -> float | None:
     return None if expected == 1 else (observed - expected) / (1 - expected)
 
 
+def summary(pairs: list[tuple[str, str]], classes: tuple[str, ...]) -> dict[str, Any]:
+    """Agreement, kappa, and per class precision (of the judge's verdicts of
+    that class, how many the labels share) and recall (of the labels of that
+    class, how many the judge finds), as (hits, out of)."""
+    return {
+        "n": len(pairs),
+        "agree": sum(1 for a, b in pairs if a == b),
+        "kappa": kappa(pairs),
+        "precision": {c: (sum(1 for a, b in pairs if a == b == c), sum(1 for _, b in pairs if b == c)) for c in classes},
+        "recall": {c: (sum(1 for a, b in pairs if a == b == c), sum(1 for a, _ in pairs if a == c)) for c in classes},
+    }
+
+
+BINARY = ("stated", "not_stated")
+
+
+def binary(verdict: str) -> str:
+    """Stated or not: what decides correct against wrong. Malformed stays malformed."""
+    return verdict if verdict in ("stated", MALFORMED) else "not_stated"
+
+
+def label_outcomes(record: dict[str, Any], labels: list[dict[str, Any]]) -> dict[str, str]:
+    """Each judged answer's outcome as the labels decide it: code-decided
+    outcomes (abstained, no_answer) as they are, the rest from the labelled
+    facts when every fact is labelled."""
+    labelled: dict[str, dict[int, str]] = {}
+    for line in labels:
+        labelled.setdefault(line["id"], {})[line["fact_index"]] = line["label"]
+    found = {}
+    for q in record["results"]["questions"]:
+        if q["outcome"] in ("abstained", "no_answer"):
+            found[q["id"]] = q["outcome"]
+        elif q["id"] in labelled and len(labelled[q["id"]]) == len(q["facts"]):
+            found[q["id"]] = outcome({"error": None, "answer": "x"}, [labelled[q["id"]][i] for i in range(len(q["facts"]))])[0]
+    return found
+
+
 def calibration(record: dict[str, Any], labels: list[dict[str, Any]]) -> dict[str, Any]:
-    """The judge's verdicts against the labels, on the labelled pairs it was asked about."""
+    """The judge against the labels, only on the pairs it was asked; the
+    "always STATED" judge on the same pairs as the baseline."""
     by_id = {q["id"]: q for q in record["results"]["questions"]}
-    pairs, by_language, skipped = [], {}, Counter()
+    pairs, languages, decided, missing = [], [], 0, 0
     for line in labels:
         q = by_id.get(line["id"])
         if q is None:
-            skipped["not in the judge run"] += 1
+            missing += 1
             continue
         if q["answer_sha256"] != line["answer_sha256"]:
             raise ValueError(f"{line['id']}: the judged answer is not the labelled answer (SHA-256 differs)")
         if q["outcome"] in ("abstained", "no_answer"):
-            skipped[f"{q['outcome']} (decided without the judge)"] += 1
+            decided += 1
             continue
         fact = q["facts"][line["fact_index"]]
-        judged = fact["verdict"] if fact["verdict"] is not None else MALFORMED
-        pairs.append((line["label"], judged))
-        by_language.setdefault(line["language"], []).append((line["label"], judged))
-    classes = [*VERDICTS, MALFORMED]
-    confusion = {label: Counter(j for l, j in pairs if l == label) for label in VERDICTS}
-    answers = {}
-    for line in labels:
-        answers.setdefault(line["id"], {})[line["fact_index"]] = line["label"]
-    answer_pairs = []
-    for qid, labelled in answers.items():
-        q = by_id.get(qid)
-        if q is None or q["outcome"] in ("abstained", "no_answer") or len(labelled) != len(q["facts"]):
-            continue
-        expected = outcome({"error": None, "answer": "x"}, [labelled[i] for i in range(len(q["facts"]))])[0]
-        answer_pairs.append((expected, q["outcome"]))
+        pairs.append((line["label"], fact["verdict"] if fact["verdict"] is not None else MALFORMED))
+        languages.append(line["language"])
+    by_labels = label_outcomes(record, labels)
+    answers = [(by_labels[q["id"]], q["outcome"]) for q in record["results"]["questions"]
+               if q["id"] in by_labels and q["outcome"] not in ("abstained", "no_answer")]
     return {
-        "n": len(pairs),
-        "agreement": sum(1 for a, b in pairs if a == b) / len(pairs) if pairs else None,
-        "kappa": kappa(pairs),
+        "decided_by_code": decided,
+        "not_in_run": missing,
         "malformed": sum(1 for _, b in pairs if b == MALFORMED),
-        "per_class": {c: (sum(1 for a, b in pairs if a == c and b == c), sum(1 for a, _ in pairs if a == c))
-                      for c in VERDICTS},
-        "per_language": {lang: (sum(1 for a, b in items if a == b), len(items))
-                         for lang, items in sorted(by_language.items())},
-        "confusion": {label: [confusion[label][c] for c in classes] for label in VERDICTS},
-        "classes": classes,
-        "answers": (sum(1 for a, b in answer_pairs if a == b), len(answer_pairs)),
-        "skipped": dict(skipped),
+        "three": summary(pairs, VERDICTS),
+        "three_baseline": summary([(a, "stated") for a, _ in pairs], VERDICTS),
+        "binary": summary([(binary(a), binary(b)) for a, b in pairs], BINARY),
+        "binary_baseline": summary([(binary(a), "stated") for a, _ in pairs], BINARY),
+        "answers": summary(answers, ("correct", "wrong")),
+        "answers_baseline": summary([(a, "correct") for a, _ in answers], ("correct", "wrong")),
+        "per_language": {
+            lang: summary([p for p, l in zip(pairs, languages) if l == lang], VERDICTS)
+            for lang in sorted(set(languages))
+        },
+        "confusion": {
+            label: [sum(1 for a, b in pairs if a == label and b == c) for c in (*VERDICTS, MALFORMED)]
+            for label in VERDICTS
+        },
     }
 
 
+def _frac(hits: int, n: int) -> str:
+    return f"{hits}/{n} = {hits / n:.3f}" if n else "-"
+
+
+def _kappa(value: float | None) -> str:
+    return "-" if value is None else f"{value:.3f}"
+
+
 def calibration_report(found: dict[str, Any]) -> list[str]:
-    if not found["n"]:
+    three, base = found["three"], found["three_baseline"]
+    if not three["n"]:
         return ["-- calibration: no labelled pair was judged"]
+    rows = [["measure", "judge", "always STATED"]]
+    rows.append(["three verdicts: agreement", _frac(three["agree"], three["n"]), _frac(base["agree"], base["n"])])
+    rows.append(["three verdicts: kappa", _kappa(three["kappa"]), _kappa(base["kappa"])])
+    for c in VERDICTS:
+        rows.append([f"{c}: precision", _frac(*three["precision"][c]), _frac(*base["precision"][c])])
+        rows.append([f"{c}: recall", _frac(*three["recall"][c]), _frac(*base["recall"][c])])
+    bi, bbase = found["binary"], found["binary_baseline"]
+    rows.append(["stated or not: agreement", _frac(bi["agree"], bi["n"]), _frac(bbase["agree"], bbase["n"])])
+    rows.append(["stated or not: kappa", _kappa(bi["kappa"]), _kappa(bbase["kappa"])])
+    for c in BINARY:
+        rows.append([f"{c} (binary): precision", _frac(*bi["precision"][c]), _frac(*bbase["precision"][c])])
+        rows.append([f"{c} (binary): recall", _frac(*bi["recall"][c]), _frac(*bbase["recall"][c])])
+    ans, abase = found["answers"], found["answers_baseline"]
+    rows.append(["answer outcome: agreement", _frac(ans["agree"], ans["n"]), _frac(abase["agree"], abase["n"])])
+    rows.append(["answer outcome: kappa", _kappa(ans["kappa"]), _kappa(abase["kappa"])])
+    for c in ("correct", "wrong"):
+        rows.append([f"{c} answers: precision", _frac(*ans["precision"][c]), _frac(*abase["precision"][c])])
+        rows.append([f"{c} answers: recall", _frac(*ans["recall"][c]), _frac(*abase["recall"][c])])
     lines = [
-        f"-- calibration against the labels: {found['n']} labelled pairs the judge was asked about"
-        + (f" (skipped: {found['skipped']})" if found["skipped"] else ""),
-        f"agreement {found['agreement']:.3f}  kappa {found['kappa']:.3f}  malformed {found['malformed']}  "
-        f"answer outcome agreement {found['answers'][0]}/{found['answers'][1]}",
-        "per class (judge agrees / labelled): " + "  ".join(
-            f"{c} {a}/{n}" for c, (a, n) in found["per_class"].items()),
-        "per language: " + "  ".join(f"{lang} {a}/{n}" for lang, (a, n) in found["per_language"].items()),
+        f"-- calibration: {three['n']} labelled pairs the judge was asked; {found['decided_by_code']} labelled pairs "
+        f"decided by code (pure abstentions, failed answers) are left out; {found['not_in_run']} labels are not in "
+        f"this run; malformed replies {found['malformed']} (counted as disagreements)",
+        *table(rows),
+        "per language (three verdicts): " + "  ".join(
+            f"{lang} {_frac(s['agree'], s['n'])} kappa {_kappa(s['kappa'])}" for lang, s in found["per_language"].items()),
         "confusion (rows: label; columns: judge)",
-        *table([["label", *found["classes"]], *([label, *map(str, row)] for label, row in found["confusion"].items())]),
+        *table([["label", *VERDICTS, MALFORMED],
+                *([label, *map(str, row)] for label, row in found["confusion"].items())]),
     ]
     return lines
+
+
+def control_report(record: dict[str, Any]) -> list[str]:
+    control = record["results"].get("control") or []
+    if not control:
+        return ["-- control: none in this run"]
+    counts = Counter(c["verdict"] if c["verdict"] is not None else MALFORMED for c in control)
+    wrong = counts["stated"] + counts["contradicted"]
+    return [
+        f"-- control: {len(control)} mismatched pairs (answer with another corpus's fact; right verdict not_stated): "
+        + "  ".join(f"{c} {counts[c]}" for c in (*VERDICTS, MALFORMED))
+        + f"; said STATED or CONTRADICTED on {_frac(wrong, len(control))}"
+    ]
+
+
+def reference_report(record: dict[str, Any], labels: list[dict[str, Any]]) -> list[str]:
+    """The outcome-by-retrieval table with the labels' outcomes in place of the
+    judge's, and how many answers the two put in the same cell."""
+    by_labels = label_outcomes(record, labels)
+    results = record["results"]["questions"]
+    if len(by_labels) < len(results):
+        return [f"-- reference: the labels decide {len(by_labels)} of {len(results)} answers; no reference table"]
+    reference = [{**q, "outcome": by_labels[q["id"]], "wrong": None} for q in results]
+    same = sum(1 for q in results if q["outcome"] == by_labels[q["id"]])
+    disagree = [q["id"] for q in results if q["outcome"] != by_labels[q["id"]]]
+    return [
+        "-- reference: the same table with the labels deciding each answer",
+        *table(attribution_rows(reference)),
+        f"answers in the same cell as the judge's: {same}/{len(results)}; differ: {' '.join(disagree) or 'none'}",
+    ]
+
+
+CONTROL_NAME = "judge-control.jsonl"
+CONTROL_KEYS = ("id", "fact_from", "fact_index", "fact", "generation_run", "answer_sha256", "expected")
+
+
+def check_control(control: list[dict[str, Any]], facts: dict[str, list[str]], entries: list[dict[str, Any]]) -> list[str]:
+    """Problems in the control pairs: each pairs a bank question's answer with
+    a fact of an English original in another corpus, expected not_stated."""
+    by_id = {entry["id"]: entry for entry in entries}
+    problems, seen = [], set()
+    for number, line in enumerate(control, start=1):
+        where = f"control line {number}"
+        if not isinstance(line, dict) or set(line) != set(CONTROL_KEYS):
+            problems.append(f"{where}: keys must be exactly {list(CONTROL_KEYS)}")
+            continue
+        entry, source = by_id.get(line["id"]), by_id.get(line["fact_from"])
+        if entry is None or source is None:
+            problems.append(f"{where}: {line['id']} or {line['fact_from']} is not in the bank")
+            continue
+        if source.get("variant_of"):
+            problems.append(f"{where}: fact_from {line['fact_from']} is a variant; name its original")
+        elif not 0 <= line["fact_index"] < len(facts.get(line["fact_from"], [])) or \
+                facts[line["fact_from"]][line["fact_index"]] != line["fact"]:
+            problems.append(f"{where}: the fact is not {line['fact_from']}'s fact {line['fact_index']}")
+        if entry["corpus"] == source["corpus"]:
+            problems.append(f"{where}: {line['id']} and {line['fact_from']} are in the same corpus")
+        if line["expected"] != "not_stated":
+            problems.append(f"{where}: expected must be not_stated")
+        if line["id"] in seen:
+            problems.append(f"{where}: {line['id']} has two control pairs")
+        seen.add(line["id"])
+    return problems
 
 
 def repeat_report(record: dict[str, Any], other: dict[str, Any]) -> list[str]:
@@ -441,9 +592,16 @@ def print_report(runs_dir: Path, run_id: str, labels_path: Path | None, against:
     for line in attribution_report(record):
         print(line)
     if labels_path is not None:
+        labels = read_labels(labels_path)
         print()
-        for line in calibration_report(calibration(record, read_labels(labels_path))):
+        for line in calibration_report(calibration(record, labels)):
             print(line)
+        print()
+        for line in reference_report(record, labels):
+            print(line)
+    print()
+    for line in control_report(record):
+        print(line)
     if against:
         print()
         for line in repeat_report(record, read_judge_run(runs_dir, against)):

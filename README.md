@@ -1170,7 +1170,11 @@ REASON: 一句話
 
 `eval-answers --judge <judge_run>` 在每題下印出 judge 的結果與每個事實的判斷及理由，`--outcome` 只列出某種結果，可與 `--hit`、`--corpus`、`--language` 組合，列出交叉表任一格的題目（judge 執行必須是同一次生成執行的）。
 
-標註集 `questions/judge-labels.jsonl`（納入版控）是評分 judge 的參考：從一次生成執行（`20261202T162432361Z-acede8`，關閉 prefix caching，可重現）分層抽出 60 個回答，含全部 18 題檢索未命中與全部放棄回答的題目，其餘依語料與語言抽樣（固定亂數種子），共 77 個 (回答, 事實)。每一對由兩位互不知道對方結果、也看不到任何 judge 判斷的標註者獨立標註（看到問題、事實、回答與事實的出處引文），兩位在 76 對一致（Cohen's kappa 0.964），不一致的 1 對由第三位判定。每行記錄題目、事實、回答全文與其 SHA-256、標註與理由、兩位標註者的標註，以及 `resolution`（`agreed` 或 `third_pass`）。
+標註集 `questions/judge-labels.jsonl`（納入版控）是評分 judge 的參考，涵蓋一次生成執行（`20261202T162432361Z-acede8`，關閉 prefix caching，可重現）的全部 150 個回答、190 個 (回答, 事實)。每一對由兩位互不知道對方結果、也看不到任何 judge 判斷的標註者獨立標註（看到問題、事實、回答與事實的出處引文），不一致時由第三位判定。分兩批標註：先是分層抽出的 60 個回答（全部 18 題檢索未命中與全部放棄回答的題目，其餘依語料與語言以固定亂數種子抽樣），77 對中兩位一致 76 對（Cohen's kappa 0.964）；再是其餘 90 個回答，113 對中一致 112 對（kappa 0.913）。每批的兩位標註者不同，欄位 `labellers` 的 `A`、`B` 是該行的第一與第二位。合計 190 對中一致 188 對（kappa 0.951）；標註為 `stated` 168、`not_stated` 12、`contradicted` 10。每行記錄題目、事實、回答全文與其 SHA-256、標註與理由、兩位標註者的標註，以及 `resolution`（`agreed` 或 `third_pass`）。
+
+標註高度不平衡，所以一致率本身不足以評分 judge：一個永遠回答 `STATED` 的 judge 在 judge 被問到的對上也有很高的一致率。`eval-judge-report --labels` 因此只計 judge 被問到的對（由程式判斷的只有放棄句子的回答另計並說明數目），並把每個數字與「永遠 STATED」的基準並列：三種判斷的一致率與 kappa、每一類的 precision（judge 判為這一類的對中，標註也是這一類的比例）與 recall（標註為這一類的對中，judge 也判為這一類的比例）、把 `not_stated` 與 `contradicted` 合併為「沒有說出」的二元判斷（這決定回答是否正確）的同樣數字，以及回答結果（`correct` 或 `wrong`）的一致率、precision 與 recall。標註涵蓋 judge 執行的全部回答時，另印出以標註決定每個回答的交叉表作為參考，以及 judge 與標註把同一題放在同一格的題數與不同的題目。
+
+對照組 `questions/judge-control.jsonl`（納入版控，與標註分開）有 40 對刻意錯配的 (回答, 事實)：同一次生成執行中每份語料 10 個不是放棄句子的回答，各配上另一份語料的一個關鍵事實，所以正確的判斷必然是 `NOT_STATED`。`eval-judge --control questions/judge-control.jsonl` 另外判斷這 40 對，結果記在 run record 的 `results.control`，報告印出 judge 在對照組上判為 `STATED` 或 `CONTRADICTED` 的比例。`rag questions check` 也驗證對照組：欄位齊全、兩題都在題庫中且在不同語料、事實取自英文原題且文字相同、預期判斷是 `not_stated`、每個回答只出現一次。
 
 #### 量測結果
 

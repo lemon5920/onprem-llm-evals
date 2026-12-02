@@ -111,19 +111,60 @@ def judge_record(entries):
     return {"run_id": "j", "results": {"questions": questions}}
 
 
-def test_calibration_scores_judged_pairs_and_skips_abstentions():
+def test_calibration_scores_only_asked_pairs_against_an_always_stated_baseline():
     record = judge_record([("a", "x", ["stated", None]), ("b", ABSTAIN, [])])
     labels = [label("a", 0, "x", "stated"), label("a", 1, "x", "contradicted"), label("b", 0, ABSTAIN, "not_stated")]
 
     found = judge.calibration(record, labels)
 
-    assert found["n"] == 2 and found["malformed"] == 1
-    assert found["agreement"] == 0.5
-    assert found["per_class"]["stated"] == (1, 1) and found["per_class"]["contradicted"] == (0, 1)
+    assert found["decided_by_code"] == 1 and found["malformed"] == 1
+    three = found["three"]
+    assert (three["n"], three["agree"]) == (2, 1)
+    assert three["recall"]["stated"] == (1, 1) and three["recall"]["contradicted"] == (0, 1)
+    assert three["precision"]["stated"] == (1, 1) and three["precision"]["contradicted"] == (0, 0)
     assert found["confusion"]["contradicted"] == [0, 0, 0, 1]
-    assert found["skipped"] == {"abstained (decided without the judge)": 1}
-    # The labels make "a" wrong; the judge left it unjudged.
-    assert found["answers"] == (0, 1)
+    # Stated or not: the malformed reply still disagrees with "not stated".
+    assert (found["binary"]["agree"], found["binary"]["n"]) == (1, 2)
+    # Always STATED agrees on the stated pair only, and finds no not_stated fact.
+    assert found["three_baseline"]["agree"] == 1
+    assert found["binary_baseline"]["recall"]["not_stated"] == (0, 1)
+    # The labels make "a" wrong; the judge left it unjudged; always STATED calls it correct.
+    assert (found["answers"]["agree"], found["answers"]["n"]) == (0, 1)
+    assert found["answers_baseline"]["agree"] == 0
+
+
+def test_binary_merges_contradicted_into_not_stated():
+    assert [judge.binary(v) for v in ("stated", "not_stated", "contradicted", judge.MALFORMED)] == \
+        ["stated", "not_stated", "not_stated", judge.MALFORMED]
+
+
+def test_the_reference_table_needs_every_answer_decided_by_the_labels():
+    record = judge_record([("a", "x", ["stated", "stated"]), ("b", ABSTAIN, [])])
+    for q in record["results"]["questions"]:
+        q.update(corpus="c", language="en", gold_in_passages={"direct": True}, abstention_appended=False)
+
+    partial = judge.reference_report(record, [label("a", 0, "x", "stated")])
+    full = judge.reference_report(record, [label("a", 0, "x", "stated"), label("a", 1, "x", "not_stated")])
+
+    assert "decide 1 of 2 answers" in partial[0]
+    assert full[-1] == "answers in the same cell as the judge's: 1/2; differ: a"
+
+
+def test_control_pairs_must_cross_corpora_and_expect_not_stated():
+    entries = [{"id": "a", "corpus": "x", "language": "en"}, {"id": "b", "corpus": "y", "language": "en"},
+               {"id": "c", "corpus": "x", "language": "en"}]
+    facts = {"a": ["Fact a0."], "b": ["Fact b0."], "c": ["Fact c0."]}
+    good = {"id": "a", "fact_from": "b", "fact_index": 0, "fact": "Fact b0.", "generation_run": "g",
+            "answer_sha256": "0" * 64, "expected": "not_stated"}
+
+    assert judge.check_control([good], facts, entries) == []
+    problems = "\n".join(judge.check_control([
+        {**good, "fact_from": "c", "fact": "Fact c0."},
+        {**good, "id": "b", "fact_from": "a", "fact": "wrong text"},
+        {**good, "id": "c", "expected": "stated"},
+    ], facts, entries))
+    for expected in ("same corpus", "is not a's fact 0", "expected must be not_stated"):
+        assert expected in problems
 
 
 def test_calibration_refuses_a_judge_run_of_other_answers():
@@ -189,8 +230,12 @@ def test_eval_judge_asks_one_question_per_fact_and_records_outcomes(tmp_path, ca
         "Fact c.": "VERDICT: STATED\nREASON: never asked",
     })
 
+    control = tmp_path / "control.jsonl"
+    control.write_text(json.dumps({
+        "id": "a", "fact_from": "c-abstain", "fact_index": 0, "fact": "Fact c.", "generation_run": gen,
+        "answer_sha256": judge.sha256("Answer a [1]."), "expected": "not_stated"}) + "\n")
     code = cli.main(["eval-judge", gen, "--model", JUDGE_MODEL, "--facts", str(facts), "--runs-dir", str(runs),
-                     "--server-manifest", str(tmp_path / "none.json")],
+                     "--control", str(control), "--server-manifest", str(tmp_path / "none.json")],
                     transport=httpx.MockTransport(server.handle))
 
     assert code == 0
@@ -202,7 +247,9 @@ def test_eval_judge_asks_one_question_per_fact_and_records_outcomes(tmp_path, ca
     assert by_id["b"]["facts"][0]["malformed"] and by_id["b"]["facts"][0]["raw"] == "Sure! VERDICT: STATED"
     assert by_id["b-zh"]["facts"][0]["fact"] == "Fact b0."  # the original's English fact
     assert by_id["c-abstain"]["outcome"] == "abstained" and by_id["c-abstain"]["facts"] == []
-    assert len(server.bodies) == 4  # a0, a1, b0, b-zh0; never the pure abstention
+    assert len(server.bodies) == 5  # a0, a1, b0, b-zh0, the control pair; never the pure abstention
+    (paired,) = record["results"]["control"]
+    assert paired["fact_from"] == "c-abstain" and paired["verdict"] == "stated"
     assert all(body["temperature"] == 0.0 for body in server.bodies)
     assert all("passage" not in body["messages"][-1]["content"].lower() for body in server.bodies)
     assert record["workload"]["prompt"]["template_sha256"] == judge.TEMPLATE_SHA256
@@ -213,7 +260,9 @@ def test_eval_judge_asks_one_question_per_fact_and_records_outcomes(tmp_path, ca
 
     code = cli.main(["eval-judge-report", run_dir.name, "--runs-dir", str(runs), "--against", run_dir.name])
     assert code == 0
-    assert "verdicts 4/4 identical" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "verdicts 4/4 identical" in out
+    assert "said STATED or CONTRADICTED on 1/1" in out
 
 
 def test_eval_judge_refuses_a_model_the_server_does_not_serve(tmp_path, capsys):
