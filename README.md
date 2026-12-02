@@ -1509,6 +1509,8 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 `tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
 
+`tests/test_rag_judge.py` 檢查 judge 回覆的嚴格解析（只有剛好兩行的格式通過）、由各事實的判斷推得回答結果（含只有放棄句子、生成失敗與 `malformed`）、Cohen's kappa、標註集的每一類錯誤、以標註評分時略過程式判斷的放棄回答並拒絕回答不同的 judge 執行，並以假的 judge server 跑過 `eval-judge`：每個事實問一次、不問只有放棄句子的回答、繁體中文題用原題的英文事實、`malformed` 的原始回覆照樣記錄、以及 `--against` 比較同一次執行時判斷全部相同。
+
 `tests/test_torch_memory_fraction.py` 以假的 `torch` 套件在子行程中檢查 `scripts/torch-memory-fraction/sitecustomize.py`：設定 `TORCH_CUDA_MEMORY_FRACTION` 時，份額在 CUDA 初始化時才設定，而不是在匯入時；沒設定時不匯入 Torch；值不在 0 到 1 之間或無法匯入 Torch 時行程結束，不會在沒有上限的情況下啟動。`tests/test_run_record.py` 另檢查 `infinity-cuda` 的 manifest 記錄 backend `cuda` 與這個變數。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
