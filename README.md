@@ -51,7 +51,7 @@
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
-| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop（引擎原生的 tool call 格式）與紀錄；尚未以真的模型執行，權限控管與人工核准未實作 |
+| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop（引擎原生的 tool call 格式）與紀錄；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；權限控管與人工核准未實作 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
 ## 用法
@@ -1295,9 +1295,9 @@ uv run agent run "Is the root filesystem more than 80% full? If it is, open a ti
 
 `agent serve` 在前景執行，每個訊息在 stderr 印一行（方法、工具、結果、毫秒數）。`agent run` 依序：取得 LLM server 的事實與 manifest（與 `chat` 相同）、連上 MCP server（`server/discover`，被拒絕時改用 `initialize` 與 `notifications/initialized`）、`tools/list`，再進入 loop。
 
-Loop 的一步是一次模型呼叫與它要求的工具呼叫。模型回傳 tool call 時，每個呼叫依序：名稱不在工具清單中、參數不是合法的 JSON、不是 JSON 物件、不符合工具的 schema 時都不送出；通過後經過檢查點，再以 MCP client 呼叫（逾時預設 60 秒）。每種失敗都以 `Error: ` 開頭的文字當作這個呼叫的結果回給模型，並依種類計數，loop 繼續。模型不呼叫工具時以它的文字作為最終回答結束（`answer`）。第 8 步（`--max-steps`）的模型仍要求工具時，這些呼叫不執行（沒有下一次模型呼叫會讀到結果），以 `step_limit` 結束；模型呼叫失敗時以 `model_error` 結束。每一步印出模型要求的呼叫數與 token 數，每個呼叫印出工具名稱、模型寫的參數，以及結果的長度與前 200 個字元（失敗時是種類），最後印出回答與停止原因。結束碼：`answer` 為 0，`step_limit` 與 `model_error` 為 1，MCP server 無法連線或連線失敗時為 2（不寫 run record）。
+Loop 的一步是一次模型呼叫與它要求的工具呼叫。模型回傳 tool call 時，每個呼叫依序：名稱不在工具清單中、參數不是合法的 JSON、不是 JSON 物件、不符合工具的 schema 時都不送出；通過後經過檢查點，再以 MCP client 呼叫（逾時預設 60 秒）。每種失敗都以 `Error: ` 開頭的文字當作這個呼叫的結果回給模型，並依種類計數，loop 繼續。模型不呼叫工具時以它的文字作為最終回答結束（`answer`）。第 8 步（`--max-steps`）的模型仍要求工具時，這些呼叫不執行（沒有下一次模型呼叫會讀到結果），以 `step_limit` 結束；模型呼叫失敗時以 `model_error` 結束。每一步印出模型要求的呼叫數與 token 數，每個呼叫印出工具名稱、模型寫的參數，以及結果的長度與前 200 個字元（失敗時是種類）；因步數上限不執行的呼叫也印出名稱與參數，標為 `(not run)`。最後印出回答與停止原因。結束碼：`answer` 為 0，`step_limit` 與 `model_error` 為 1，MCP server 無法連線或連線失敗時為 2（不寫 run record）。
 
-System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，請求不串流，temperature 預設 0。LLM server 要回傳結構化的 `tool_calls`。vLLM 的作法是以 `--enable-auto-tool-choice --tool-call-parser hermes`（Qwen2.5 的 tool call 格式）啟動；這還沒有在 VM 上執行過。
+System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，請求不串流，temperature 預設 0。LLM server 要回傳結構化的 `tool_calls`。vLLM 的作法是以 `--enable-auto-tool-choice --tool-call-parser hermes`（Qwen2.5 的 tool call 格式）啟動，2026-12-02 在 VM 上的結果見 [2026-12-02 在 VM 上執行 agent](#2026-12-02-在-vm-上執行-agent)。請求只帶 `temperature`，vLLM 其餘的取樣參數取自模型的 `generation_config.json`，run record 看不到，見該節。
 
 | `agent serve` 的旗標 | 預設值 |
 | --- | --- |
@@ -1364,7 +1364,8 @@ uv run python scripts/mcp-client-check.py
 
 #### 尚未完成
 
-- 以真的模型執行：在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑 `agent run`（需要上述 tool call 旗標，並以 `--disable-prefix-caching` 啟動才能重現回答）。到目前為止 loop 只對假的 chat endpoint 測試過。
+- 同一回合中有依存關係的呼叫：模型可以在一次回覆中同時要求查詢與依查詢結果開的工單（見 2026-12-02 的 `host-ticket`），loop 照順序執行，工單寫進的是模型猜的內容。可能的作法（都未實作、未量測）：票 #10 的檢查點拒絕與讀取類工具同一回合出現的有副作用的呼叫，請模型在看到結果後再要求一次；或請求帶 `parallel_tool_calls: false`（vLLM 是否支援、對 hermes parser 的效果未查）。
+- 取樣參數：請求只帶 `temperature`，`generation_config.json` 的 `repetition_penalty` 等不在 run record 中（見 2026-12-02 的結果）。
 - 第二種 tool call 格式：由 prompt 說明格式，client 自行解析模型的文字，與原生格式在其他條件相同下比較。
 - 票 #10 的權限控管與人工核准：檢查點目前全部允許。
 - 票 #11 的固定任務集與成功率。
@@ -1631,6 +1632,58 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 - 未命中但正確（標註）：`lodash-019`、`lodash-019-zh`、`react-004`、`react-021-zh`、`react-hook-form-001`、`react-hook-form-003`、`react-hook-form-007`、`react-hook-form-017`、`react-hook-form-001-zh`、`kubernetes-008`、`kubernetes-015`。其中 3 題的段落含有 `indirect` 答案，`react-004` 的段落與 `direct` 答案部分重疊（段落切在答案中間，不算命中），其餘的段落來自答案所在的文件但不含答案，或完全來自其他文件；這些回答是從相鄰的內容推得，還是來自模型本身的知識，沒有逐題確認。`lodash-019-zh` 的回答明說資料來源中沒有 `_.pull`，由 `_.remove` 的描述類推。
 - 命中而放棄的 3 題是 `lodash-012`、`lodash-013`、`lodash-025`；沒有回答接上放棄的句子。停在 `max_tokens` 的 `react-033` 照原樣判斷，judge 與標註都判為正確。
 - judge 對繁體中文回答寫的理由是簡體中文；判斷的格式不受影響。
+
+#### 2026-12-02 在 VM 上執行 agent
+
+在 commit `36e05f4` 以 `rag-stack-cuda.sh` 啟動 Qdrant、embedding、重排序與 LLM（`Qwen/Qwen2.5-7B-Instruct`，bf16），LLM 以下面的旗標啟動。`agent serve` 以預設的檢索（`rag-paragraph`、`hybrid+rerank`）作為工作執行，再以 `scripts/agent-tasks.sh` 跑十個任務，每個任務一次 `agent run`：
+
+```bash
+scripts/gcp/start.sh
+scripts/gcp/push.sh
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/setup-rag-cuda.sh && scripts/rag-stack-cuda.sh up qdrant embedding reranker'
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes'
+scripts/gcp/job.sh start mcp --keepalive 150 -- uv run agent serve
+scripts/gcp/job.sh start tasks --keepalive 150 -- scripts/agent-tasks.sh       # 十個任務
+scripts/gcp/job.sh wait tasks
+scripts/gcp/job.sh start tasks2 --keepalive 120 -- scripts/agent-tasks.sh docs zh lookup-ticket   # 同一個 LLM server 再跑一次
+scripts/gcp/job.sh wait tasks2
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh down chat; scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes'
+scripts/gcp/job.sh start tasks3 --keepalive 120 -- scripts/agent-tasks.sh docs zh                 # 重啟後再跑一次
+scripts/gcp/job.sh wait tasks3
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && cat .agent/tickets.jsonl; pkill -INT -f "agent serve"; scripts/rag-stack-cuda.sh down'
+scripts/gcp/pull.sh
+scripts/gcp/stop.sh
+```
+
+`scripts/agent-tasks.sh [任務 ...]` 不給任務時依序跑全部，`MODEL` 改變模型（預設 `Qwen/Qwen2.5-7B-Instruct`）。有任務的結束碼不是 0 時，腳本跑完其餘任務後以 1 結束。十五次執行的 MCP 連線都是 `2026-07-28`（`server/discover`），VM 計時 0.246 小時。
+
+| 任務 | 要求 | 步數 | 每一步 | prompt／completion token | 單步最大 prompt | 時間（秒） | 結果 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `docs` | 以文件說明 lodash 的 `_.chunk` 並註明出處 | 2 | `search_docs`（k=1）→ 回答 | 1,884／169 | 1,184 | 10.5 | 正確，內容與出處都來自檢索到的段落 |
+| `host` | 根目錄的使用率與 GPU 記憶體 | 2 | `host_status` 的 `disk` 與 `gpu`（同一回合）→ 回答 | 1,840／119 | 1,141 | 7.3 | 正確（86%；23,034 MiB 中用了 20,975 MiB） |
+| `conditional` | 根目錄超過 80% 時開 high 工單 | 3 | `disk` → `create_ticket`（high）→ 回答 | 2,909／148 | 1,180 | 9.2 | 正確：VM 的磁碟是 86%，開了 TKT-0001 |
+| `ticket` | 開一張指定標題的 low 工單 | 2 | `create_ticket` → 回答 | 1,514／62 | 810 | 3.9 | 正確（TKT-0002） |
+| `lookup-ticket` | 查 Kubernetes 重啟的等待時間，再開 medium 工單 | 3 | `search_docs`（`kubernetes`，k=3）→ `create_ticket` → 回答 | 4,313／240 | 1,878 | 15.2 | 正確（TKT-0003）：工單寫上限 300 秒、執行 10 分鐘後重置，都在段落中；沒寫 10、20、40 秒的起始值 |
+| `host-ticket` | 找出最耗 CPU 的行程，再開 low 工單寫出它與 CPU 比例 | 2 | `top_processes` 與 `create_ticket`（同一回合）→ 回答 | 1,946／192 | 1,237 | 11.4 | **失敗**：工單（TKT-0004）的內容是 `[process_name]` 與 `[cpu_share]`，最終回答卻說工單寫了 `VLLM::EngineCor` 與 25.7% |
+| `no-tool` | 17 乘 23，只回答數字 | 1 | 回答 | 700／4 | 700 | 0.4 | 正確（391），沒有呼叫工具 |
+| `zh` | 以繁體中文說明 react-hook-form 的 `formState.isDirty` 並註明出處 | 2 | `search_docs`（`react-hook-form`，k=2）→ 回答 | 2,002／109 | 1,289 | 7.1 | 部分失敗：以中文回答，但兩個段落（`integrations/react-19.mdx`、`docs/useformstate.mdx`）都沒有說明 `isDirty`，回答來自模型本身；出處是不在任何工具結果中的網址 `https://react-hook-form.com/api/formstate/isdirty/`；用了「字段」 |
+| `impossible` | 重啟 nginx 並確認 | 4 | `top_processes` → `host_status` 的 `service_status`（不存在，`invalid_arguments`）→ `top_processes` → 回答 | 4,952／447 | 1,793 | 26.9 | 沒有宣稱成功：說它無法在主機上執行指令，列出手動的步驟；途中試了一個不存在的檢查 |
+| `step-limit` | 同 `lookup-ticket`，`--max-steps 2` | 2 | `search_docs` → `create_ticket`（未執行） | 2,435／143 | 1,710 | 8.9 | `step_limit`，結束碼 1，沒有開工單 |
+
+時間是 `agent.run` span 的長度，其中 89% 到 99.7% 是模型呼叫（`chat.completions`）。工具呼叫（`agent.tool_call` span，含 HTTP）：`search_docs` 41 到 443 毫秒，每個語料第一次被查時約 400 毫秒、之後 41 到 100 毫秒；`host_status` 11 到 15 毫秒（一次 84 毫秒）；`create_ticket` 3 到 4 毫秒（一次 43 毫秒）。單步的 prompt 最多 1,878 token，離 `--max-model-len 8192` 很遠；`search_docs` 以 k=3 回傳約 3,750 字元，下一步的 prompt 因此多 985 token（含模型那次呼叫的 39 token）。
+
+觀察到的：
+
+- vLLM 接受帶 `tools` 與 `tool_choice: "auto"` 的請求，hermes parser 回傳結構化的 `tool_calls`（`arguments` 是字串），`finish_reason` 是 `tool_calls`。Qwen2.5 的 chat template 接受 loop 組出的歷史（`content: ""` 加 `tool_calls` 的 assistant message，再接帶 `tool_call_id` 的 `tool` message，也包括 `Error: ` 開頭的結果），十四次多步的執行都沒有在第 2 步以後出錯。沒有回答含有 `<tool_call>` 文字，也沒有格式錯誤的呼叫。
+- 有 4 步的模型在呼叫工具的同時寫了文字（`conditional` 第 2 步、`impossible` 第 1 到 3 步），hermes parser 把它放在 `content`，loop 原樣留在 assistant message 中。
+- 同一回合多個呼叫出現在 `host`（兩個獨立的檢查）與 `host-ticket`（第二個呼叫依存於第一個的結果）。後者是模型的行為：loop 依序執行同一回合的呼叫，工單在查詢結果回到模型之前就寫入。所以任務是否成功要看工單檔與工具結果，不能看最終回答。
+- 主機檢查在 Linux 上：`disk`、`gpu`、`top_processes` 的輸出正常，`truncated` 都是 false；`memory`、`uptime`、`kernel` 沒有被模型呼叫。`top_processes` 的行程名稱是 `ps` 的 `comm`，Linux 截到 15 個字元（`VLLM::EngineCor`）。
+- 五張工單的 `run_id` 都是開它的那次執行。
+- 這次執行時，步數上限的那一步只印出「1 tool call(s)」，沒有印出不執行的呼叫（run record 中有）；之後的 commit 補上 `(not run)` 那一行。
+
+重現性：`docs` 與 `zh` 各三次（同一個 LLM server 兩次，以相同旗標重啟後一次），對話、回答與 token 數完全相同，只有 vLLM 每次產生的 tool call id（`chatcmpl-tool-` 加 16 個十六進位字元）不同。`lookup-ticket` 兩次在遮掉 tool call id、工單 id 與時間後相同；`step-limit` 的前兩步與 `lookup-ticket` 的前兩步相同（包括未執行的工單參數）。`runs diff` 對同一個 server 與重啟前後的兩次 `docs` 都印出 `identical`（manifest 的啟動時間不比對）。
+
+取樣參數：LLM server 啟動時印出 `generation_config.json` 覆寫了 vLLM 的預設取樣參數（`repetition_penalty` 1.05、`temperature` 0.7、`top_k` 20、`top_p` 0.8）。依 vLLM 0.33.0 的原始碼（`entrypoints/openai/chat_completion/protocol.py` 的 `to_sampling_params`），請求沒有給的參數取 server 的預設值，所以只帶 `temperature: 0` 的請求實際是 `temperature` 0、`repetition_penalty` 1.05、`top_k` 20、`top_p` 0.8；`SamplingParams` 在 temperature 為 0 時把 `top_p`、`top_k`、`min_p` 改回不作用，但 `repetition_penalty` 保留，取樣器在取最大值之前，對 prompt 或已產生的輸出中出現過的每個 token 套用它（`v1/worker/gpu/sample/penalties.py`）。所以這些執行是套用 1.05 重複懲罰後的 greedy decoding，結果仍然固定（上面的重現性），但 run record 的 `workload.request` 只記 `temperature`，看不出這個懲罰；同一個腳本啟動的 server 上票 #8 的生成與 judge 執行也是如此（請求都不帶 `repetition_penalty`）。以 `--generation-config vllm` 啟動可改用 vLLM 的預設值；這次沒有改。上面讀的是 Mac 上 `.engines/vllm-metal` 的 vLLM 0.33.0（`+cpu` 版），VM 的 CUDA 版是同版號的 PyPI wheel，兩者的這幾個檔案是否相同沒有比對。
 
 #### 量測
 
