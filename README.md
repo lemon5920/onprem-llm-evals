@@ -1183,7 +1183,7 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 | 其餘 | 46 | 0.2% | 0.3% |
 | 總計 | 28327 | 100% | 100% |
 
-這張表要小心讀。兩次執行的程式、題目與回答都相同，每題的總時間卻差一倍：這次平均 28.3 秒，較早一次（`20261202T053748357Z-86c0f6`）14.7 秒。兩次都在記憶體不足下執行：三個模型伺服器約佔 14 GB，執行後量到 Docker Desktop 的 VM（Qdrant 在其中）約 17 GB。swap 總量約 15 GB。較早一次的 swap 從 11.2 GB 增加到 15.5 GB；這次在 10.2 到 14.3 GB 之間，開始與結束都約 14 GB，沒有再增加，但可用記憶體在 5% 與 80% 之間來回。decode 兩次差不多（2.7 與 2.8 秒）。變慢的是每個階段的開頭：embedding 從 0.5 秒變成 5.7 秒，prefill 從 6.3 秒變成 12.5 秒。推論是每個伺服器的權重在其他伺服器執行時被換出，下次使用時要先換入，這沒有量測證實。所以這些毫秒數不是各階段在這台機器上的延遲，連佔比也隨記憶體狀況改變（embedding 3.4% 對 20.1%）。可以確定的只有：生成（prefill + decode）與重排序加起來佔每題時間的大部分，兩次都超過 75%；檢索本身（Qdrant、BM25、合併）不到 1%。
+這張表要小心讀；沒有記憶體壓力的耗時見「GCP G2」的「2026-12-02 在 VM 上的生成評測」，那是新的參考執行。兩次執行的程式、題目與回答都相同，每題的總時間卻差一倍：這次平均 28.3 秒，較早一次（`20261202T053748357Z-86c0f6`）14.7 秒。兩次都在記憶體不足下執行：三個模型伺服器約佔 14 GB，執行後量到 Docker Desktop 的 VM（Qdrant 在其中）約 17 GB。swap 總量約 15 GB。較早一次的 swap 從 11.2 GB 增加到 15.5 GB；這次在 10.2 到 14.3 GB 之間，開始與結束都約 14 GB，沒有再增加，但可用記憶體在 5% 與 80% 之間來回。decode 兩次差不多（2.7 與 2.8 秒）。變慢的是每個階段的開頭：embedding 從 0.5 秒變成 5.7 秒，prefill 從 6.3 秒變成 12.5 秒。推論是每個伺服器的權重在其他伺服器執行時被換出，下次使用時要先換入，這沒有量測證實。所以這些毫秒數不是各階段在這台機器上的延遲，連佔比也隨記憶體狀況改變（embedding 3.4% 對 20.1%）。可以確定的只有：生成（prefill + decode）與重排序加起來佔每題時間的大部分，兩次都超過 75%；檢索本身（Qdrant、BM25、合併）不到 1%。
 
 確定性（temperature 0，三次執行，程式、題庫、索引與模型都相同；每次的前 5 個段落與分數完全相同，也與票 7 的檢索執行 `20261202T003802081Z-9f007e` 相同）：
 
@@ -1294,7 +1294,7 @@ Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA �
 | 重排序 | `serve-reranker-cuda.sh`（Infinity 0.0.80） | `BAAI/bge-reranker-v2-m3`，revision 與 `serve-reranker.sh` 相同，float16，batch 32 | 8002 | Torch 的 `set_per_process_memory_fraction(0.10)` |
 | Qdrant | `qdrant.sh`（VM 的映像檔沒有 Docker，所以是固定 SHA-256 的 1.20.2 執行檔） | | 6333 | |
 
-份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載靜態連結的 `qdrant-x86_64-unknown-linux-musl.tar.gz`（glibc 版需要 glibc 2.38，Ubuntu 22.04 只有 2.35），比對 GitHub 列出的 SHA-256（`7c3e956b…`）後解到 `.engines/qdrant-v1.20.2-musl/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
+2026-12-02 在 L4（23,034 MiB）上量到的 `nvidia-smi` 每個行程的用量：LLM 16,176 到 17,396 MiB（權重 14.29 GiB，KV 快取 0.6 或 1.12 GiB，見下面的生成評測），embedding 1,612 到 1,756 MiB，重排序 2,450 到 2,460 MiB；四個一起時最多 21,631 MiB。份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載靜態連結的 `qdrant-x86_64-unknown-linux-musl.tar.gz`（glibc 版需要 glibc 2.38，Ubuntu 22.04 只有 2.35），比對 GitHub 列出的 SHA-256（`7c3e956b…`）後解到 `.engines/qdrant-v1.20.2-musl/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
 
 `setup-rag-cuda.sh` 在 VM 上安裝缺少的部分，不假設 VM 上已有任何東西（例如重建 VM 之後）：沒有 `g++` 時以 `apt-get` 安裝與 `gcc` 同版的 `g++`、`uv sync`、引擎環境無法匯入 vLLM 或 Infinity 時執行 `install-vllm-cuda.sh` 或 `install-infinity-cuda.sh`，最後確認 Docker 可用（直接或經 `sudo`）並印出版本與 GPU。
 
@@ -1303,7 +1303,7 @@ scripts/gcp/start.sh        # 或第一次的 scripts/gcp/create.sh
 scripts/gcp/push.sh
 scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/setup-rag-cuda.sh'
 scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh up'
-scripts/gcp/job.sh start gen --keepalive 180 -- uv run rag eval-generation --no-rerank-cache
+scripts/gcp/job.sh start gen --keepalive 180 -- uv run rag eval-generation --model Qwen/Qwen2.5-7B-Instruct --no-rerank-cache
 scripts/gcp/job.sh wait gen
 scripts/gcp/pull.sh
 scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh down'
@@ -1321,6 +1321,88 @@ scripts/rag-stack-cuda.sh down               # 全部停止
 ```
 
 `up` 跳過已經回應的伺服器，其餘以 `nohup setsid` 在背景啟動，記錄寫到 `.server/logs/<伺服器>.log`，行程編號寫到 `.server/<伺服器>.pid`，每 5 秒檢查一次 `/v1/models`（Qdrant 是 `/readyz`），最多等 1200 秒（第一次啟動要下載 15 GB 的權重；可用 `READY_TIMEOUT_S` 改變）；伺服器在回應前結束時印出記錄的最後 30 行。`down` 依反序停止：三個模型伺服器只停這個腳本啟動的（依 `.server/<伺服器>.pid`），對整個行程群組送 `SIGINT`，60 秒內沒結束再送 `SIGTERM`、`SIGKILL`；Qdrant 以 `qdrant.sh stop` 停止，保留資料。
+
+#### 2026-12-02 在 VM 上重現檢索
+
+VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-stack-cuda.sh up` 啟動四個伺服器（Qdrant 是 1.20.2 執行檔，build commit `23065a0b` 與 Mac 的 Docker 映像檔相同）。之後以與 Mac 相同的指令 `rag fetch`、建立四個索引（`rag index`、`--chunker paragraph`、`--chunker heading`、`--chunker heading --min-chunk-size 200`），以 `rag eval-retrieval --depth 200 --no-rerank-cache` 跑票 7 的 20 種組合，用 `rag eval-agree` 與 Mac 的最終執行逐個排名比較。
+
+- 四個索引的 16 個 `documents/*.jsonl` 與 Mac 的逐位元組相同（SHA-256），chunk 數也相同（21,555、20,296、28,705、24,334）。`rag questions check` 對四個索引都是 0 個問題（題庫與關鍵事實），`rag chunk-stats` 的重新切塊都與 Qdrant 中的範圍相同、沒有 `gap`，`rag verify-search` 都是 16 個搜尋中 16 個與暴力搜尋的 top-10 相同。
+- 建立索引時 embedding 的時間：L4 上每個索引 93 到 125 秒，Mac（M1 Pro）上 993 到 1,177 秒（兩邊的 `index.json`）。
+
+逐個排名的一致性（每種範圍 150 個排名，題庫的每一題一個）：
+
+| 索引 | 策略 | 前 5 名順序相同（`corpus` / `all`） | 前 10 名內容相同（`corpus` / `all`） | 嚴格名次相同（`corpus` / `all`） | 分數差的絕對值 最大 / p99（`corpus`） | 第一階段分數差 最大 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `rag-baseline` | `dense` | 141 / 134 | 143 / 138 | 148 / 148 | 0.00232 / 0.000505 | - |
+| `rag-baseline` | `bm25` | 150 / 150 | 150 / 150 | 150 / 150 | 0 / 0 | - |
+| `rag-baseline` | `hybrid` | 142 / 142 | 144 / 139 | 144 / 146 | 0.00386 / 0.000213 | - |
+| `rag-baseline` | `dense+rerank` | 145 / 141 | 147 / 142 | 148 / 148 | 0.0386 / 0.00854 | 0.00232 |
+| `rag-baseline` | `hybrid+rerank` | 146 / 145 | 144 / 145 | 147 / 148 | 0.0386 / 0.0083 | 0.00386 |
+| `rag-paragraph` | `dense` | 137 / 124 | 142 / 133 | 143 / 141 | 0.00257 / 0.00045 | - |
+| `rag-paragraph` | `bm25` | 150 / 150 | 150 / 150 | 150 / 150 | 0 / 0 | - |
+| `rag-paragraph` | `hybrid` | 139 / 133 | 148 / 137 | 144 / 140 | 0.00551 / 0.000219 | - |
+| `rag-paragraph` | `dense+rerank` | 144 / 132 | 137 / 124 | 145 / 143 | 0.0352 / 0.00781 | 0.00257 |
+| `rag-paragraph` | `hybrid+rerank` | 145 / 140 | 147 / 141 | 147 / 145 | 0.0371 / 0.00781 | 0.00551 |
+| `rag-heading` | `dense` | 135 / 129 | 148 / 134 | 145 / 144 | 0.00255 / 0.000455 | - |
+| `rag-heading` | `bm25` | 150 / 150 | 150 / 150 | 150 / 150 | 0 / 0 | - |
+| `rag-heading` | `hybrid` | 144 / 140 | 143 / 139 | 146 / 143 | 0.000642 / 0.000222 | - |
+| `rag-heading` | `dense+rerank` | 145 / 134 | 147 / 129 | 145 / 145 | 0.0352 / 0.00781 | 0.00255 |
+| `rag-heading` | `hybrid+rerank` | 146 / 142 | 146 / 139 | 146 / 144 | 0.0669 / 0.00879 | 0.000642 |
+| `rag-heading-min200` | `dense` | 139 / 135 | 147 / 137 | 144 / 143 | 0.00257 / 0.000475 | - |
+| `rag-heading-min200` | `bm25` | 150 / 150 | 150 / 150 | 150 / 150 | 0 / 0 | - |
+| `rag-heading-min200` | `hybrid` | 141 / 141 | 146 / 138 | 145 / 144 | 0.000651 / 0.000207 | - |
+| `rag-heading-min200` | `dense+rerank` | 143 / 139 | 147 / 135 | 146 / 146 | 0.0352 / 0.00781 | 0.00257 |
+| `rag-heading-min200` | `hybrid+rerank` | 147 / 145 | 145 / 141 | 147 / 144 | 0.0352 / 0.00879 | 0.000651 |
+
+- BM25 沒有模型，四個索引上與 Mac 完全相同：排名與分數都一樣。
+- `dense` 的 cosine 分數最多差 0.0026，是 bge-m3 在 Mac（vLLM-Metal、MLX、float16）與 L4（vLLM、CUDA、float16）上算出的向量不同；兩個分數很接近的段落因此可能交換名次，所以前 5 名順序相同的排名是 124 到 141 個。重排序的分數（logit）最多差 0.067，p99 不到 0.009。
+- 指標：Mac 的 20 次執行重算的數字與上面「2026-12-02 的檢索策略比較」的表相同；VM 的每一格與 Mac 相差最多一題（英文原題 120 題中的 1 題，0.008），k=5 時每種組合最多 1 題只有一邊命中。
+- 票 7 的結論在 VM 上都成立。重排序在四個索引上都提高命中（`rag-baseline` 的 `dense` 對 `dense+rerank`：`corpus` 範圍 k=5 是 5 比 16，p = 0.027；`all` 範圍 3 比 17，p = 0.003，與 Mac 相同）；`rag-paragraph` 的 `hybrid+rerank` 對 `rag-baseline` 的 `dense` 在 5,000 字元內是 3 比 20 與 4 比 22（Mac 4 比 23），p ≤ 0.001；BM25 單獨使用時比 `dense` 差（`heading` 上 24 比 10，p = 0.024，與 Mac 相同）。只有兩處細節差一題：`heading-min200` 的 `dense` 對 `dense+rerank` 在 `corpus` 範圍是 5 比 12（p = 0.143，Mac 5 比 13，p = 0.096），以及 `rag-paragraph` 的 `dense+rerank` 在 VM 上的 recall@5 是 0.900，比 `hybrid+rerank` 的 0.892 多一題，所以 `hybrid+rerank` 在 VM 上不再是 recall@5 並列最高，MRR 仍是最高。
+
+#### 2026-12-02 在 VM 上的生成評測
+
+以預設 pipeline 在 VM 上回答整個題庫（`rag eval-generation --model Qwen/Qwen2.5-7B-Instruct --no-rerank-cache`，client 也在 VM 上）。這是生成評測新的參考執行：`20261202T143425134Z-9196c6`，LLM 是 bf16 的 `Qwen/Qwen2.5-7B-Instruct`（vLLM 0.33.0），其餘設定與 Mac 相同。執行期間 GPU 記憶體最多用到 20,967 MiB（共 23,034 MiB），GPU 使用率平均 94%；主機沒有 swap，`vmstat` 每 30 秒一次、182 次取樣中 swap 進出都是 0，可用記憶體約 22 GB。
+
+階段耗時（每題，150 題）：
+
+| 階段 | 平均 ms | 中位數 ms | p90 ms | 佔比 |
+| --- | --- | --- | --- | --- |
+| embedding | 17.7 | 17.0 | 19.0 | 0.3% |
+| Qdrant 搜尋 | 64.8 | 59.0 | 73.2 | 0.9% |
+| BM25 | 9.9 | 2.3 | 26.1 | 0.1% |
+| 重排序（50 對） | 363.8 | 324.9 | 483.4 | 5.3% |
+| prefill | 355.5 | 344.9 | 444.9 | 5.1% |
+| decode | 6,048.9 | 4,486.4 | 11,362.9 | 87.4% |
+| 其餘 | 59.2 | - | - | 0.9% |
+| 總計 | 6,919.6 | 5,308.9 | 12,369.1 | 100% |
+
+沒有記憶體壓力時，每題的時間幾乎都在 decode：bf16 的 7B 模型在 L4 上每秒約 17 個 token，平均每題輸出 108 個 token。檢索（embedding、Qdrant、BM25）合計不到 100 ms，重排序與 prefill 各約 0.35 秒。Mac 上的耗時表（見「生成評測」的量測結果）受記憶體不足影響，不能與這張表比較毫秒數。
+
+確定性檢查與檢索命中，VM 的五次執行與 Mac 的執行並列（Mac 與 VM 的權重不同：MLX 4-bit 對 bf16，所以只比較總數，不逐題比較回答）：
+
+| 執行 | `answered` | 停在 `max_tokens` | `abstained` | `citations_in_range` | `cites_direct_gold` | `chinese` | `no_simplified` | 5 個段落含 `direct` 答案 | 命中但放棄 | 未命中仍回答 | 平均輸出 token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Mac（MLX 4-bit） (`b2abc2`) | 150/150 | 0 | 10 | 150 | 104 | 30/30 | 23/30 | 131 | 3 | 12 | 88.4 |
+| VM 參考執行 (`9196c6`) | 149/150 | 1 | 6 | 150 | 105 | 30/30 | 21/30 | 132 | 3 | 15 | 108.5 |
+| VM 同一個 server 第二次 (`e912e5`) | 149/150 | 1 | 6 | 150 | 105 | 30/30 | 21/30 | 132 | 3 | 15 | 108.4 |
+| VM 關閉 prefix caching 第一次 (`912050`) | 149/150 | 1 | 6 | 150 | 104 | 30/30 | 21/30 | 132 | 3 | 15 | 107.2 |
+| VM 關閉 prefix caching 第二次 (`c1e05f`) | 149/150 | 1 | 6 | 150 | 104 | 30/30 | 21/30 | 132 | 3 | 15 | 107.2 |
+| VM 重新啟動的預設 server (`d4c47d`) | 149/150 | 1 | 6 | 150 | 107 | 30/30 | 21/30 | 132 | 3 | 15 | 111.2 |
+
+- 5 個段落與 Mac 的執行在 144 題順序相同、147 題內容相同；命中情況只有 `react-007` 不同（Mac 沒命中，VM 命中）。
+- 每次執行都有 1 題停在 512 個 token（`react-033`）；Mac 沒有。VM 的回答平均較長（約 108 對 88 個 token），放棄回答較少（6 對 10）。
+- 繁體中文題用了簡體字的題數 VM 是 9 題，Mac 7 題；命中卻放棄的都是 3 題。
+
+確定性（temperature 0，同一份程式、題庫、索引與模型；每一對的 5 個段落與 prompt token 數都相同）：
+
+| 比較 | 逐字相同的回答 |
+| --- | --- |
+| 關閉 prefix caching，同一個 server 的兩次執行 | 150/150 |
+| 開啟 prefix caching（預設），同一個 server 的兩次執行 | 135/150 |
+| 開啟 prefix caching，兩個分別啟動的 server（參考執行對重新啟動的 server） | 110/150 |
+| 關閉對開啟 prefix caching | 73 到 80/150 |
+
+關閉 prefix caching 時兩次執行逐字相同；開啟時同一個 server 上的兩次執行就有 15 題不同，而每一對送出的 prompt 都相同。所以在這套環境中，回答在兩次執行之間不同的原因是 prefix caching：命中快取的 KV 區塊與重新計算的結果在數值上略有不同（推論，沒有讀 vLLM 的實作確認）。開啟時 server 記錄的 prefix cache 命中率累計約 7%，因為 KV 快取只有 11,312 到 20,928 個 token，裝不下上一次執行的 150 個 prompt，命中的主要是相同的 system message。所以要逐題比較兩次執行的回答時，LLM server 要以 `rag-stack-cuda.sh up chat -- --disable-prefix-caching` 啟動。兩個預設 server 的 KV 快取大小不同（第一次在 GPU 上只有 LLM 時啟動是 11,312 個 token，其他兩個伺服器已載入後重新啟動是 20,928 個 token，份額都是 0.75），這沒有解釋；不同大小的快取淘汰的區塊不同，可能是兩個預設 server 之間只有 110 題相同的原因之一。關閉 prefix caching 時，兩次分別啟動的 server 之間是否逐字相同沒有驗證。
 
 #### 量測
 
