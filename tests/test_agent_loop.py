@@ -169,6 +169,8 @@ def test_the_step_limit_stops_the_loop_and_leaves_the_last_calls_unrun(tmp_path,
     out = capsys.readouterr().out
     assert code == 1 and len(chat.requests) == 3 and len(host.calls) == 2
     assert "stop: step limit of 3 reached with 1 tool call(s) not run" in out
+    # The printed steps name the calls that were not run, as they name the ones that were.
+    assert 'step 3: 1 tool call(s)' in out and '  -> host_status {"check": "uptime"} (not run)' in out
     assert "stop: step_limit after 3 step(s); tool calls 2, errors 0" in out
     results = record["results"]
     assert (results["stop_reason"], results["answer"]) == ("step_limit", None)

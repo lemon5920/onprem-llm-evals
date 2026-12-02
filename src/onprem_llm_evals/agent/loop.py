@@ -242,6 +242,8 @@ class Agent:
                 record["tool_calls"] = [
                     {"id": c.id, "name": c.name, "arguments": c.arguments, "outcome": "not_run"} for c in calls
                 ]
+                for c in calls:
+                    self.emit(f"  -> {c.name} {c.arguments} (not run)")
                 self.emit(f"stop: step limit of {self.settings.max_steps} reached with {len(calls)} tool call(s) not run")
                 outcome.stop_reason = "step_limit"
                 return outcome
