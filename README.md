@@ -1139,7 +1139,7 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 #### 判斷答案是否正確（LLM judge）
 
 ```bash
-uv run rag eval-judge <generation_run> --model Qwen/Qwen2.5-32B-Instruct-AWQ
+uv run rag eval-judge <generation_run> --model Qwen/Qwen2.5-14B-Instruct-AWQ --control questions/judge-control.jsonl
 uv run rag eval-judge-report <judge_run> --labels questions/judge-labels.jsonl
 uv run rag eval-judge-report <judge_run> --against <另一次 judge_run>
 uv run rag eval-answers <generation_run> --judge <judge_run> --outcome wrong --hit yes
@@ -1208,7 +1208,7 @@ REASON: 一句話
 - 沒有回答因 `max_tokens` 被截斷（150 題都是 `stop`，輸出最多 417 個 token）。
 - 命中卻放棄的 3 題：`lodash-013`、`react-hook-form-009`、`react-hook-form-026`。其中 `react-hook-form-009` 先正確回答再接上放棄的句子；`kubernetes-008`（未命中）在放棄的句子前列出引用編號。`abstained` 只看是否含有那句話，所以這兩題都算放棄。
 - 7 題繁體中文題用了簡體字：`lodash-006-zh`、`lodash-030-zh`、`react-006-zh`、`react-011-zh`、`react-hook-form-010-zh`、`react-hook-form-015-zh`、`react-hook-form-022-zh`。多半是一句中途轉成簡體，或把「資料來源」寫成簡體。字表只看字形，以繁體字寫的大陸用語（數據、組件、用戶、字段）沒有算進去，所以 23/30 是上限，不是「用台灣的繁體中文回答」的題數。
-- `cites_direct_gold` 不是正確性：沒有引用的回答（`lodash-015`、`lodash-020`）與引用了相鄰段落的正確回答都不通過。正確與否要等 LLM judge。
+- `cites_direct_gold` 不是正確性：沒有引用的回答（`lodash-015`、`lodash-020`）與引用了相鄰段落的正確回答都不通過。回答是否正確見「GCP G2」的「2026-12-02 在 VM 上評選 judge 與歸因」（VM 上的生成執行）。
 
 階段耗時（每題平均；佔比是各列總和除以總時間總和）：
 
@@ -1442,7 +1442,60 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 | 開啟 prefix caching，兩個分別啟動的 server（參考執行對重新啟動的 server） | 110/150 |
 | 關閉對開啟 prefix caching | 73 到 80/150 |
 
-關閉 prefix caching 時兩次執行逐字相同；開啟時同一個 server 上的兩次執行就有 15 題不同，而每一對送出的 prompt 都相同。所以在這套環境中，回答在兩次執行之間不同的原因是 prefix caching：命中快取的 KV 區塊與重新計算的結果在數值上略有不同（推論，沒有讀 vLLM 的實作確認）。開啟時 server 記錄的 prefix cache 命中率累計約 7%，因為 KV 快取只有 11,312 到 20,928 個 token，裝不下上一次執行的 150 個 prompt，命中的主要是相同的 system message。所以要逐題比較兩次執行的回答時，LLM server 要以 `rag-stack-cuda.sh up chat -- --disable-prefix-caching` 啟動。兩個預設 server 的 KV 快取大小不同（第一次在 GPU 上只有 LLM 時啟動是 11,312 個 token，其他兩個伺服器已載入後重新啟動是 20,928 個 token，份額都是 0.75），這沒有解釋；不同大小的快取淘汰的區塊不同，可能是兩個預設 server 之間只有 110 題相同的原因之一。關閉 prefix caching 時，兩次分別啟動的 server 之間是否逐字相同沒有驗證。
+關閉 prefix caching 時兩次執行逐字相同；開啟時同一個 server 上的兩次執行就有 15 題不同，而每一對送出的 prompt 都相同。所以在這套環境中，回答在兩次執行之間不同的原因是 prefix caching：命中快取的 KV 區塊與重新計算的結果在數值上略有不同（推論，沒有讀 vLLM 的實作確認）。開啟時 server 記錄的 prefix cache 命中率累計約 7%，因為 KV 快取只有 11,312 到 20,928 個 token，裝不下上一次執行的 150 個 prompt，命中的主要是相同的 system message。所以要逐題比較兩次執行的回答時，LLM server 要以 `rag-stack-cuda.sh up chat -- --disable-prefix-caching` 啟動。兩個預設 server 的 KV 快取大小不同（第一次在 GPU 上只有 LLM 時啟動是 11,312 個 token，其他兩個伺服器已載入後重新啟動是 20,928 個 token，份額都是 0.75），這沒有解釋；不同大小的快取淘汰的區塊不同，可能是兩個預設 server 之間只有 110 題相同的原因之一。關閉 prefix caching 時，VM 重新開機後另外啟動的 server 執行（`20261202T162432361Z-acede8`）與上表兩次關閉 prefix caching 的執行 150/150 逐字相同。
+
+#### 2026-12-02 在 VM 上評選 judge 與歸因
+
+判斷的對象是 `20261202T162432361Z-acede8`（關閉 prefix caching 的生成執行，150 個回答，其中 6 個只有放棄句子，由程式判斷，judge 實際被問 182 對）。每個候選以 `scripts/serve-vllm-cuda.sh --max-model-len 4096 -- --gpu-memory-utilization 0.92 --disable-prefix-caching` 單獨啟動（GPU 上沒有其他伺服器），以 `eval-judge --control questions/judge-control.jsonl` 判斷兩次。
+
+| 候選 | 權重佔 GPU | KV 快取 | 第一次啟動（下載與載入） | 每次判斷 | `malformed` | 兩次的判斷 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Qwen/Qwen2.5-7B-Instruct`（bf16） | 14.29 GiB | 81,456 token | 185 秒（權重已在磁碟上） | 2.35 秒 | 0/182（對照組 2/40） | 182/182 相同 |
+| `Qwen/Qwen2.5-32B-Instruct-AWQ` | 18.14 GiB | 無法配置 | 約 315 秒後失敗 | - | - | - |
+| `Qwen/Qwen2.5-14B-Instruct-AWQ` | 9.38 GiB | 47,120 token | 190 秒 | 1.57 秒 | 0/182 | 182/182 相同 |
+| `ibm-granite/granite-3.3-8b-instruct`（bf16） | 15.27 GiB | 26,480 token | 約 205 秒 | 2.90 秒 | 0/182 | 182/182 相同 |
+
+32B 的權重載入後，在 `--gpu-memory-utilization 0.92` 下沒有剩餘的記憶體給 KV 快取，server 啟動失敗（`No available memory for the cache blocks`），所以改用 14B。granite 第一次啟動時 VM 的磁碟（100 GB）已滿，下載失敗；從 Hugging Face 快取刪掉無法使用的 32B 權重（19 GB）後再啟動，表中是第二次的時間（從工作開始到 server 就緒，由時間戳推得）。每個 server 的 GPU 記憶體最多約 19.8 到 20.8 GB，主要由 `--gpu-memory-utilization` 決定，不能用來比較模型大小；權重的大小見上表。兩次判斷的原始回覆也逐字相同，回答結果 150/150 相同。
+
+以標註集評分（182 對；「永遠 STATED」是永遠回答 `STATED` 的基準）：
+
+| 量測 | 7B | 14B AWQ | granite 8B | 永遠 STATED |
+| --- | --- | --- | --- | --- |
+| 三種判斷的一致率 | 0.841 | 0.907 | 0.890 | 0.923 |
+| 三種判斷的 kappa | 0.329 | 0.420 | 0.316 | 0 |
+| 說出與否（二元）的一致率 | 0.863 | 0.940 | 0.929 | 0.923 |
+| 說出與否的 kappa | 0.404 | 0.612 | 0.542 | 0 |
+| `not_stated`（二元）precision | 11/33 | 10/17 | 9/17 | - |
+| `not_stated`（二元）recall | 11/14 | 10/14 | 9/14 | 0/14 |
+| `contradicted` recall | 5/10 | 1/10 | 0/10 | 0/10 |
+| 回答結果的一致率（144 題） | 0.861 | 0.938 | 0.917 | 0.910 |
+| 回答結果的 kappa | 0.431 | 0.632 | 0.526 | 0 |
+| `wrong` 的 precision | 10/27 | 9/14 | 8/15 | - |
+| `wrong` 的 recall | 10/13 | 9/13 | 8/13 | 0/13 |
+| 繁體中文題的一致率與 kappa（37 對） | 0.838、0.439 | 0.919、0.592 | 0.838、0.392 | - |
+| 對照組判為 `STATED` 或 `CONTRADICTED` | 13/40 | 0/40 | 12/40 | 40/40 |
+
+三種判斷的一致率三個候選都低於永遠回答 `STATED` 的基準，所以不能單獨看它。選用 `Qwen/Qwen2.5-14B-Instruct-AWQ`：它是唯一在二元判斷與回答結果上都高於基準的候選，kappa 最高，對照組沒有誤判，也最快。它的限制：幾乎不判 `CONTRADICTED`（標註為 `contradicted` 的 10 對中 6 對判為 `NOT_STATED`、3 對判為 `STATED`），所以 `wrong` 的兩種原因（`contradicted` 與 `incomplete`）不能以它區分，只有回答是否正確可用。繁體中文題以英文事實判斷，一致率與 kappa 不低於英文題（0.919 對 0.903，kappa 0.592 對 0.360），但只有 37 對。7B 與 granite 在對照組上有約三成判為說出或矛盾，表示它們會把不相關的回答判為說出了事實。
+
+以 14B AWQ（`20261202T200838521Z-bd63f2`）判斷的結果與檢索的交叉表，與以標註決定的參考並列（「命中」是 5 個段落含有 `direct` 答案）：
+
+| 語料 | 語言 | 題數 | 命中且正確 | 命中但錯 | 未命中且錯 | 未命中但正確 | 命中而放棄 | 未命中而放棄 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| lodash | en | 35 | 28 | 2 | 0 | 1 | 3 | 1 |
+| lodash | zh-TW | 10 | 9 | 0 | 0 | 1 | 0 | 0 |
+| react | en | 35 | 30 | 4 | 0 | 1 | 0 | 0 |
+| react | zh-TW | 10 | 6 | 1 | 2 | 1 | 0 | 0 |
+| react-hook-form | en | 35 | 25 | 3 | 1 | 4 | 0 | 2 |
+| react-hook-form | zh-TW | 10 | 8 | 0 | 0 | 2 | 0 | 0 |
+| kubernetes | en | 15 | 12 | 1 | 0 | 2 | 0 | 0 |
+| 全部（judge） | | 150 | 118 | 11 | 3 | 12 | 3 | 3 |
+| 全部（標註） | | 150 | 120 | 9 | 4 | 11 | 3 | 3 |
+
+- 沒有正確回答的題目，judge 判為 20 題、標註 19 題。檢索未命中的（未命中且錯或放棄）judge 6 題、標註 7 題；命中卻沒有正確回答的（生成的問題）judge 14 題、標註 12 題。兩種判斷都是生成的失敗多於檢索。
+- judge 與標註把 141 題放在同一格。不同的 9 題：`lodash-003`、`react-015`、`react-hook-form-013` 標註為錯、judge 判為正確；`lodash-018`、`react-002`、`react-013`、`react-002-zh`、`react-hook-form-026` 標註為正確、judge 判為錯；`react-hook-form-017-zh`（未命中）標註為錯、judge 判為正確。
+- 未命中但正確（標註）：`lodash-019`、`lodash-019-zh`、`react-004`、`react-021-zh`、`react-hook-form-001`、`react-hook-form-003`、`react-hook-form-007`、`react-hook-form-017`、`react-hook-form-001-zh`、`kubernetes-008`、`kubernetes-015`。其中 3 題的段落含有 `indirect` 答案，`react-004` 的段落與 `direct` 答案部分重疊（段落切在答案中間，不算命中），其餘的段落來自答案所在的文件但不含答案，或完全來自其他文件；這些回答是從相鄰的內容推得，還是來自模型本身的知識，沒有逐題確認。`lodash-019-zh` 的回答明說資料來源中沒有 `_.pull`，由 `_.remove` 的描述類推。
+- 命中而放棄的 3 題是 `lodash-012`、`lodash-013`、`lodash-025`；沒有回答接上放棄的句子。停在 `max_tokens` 的 `react-033` 照原樣判斷，judge 與標註都判為正確。
+- judge 對繁體中文回答寫的理由是簡體中文；判斷的格式不受影響。
 
 #### 量測
 
