@@ -1226,7 +1226,7 @@ export GCP_ACCOUNT=<account-email>
 #### 腳本
 
 ```bash
-scripts/gcp/create.sh     # 建立並啟動；已存在時什麼都不做
+scripts/gcp/create.sh     # 建立並啟動，並設定 120 分鐘後自動關機；已存在時什麼都不做
 scripts/gcp/push.sh       # 把 HEAD 送到 VM 的 ~/onprem-llm-evals，並安裝 uv
 scripts/gcp/ssh.sh        # 互動式 SSH
 scripts/gcp/ssh.sh -- nvidia-smi
@@ -1244,7 +1244,7 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
 
 `pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`，embedding 與重排序伺服器的 manifest 存成 `.server/gcp-embedding-manifest.json` 與 `.server/gcp-reranker-manifest.json`。每份 run record 已含它用到的伺服器的 manifest；`eval-misses`、`eval-answers` 等離線指令讀段落文字時讀本機的 `.rag/`，`pull.sh` 不寫入 `.rag/`。
 
-`keepalive.sh 分鐘` 在 VM 上執行 `sudo shutdown -h +分鐘`，取代之前排定的關機，印出 systemd 排定的時間（UTC）。這是防止忘記停機的保險，不依賴本機或任何人還在：時間到時 VM 從系統內關機，執行個體變成 `TERMINATED`，下一次 `start.sh` 或 `stop.sh` 會補記這次停機。`start.sh` 啟動後一律設定 120 分鐘，設定失敗時結束碼為 1（VM 仍在執行）。關機前 5 分鐘起 systemd 拒絕新的 SSH 登入。
+`keepalive.sh 分鐘` 在 VM 上執行 `sudo shutdown -h +分鐘`，取代之前排定的關機，印出 systemd 排定的時間（UTC）。這是防止忘記停機的保險，不依賴本機或任何人還在：時間到時 VM 從系統內關機，執行個體變成 `TERMINATED`，下一次 `start.sh` 或 `stop.sh` 會補記這次停機。`create.sh` 建立成功後與 `start.sh` 啟動後一律設定 120 分鐘，設定失敗時結束碼為 1（VM 仍在執行）。關機前 5 分鐘起 systemd 拒絕新的 SSH 登入。
 
 `job.sh start` 在 VM 的 `~/onprem-llm-evals` 以 `nohup` 執行指令（`uv` 在 `PATH` 上），輸出寫到 `.server/jobs/<名稱>.log`，結束時把結束碼寫到 `.server/jobs/<名稱>.exit`；開始前先以 `--keepalive`（預設 120）重設自動關機，所以比這更久的工作要給更長的時間。同名的工作還在執行時拒絕再啟動。`job.sh wait` 每 60 秒經 SSH 查一次，結束時印出記錄的最後 40 行；VM 連續 5 次沒有回應時（例如已自動關機）結束碼為 3。
 
@@ -1292,10 +1292,12 @@ Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA �
 
 份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。
 
+`setup-rag-cuda.sh` 在 VM 上安裝缺少的部分，不假設 VM 上已有任何東西（例如重建 VM 之後）：沒有 `g++` 時以 `apt-get` 安裝與 `gcc` 同版的 `g++`、`uv sync`、引擎環境無法匯入 vLLM 或 Infinity 時執行 `install-vllm-cuda.sh` 或 `install-infinity-cuda.sh`，最後確認 Docker 可用（直接或經 `sudo`）並印出版本與 GPU。
+
 ```bash
-scripts/gcp/start.sh
+scripts/gcp/start.sh        # 或第一次的 scripts/gcp/create.sh
 scripts/gcp/push.sh
-scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/install-infinity-cuda.sh'   # 一次即可
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/setup-rag-cuda.sh'
 scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh up'
 scripts/gcp/job.sh start gen --keepalive 180 -- uv run rag eval-generation --no-rerank-cache
 scripts/gcp/job.sh wait gen

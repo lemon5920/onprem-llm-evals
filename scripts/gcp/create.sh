@@ -8,6 +8,8 @@
 # service account and no API scopes, and stops itself after MAX_RUN_DURATION.
 # block-project-ssh-keys keeps `gcloud compute ssh` from adding keys to the
 # project's metadata; it adds them to this instance's metadata instead.
+# Once created, the VM is armed like start.sh does: it shuts itself down in
+# 120 minutes unless scripts/gcp/keepalive.sh is run again.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -35,7 +37,7 @@ for zone in "${ZONES[@]}"; do
       --metadata=block-project-ssh-keys=TRUE 2>&1)"; then
     echo "$output"
     log_event start "$zone" "$(instance_field "$zone" lastStartTimestamp)"
-    exit 0
+    exec "$(dirname "${BASH_SOURCE[0]}")/keepalive.sh" 120
   fi
   echo "$output" >&2
   if ! grep -qE "ZONE_RESOURCE_POOL_EXHAUSTED|does not have enough resources|stockout" <<<"$output"; then
