@@ -18,11 +18,13 @@ VERSION="v1.20.2"
 IMAGE="qdrant/qdrant:${VERSION}@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f6d13fdbda4ca51782afbcac"
 NAME="onprem-llm-evals-qdrant"
 PORT="6333"
-# The release asset and the digest GitHub lists for it.
-BINARY_URL="https://github.com/qdrant/qdrant/releases/download/${VERSION}/qdrant-x86_64-unknown-linux-gnu.tar.gz"
-BINARY_SHA256="c5c2a4b32ab75b4f8725d068e5b352acabf4bc3ea965b18857504c9a2c1422ee"
+# The release asset and the digest GitHub lists for it. The statically linked
+# musl build, because the glibc build needs glibc 2.38 and Ubuntu 22.04 (the
+# VM's image) has 2.35.
+BINARY_URL="https://github.com/qdrant/qdrant/releases/download/${VERSION}/qdrant-x86_64-unknown-linux-musl.tar.gz"
+BINARY_SHA256="7c3e956b97830a9faa6391540330380c2fa4aa2f92df99bd8d1880a703b922af"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BINARY_DIR="$REPO_ROOT/.engines/qdrant-$VERSION"
+BINARY_DIR="$REPO_ROOT/.engines/qdrant-$VERSION-musl"
 DATA_DIR="$REPO_ROOT/.qdrant"
 
 wait_ready() {
