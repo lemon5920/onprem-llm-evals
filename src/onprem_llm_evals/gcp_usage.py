@@ -4,7 +4,9 @@ Each line of the log is `<UTC time>\t<event>\t<instance>\t<zone>`, where the
 event is `start`, `stop`, or `delete` and the time is the one GCP recorded.
 The machine is billed from each start to the next stop. Each boot disk is billed
 from its creation to its deletion, whether the VM runs or not; creation is the
-first event after the previous deletion, the start that create.sh logs.
+first event after the previous deletion, the start that create.sh logs. Both
+are priced in the region of the zone the log names, since a stockout can mean
+recreating the VM in another region.
 """
 
 import argparse
@@ -14,13 +16,35 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 DEFAULT_LOG = Path(".gcp/usage.tsv")
-# On-demand prices in us-central1 (Iowa), the region in scripts/gcp/common.sh,
-# read from cloud.google.com/compute/all-pricing on 2026-11-29. The
-# g2-standard-8 price includes its one L4 GPU.
-MACHINE_USD_PER_HOUR = 0.853624312
-DISK_USD_PER_GIB_HOUR = 0.000136986
 # scripts/gcp/common.sh BOOT_DISK_SIZE.
 DISK_GIB = 100
+
+
+@dataclass(frozen=True)
+class Price:
+    # On-demand g2-standard-8, including its one L4 GPU.
+    machine_usd_per_hour: float
+    # pd-balanced.
+    disk_usd_per_gib_hour: float
+    # False while the price is a stand-in rather than read from the price list.
+    confirmed: bool
+
+
+# us-central1 (Iowa) read from cloud.google.com/compute/all-pricing on
+# 2026-11-29. The other regions of scripts/gcp/common.sh's zones carry the
+# us-central1 price until their own prices are looked up.
+_US_CENTRAL1 = Price(0.853624312, 0.000136986, confirmed=True)
+PRICES = {
+    "us-central1": _US_CENTRAL1,
+    "us-east1": Price(_US_CENTRAL1.machine_usd_per_hour, _US_CENTRAL1.disk_usd_per_gib_hour, confirmed=False),
+    "us-west1": Price(_US_CENTRAL1.machine_usd_per_hour, _US_CENTRAL1.disk_usd_per_gib_hour, confirmed=False),
+    "us-east4": Price(_US_CENTRAL1.machine_usd_per_hour, _US_CENTRAL1.disk_usd_per_gib_hour, confirmed=False),
+}
+
+
+def region(zone: str) -> str:
+    """`us-east1-b` -> `us-east1`."""
+    return zone.rsplit("-", 1)[0]
 
 
 @dataclass(frozen=True)
@@ -28,6 +52,7 @@ class Event:
     at: datetime
     kind: str
     instance: str
+    zone: str
 
 
 @dataclass(frozen=True)
@@ -36,6 +61,8 @@ class Interval:
     end: datetime
     # True when no stop is logged yet; `end` is then the time of the report.
     open: bool
+    # The region of the event that opened the interval.
+    region: str
 
     @property
     def hours(self) -> float:
@@ -47,8 +74,8 @@ def parse(text: str) -> list[Event]:
     for line in text.splitlines():
         if not line.strip():
             continue
-        at, kind, instance, _zone = line.split("\t")
-        events.append(Event(datetime.fromisoformat(at), kind, instance))
+        at, kind, instance, zone = line.split("\t")
+        events.append(Event(datetime.fromisoformat(at), kind, instance, zone))
     return sorted(events, key=lambda event: event.at)
 
 
@@ -56,15 +83,15 @@ def running(events: list[Event], now: datetime) -> list[Interval]:
     """Start-to-stop intervals. A second start without a stop in between is
     ignored, since the VM was already running."""
     intervals = []
-    started: datetime | None = None
+    started: Event | None = None
     for event in events:
         if event.kind == "start" and started is None:
-            started = event.at
+            started = event
         elif event.kind in ("stop", "delete") and started is not None:
-            intervals.append(Interval(started, event.at, open=False))
+            intervals.append(Interval(started.at, event.at, open=False, region=region(started.zone)))
             started = None
     if started is not None:
-        intervals.append(Interval(started, now, open=True))
+        intervals.append(Interval(started.at, now, open=True, region=region(started.zone)))
     return intervals
 
 
@@ -72,38 +99,58 @@ def disks(events: list[Event], now: datetime) -> list[Interval]:
     """Creation-to-deletion spans, one per boot disk. The last runs until now
     when it has no deletion yet."""
     spans = []
-    created: datetime | None = None
+    created: Event | None = None
     for event in events:
         if event.kind == "delete":
             if created is not None:
-                spans.append(Interval(created, event.at, open=False))
+                spans.append(Interval(created.at, event.at, open=False, region=region(created.zone)))
             created = None
         elif created is None:
-            created = event.at
+            created = event
     if created is not None:
-        spans.append(Interval(created, now, open=True))
+        spans.append(Interval(created.at, now, open=True, region=region(created.zone)))
     return spans
+
+
+def _price(name: str) -> Price:
+    if name not in PRICES:
+        raise ValueError(f"no price for region {name}; add it to gcp_usage.PRICES")
+    return PRICES[name]
+
+
+def _by_region(intervals: list[Interval]) -> dict[str, float]:
+    hours: dict[str, float] = {}
+    for interval in intervals:
+        hours[interval.region] = hours.get(interval.region, 0.0) + interval.hours
+    return hours
+
+
+def _flag(name: str) -> str:
+    return "" if _price(name).confirmed else ", price unconfirmed: us-central1's"
 
 
 def report(events: list[Event], now: datetime) -> list[str]:
     intervals = running(events, now)
-    lines = ["START (UTC)                END (UTC)                  HOURS"]
+    lines = ["START (UTC)                END (UTC)                  HOURS   REGION"]
     for interval in intervals:
         end = "still running" if interval.open else interval.end.isoformat()
-        lines.append(f"{interval.start.isoformat():<25}  {end:<25}  {interval.hours:6.3f}")
-    machine_hours = sum(interval.hours for interval in intervals)
-    lines.append(
-        f"machine: {machine_hours:.3f} h x US${MACHINE_USD_PER_HOUR}/h = "
-        f"US${machine_hours * MACHINE_USD_PER_HOUR:.2f}"
-    )
+        lines.append(f"{interval.start.isoformat():<25}  {end:<25}  {interval.hours:6.3f}  {interval.region}")
+    total = 0.0
+    for name, hours in _by_region(intervals).items():
+        price = _price(name).machine_usd_per_hour
+        total += hours * price
+        lines.append(f"machine: {hours:.3f} h x US${price}/h = US${hours * price:.2f} ({name}{_flag(name)})")
     disk_spans = disks(events, now)
-    disk_hours = sum(span.hours for span in disk_spans)
-    disk_cost = disk_hours * DISK_GIB * DISK_USD_PER_GIB_HOUR
-    lines.append(
-        f"disk:    {DISK_GIB} GiB x {disk_hours:.3f} h x US${DISK_USD_PER_GIB_HOUR}/GiB-h = "
-        f"US${disk_cost:.2f}" + (" (disk still exists)" if disk_spans and disk_spans[-1].open else "")
-    )
-    lines.append(f"total:   US${machine_hours * MACHINE_USD_PER_HOUR + disk_cost:.2f}")
+    for name, hours in _by_region(disk_spans).items():
+        price = _price(name).disk_usd_per_gib_hour
+        cost = hours * DISK_GIB * price
+        total += cost
+        lines.append(
+            f"disk:    {DISK_GIB} GiB x {hours:.3f} h x US${price}/GiB-h = US${cost:.2f} ({name}{_flag(name)})"
+        )
+    if disk_spans and disk_spans[-1].open:
+        lines.append(f"note: the disk in {disk_spans[-1].region} still exists and is billed until deleted")
+    lines.append(f"total:   US${total:.2f}")
     if intervals and intervals[-1].open:
         lines.append(
             "note: the last start has no logged stop; the VM is running, or stopped "

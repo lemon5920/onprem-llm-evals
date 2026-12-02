@@ -1201,8 +1201,8 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 #### 前置條件
 
 - 已安裝並登入 [gcloud CLI](https://cloud.google.com/sdk/docs/install)，帳號在目標專案有建立 VM 的權限，專案已啟用 Compute Engine API。
-- 專案的 `GPUS_ALL_REGIONS` 與 us-central1 的 `NVIDIA_L4_GPUS` 配額至少 1。
-- VM 需要外部 IP：下載套件與權重要連外，SSH 也經由外部 IP。組織政策 `constraints/compute.vmExternalIpAccess` 禁止外部 IP 時，建立會失敗並印出這條限制，需要先為這台執行個體（`llm-evals-g2`，zone 為下面三個之一）開例外。
+- 專案的 `GPUS_ALL_REGIONS` 與下面每個區域（us-central1、us-east1、us-west1、us-east4）的 `NVIDIA_L4_GPUS` 配額至少 1。
+- VM 需要外部 IP：下載套件與權重要連外，SSH 也經由外部 IP。組織政策 `constraints/compute.vmExternalIpAccess` 禁止外部 IP 時，建立會失敗並印出這條限制，需要先為這台執行個體（`llm-evals-g2`）在下面十一個 zone 開例外。
 - 專案的防火牆允許 SSH（tcp:22）連入，例如 `default` 網路的 `default-allow-ssh`。腳本不開放其他 port。
 
 專案與帳號只從環境變數讀取，每個 `gcloud` 呼叫都明確帶 `--project` 與 `--account`，不讀 `gcloud config` 的預設值。沒設定時腳本報錯結束，結束碼為 2：
@@ -1220,7 +1220,7 @@ export GCP_ACCOUNT=<account-email>
 | --- | --- |
 | 執行個體名稱 | `llm-evals-g2` |
 | 機型 | `g2-standard-8`（8 vCPU、32 GB 記憶體、1 顆 L4），隨需（非 Spot） |
-| Zone | 依序嘗試 `us-central1-a`、`us-central1-b`、`us-central1-c`（Iowa），只有在缺貨時才換下一個 |
+| Zone | 依序嘗試 `us-central1-a`、`-b`、`-c`（Iowa），`us-east1-b`、`-c`、`-d`（South Carolina），`us-west1-a`、`-b`、`-c`（Oregon），`us-east4-a`、`-c`（Virginia），只有在缺貨時才換下一個 |
 | 開機磁碟 | 100 GB `pd-balanced` |
 | 映像檔 | Deep Learning VM `common-cu129-ubuntu-2204-nvidia-580-v20261125`（專案 `deeplearning-platform-release`），固定映像檔名稱而不是 family |
 | 執行時間上限 | `--max-run-duration=6h`，到時自動停機（`STOP`，不刪除） |
@@ -1357,7 +1357,8 @@ uv run sweep --model Qwen/Qwen2.5-7B-Instruct --server-manifest .server/gcp-mani
 
 #### 計費與關機
 
-- VM 在 `RUNNING` 時，機器（含 GPU）與磁碟都計費。2026-11-29 us-central1 隨需價格：`g2-standard-8` 每小時 US$0.853624312，`pd-balanced` 每 GiB 每小時 US$0.000136986（100 GB 約每小時 US$0.0137）。
+- VM 在 `RUNNING` 時，機器（含 GPU）與磁碟都計費。2026-11-29 us-central1 隨需價格：`g2-standard-8` 每小時 US$0.853624312，`pd-balanced` 每 GiB 每小時 US$0.000136986（100 GB 約每小時 US$0.0137）。us-east1、us-west1 與 us-east4 的價格尚未查證，`gcp_usage` 暫以 us-central1 的價格估算，並在那幾列註明。
+- 停機的 VM 與開機磁碟綁在建立時的 zone。那個 zone 缺貨時 `start.sh` 會失敗，只能刪除後以 `create.sh` 在其他 zone 重建，VM 上安裝的引擎與下載的權重都要重新安裝（`setup-rag-cuda.sh`）。
 - 停機（`TERMINATED`）後機器不計費，**開機磁碟照常計費**，直到刪除。外部 IP 只在執行時配置。
 - 不用時立即停機，並確認狀態是 `TERMINATED`：
 
@@ -1372,7 +1373,7 @@ gcloud compute instances list --project="$GCP_PROJECT" --account="$GCP_ACCOUNT"
 scripts/gcp/delete.sh
 ```
 
-`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。停機時間讀的是 GCP 的 `lastStopTimestamp`。因執行時間上限自動停機時沒有人執行 `stop.sh`，所以 `start.sh` 與 `delete.sh` 在動作前，若 VM 是 `TERMINATED`，會先補記這次停機；再跑一次 `stop.sh` 也會補記。已記過的停機不會重複寫入，停機期間不會算成執行時數。磁碟以每顆開機磁碟從建立（刪除後的第一筆紀錄）到刪除的時數加總計費，最後一顆尚未刪除時算到現在。累計時數與估算費用：
+`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。停機時間讀的是 GCP 的 `lastStopTimestamp`。因執行時間上限自動停機時沒有人執行 `stop.sh`，所以 `start.sh` 與 `delete.sh` 在動作前，若 VM 是 `TERMINATED`，會先補記這次停機；再跑一次 `stop.sh` 也會補記。已記過的停機不會重複寫入，停機期間不會算成執行時數。磁碟以每顆開機磁碟從建立（刪除後的第一筆紀錄）到刪除的時數加總計費，最後一顆尚未刪除時算到現在。紀錄的 zone 決定區域，機器與磁碟各依區域的價格計費，每個區域一列；價格表在 `src/onprem_llm_evals/gcp_usage.py`，紀錄中出現不在表中的區域時報錯。累計時數與估算費用：
 
 ```bash
 uv run python -m onprem_llm_evals.gcp_usage

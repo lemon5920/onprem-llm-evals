@@ -4,6 +4,8 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from onprem_llm_evals import gcp_usage
 
 REPO = Path(__file__).resolve().parent.parent
@@ -21,13 +23,12 @@ NOW = datetime.fromisoformat("2026-11-29T11:00:00+00:00")
 def test_machine_is_billed_from_each_start_to_the_next_stop_and_disk_until_now():
     lines = gcp_usage.report(gcp_usage.parse(LOG), NOW)
 
-    assert lines[1].split() == ["2026-11-29T01:00:00+00:00", "2026-11-29T02:30:00+00:00", "1.500"]
-    assert lines[2].split() == ["2026-11-29T03:00:00+00:00", "2026-11-29T04:00:00+00:00", "1.000"]
-    assert lines[3] == "machine: 2.500 h x US$0.853624312/h = US$2.13"
-    assert lines[4] == (
-        "disk:    100 GiB x 10.000 h x US$0.000136986/GiB-h = US$0.14 (disk still exists)"
-    )
-    assert lines[5] == "total:   US$2.27"
+    assert lines[1].split() == ["2026-11-29T01:00:00+00:00", "2026-11-29T02:30:00+00:00", "1.500", "us-central1"]
+    assert lines[2].split() == ["2026-11-29T03:00:00+00:00", "2026-11-29T04:00:00+00:00", "1.000", "us-central1"]
+    assert lines[3] == "machine: 2.500 h x US$0.853624312/h = US$2.13 (us-central1)"
+    assert lines[4] == "disk:    100 GiB x 10.000 h x US$0.000136986/GiB-h = US$0.14 (us-central1)"
+    assert lines[5] == "note: the disk in us-central1 still exists and is billed until deleted"
+    assert lines[6] == "total:   US$2.27"
 
 
 def test_start_without_stop_runs_until_now_and_says_so():
@@ -43,9 +44,9 @@ def test_start_without_stop_runs_until_now_and_says_so():
 def test_disk_billing_ends_at_delete():
     events = gcp_usage.parse(LOG + "2026-11-29T05:00:00+00:00\tdelete\tvm\tus-central1-a\n")
 
-    assert gcp_usage.report(events, NOW)[4] == (
-        "disk:    100 GiB x 4.000 h x US$0.000136986/GiB-h = US$0.05"
-    )
+    lines = gcp_usage.report(events, NOW)
+    assert lines[4] == "disk:    100 GiB x 4.000 h x US$0.000136986/GiB-h = US$0.05 (us-central1)"
+    assert not any("still exists" in line for line in lines)
 
 
 def test_stops_logged_by_failed_starts_add_no_machine_time():
@@ -58,7 +59,7 @@ def test_stops_logged_by_failed_starts_add_no_machine_time():
 
     lines = gcp_usage.report(gcp_usage.parse(LOG + failed), NOW)
 
-    assert lines[3] == "machine: 2.500 h x US$0.853624312/h = US$2.13"
+    assert lines[3] == "machine: 2.500 h x US$0.853624312/h = US$2.13 (us-central1)"
     assert lines[4].startswith("disk:    100 GiB x 10.000 h")
 
 
@@ -98,8 +99,8 @@ def test_start_logs_an_unlogged_auto_stop_so_the_stopped_time_is_not_billed(tmp_
     lines = gcp_usage.report(
         gcp_usage.parse(log.read_text()), datetime.fromisoformat("2026-11-30T03:00:00+00:00")
     )
-    assert lines[1].split() == ["2026-11-29T13:24:08+00:00", "2026-11-29T19:24:08+00:00", "6.000"]
-    assert lines[2].split() == ["2026-11-30T02:00:00+00:00", "still", "running", "1.000"]
+    assert lines[1].split() == ["2026-11-29T13:24:08+00:00", "2026-11-29T19:24:08+00:00", "6.000", "us-central1"]
+    assert lines[2].split() == ["2026-11-30T02:00:00+00:00", "still", "running", "1.000", "us-central1"]
 
 
 def test_disk_is_billed_for_each_creation_to_deletion_span():
@@ -112,6 +113,31 @@ def test_disk_is_billed_for_each_creation_to_deletion_span():
     lines = gcp_usage.report(gcp_usage.parse(log), NOW)
 
     # 01:00-05:00 for the first disk, 08:00-11:00 (now) for the second.
-    assert lines[5] == (
-        "disk:    100 GiB x 7.000 h x US$0.000136986/GiB-h = US$0.10 (disk still exists)"
+    assert lines[5] == "disk:    100 GiB x 7.000 h x US$0.000136986/GiB-h = US$0.10 (us-central1)"
+
+
+def test_each_region_is_priced_on_its_own_and_unconfirmed_prices_say_so(monkeypatch):
+    monkeypatch.setitem(gcp_usage.PRICES, "us-east1", gcp_usage.Price(2.0, 0.001, confirmed=False))
+    log = (
+        "2026-11-29T01:00:00+00:00\tstart\tvm\tus-central1-a\n"
+        "2026-11-29T02:00:00+00:00\tstop\tvm\tus-central1-a\n"
+        "2026-11-29T03:00:00+00:00\tdelete\tvm\tus-central1-a\n"
+        "2026-11-29T04:00:00+00:00\tstart\tvm\tus-east1-b\n"
+        "2026-11-29T07:00:00+00:00\tstop\tvm\tus-east1-b\n"
     )
+
+    lines = gcp_usage.report(gcp_usage.parse(log), NOW)
+
+    assert lines[2].split()[-1] == "us-east1"
+    assert lines[3] == "machine: 1.000 h x US$0.853624312/h = US$0.85 (us-central1)"
+    assert lines[4] == "machine: 3.000 h x US$2.0/h = US$6.00 (us-east1, price unconfirmed: us-central1's)"
+    # Disks: 01:00-03:00 in us-central1, 04:00-11:00 (now) in us-east1.
+    assert lines[5] == "disk:    100 GiB x 2.000 h x US$0.000136986/GiB-h = US$0.03 (us-central1)"
+    assert lines[6].startswith("disk:    100 GiB x 7.000 h x US$0.001/GiB-h = US$0.70 (us-east1")
+    assert lines[7] == "note: the disk in us-east1 still exists and is billed until deleted"
+    assert lines[8] == "total:   US$7.58"
+
+
+def test_a_zone_outside_the_price_table_is_an_error():
+    with pytest.raises(ValueError, match="no price for region europe-west4"):
+        gcp_usage.report(gcp_usage.parse("2026-11-29T01:00:00+00:00\tstart\tvm\teurope-west4-a\n"), NOW)
