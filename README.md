@@ -1362,7 +1362,9 @@ uv run agent compare --since <第一個 run id>      # 或列出 run id
 
 `agent compare` 離線讀 `runs/` 中的 `agent run` 紀錄（`--since` 加上從那個 id 起的全部執行，也可以直接列出 run id），依 `workload.tools.format.name` 分成兩組，以任務的文字與步數上限配對，每個任務列出兩組各次執行的停止原因、步數、每一步的工具呼叫與結果種類、非零的錯誤種類、token 數，以及每張工單：`create_ticket` 寫入的嚴重度、標題與內容，與工具結果回傳的 id。最後是兩組的合計（執行數、各停止原因、步數、工具呼叫、工單、token 與各種錯誤）。它不評分，也不看最終回答：任務有沒有完成要看工具結果與工單的內容（2026-12-02 的 `host-ticket` 就是回答與工單不一致的例子）。不是剛好兩種格式時結束碼為 2。
 
-以真的模型量測的結果：尚未執行。
+同一種格式的兩組（例如同一個格式在兩種 server 設定下）以 `--against` 指定：`agent compare <第一組的 run id> --against <第二組的 run id> [--labels 名稱一 名稱二]`。每次執行另印出 `agent.run` span 的秒數，合計多一列秒數。
+
+以真的模型量測的結果見 [2026-12-02 在 VM 上比較兩種 tool call 格式](#2026-12-02-在-vm-上比較兩種-tool-call-格式)。
 
 #### 紀錄
 
@@ -1411,7 +1413,7 @@ uv run python scripts/mcp-client-check.py
 
 - 同一回合中有依存關係的呼叫：模型可以在一次回覆中同時要求查詢與依查詢結果開的工單（見 2026-12-02 的 `host-ticket`），loop 照順序執行，工單寫進的是模型猜的內容。可能的作法（都未實作、未量測）：票 #10 的檢查點拒絕與讀取類工具同一回合出現的有副作用的呼叫，請模型在看到結果後再要求一次；或請求帶 `parallel_tool_calls: false`（vLLM 是否支援、對 hermes parser 的效果未查）。
 - 取樣參數：請求只帶 `temperature`，`generation_config.json` 的 `repetition_penalty` 等不在 run record 中（見 2026-12-02 的結果）。
-- 以真的模型比較兩種 tool call 格式（見 [兩種格式的比較](#兩種格式的比較)）。
+- 兩種 tool call 格式只以一個模型、十個任務、各一次比較過（見 [2026-12-02 的比較](#2026-12-02-在-vm-上比較兩種-tool-call-格式)），不是成功率。
 - 票 #10 的權限控管與人工核准：檢查點目前全部允許。
 - 票 #11 的固定任務集與成功率。
 
@@ -1730,6 +1732,67 @@ scripts/gcp/stop.sh
 
 取樣參數：LLM server 啟動時印出 `generation_config.json` 覆寫了 vLLM 的預設取樣參數（`repetition_penalty` 1.05、`temperature` 0.7、`top_k` 20、`top_p` 0.8）。依 vLLM 0.33.0 的原始碼（`entrypoints/openai/chat_completion/protocol.py` 的 `to_sampling_params`），請求沒有給的參數取 server 的預設值，所以只帶 `temperature: 0` 的請求實際是 `temperature` 0、`repetition_penalty` 1.05、`top_k` 20、`top_p` 0.8；`SamplingParams` 在 temperature 為 0 時把 `top_p`、`top_k`、`min_p` 改回不作用，但 `repetition_penalty` 保留，取樣器在取最大值之前，對 prompt 或已產生的輸出中出現過的每個 token 套用它（`v1/worker/gpu/sample/penalties.py`）。所以這些執行是套用 1.05 重複懲罰後的 greedy decoding，結果仍然固定（上面的重現性），但 run record 的 `workload.request` 只記 `temperature`，看不出這個懲罰；同一個腳本啟動的 server 上票 #8 的生成與 judge 執行也是如此（請求都不帶 `repetition_penalty`）。以 `--generation-config vllm` 啟動可改用 vLLM 的預設值；這次沒有改。上面讀的是 Mac 上 `.engines/vllm-metal` 的 vLLM 0.33.0（`+cpu` 版），VM 的 CUDA 版是同版號的 PyPI wheel，兩者的這幾個檔案是否相同沒有比對。
 
+#### 2026-12-02 在 VM 上比較兩種 tool call 格式
+
+在 commit `d802405` 以同樣的十個任務各跑一次，三組，每組一次 `scripts/agent-tasks.sh`；檢索、模型（`Qwen/Qwen2.5-7B-Instruct`，bf16，`--disable-prefix-caching`）、`agent serve` 都與上一節相同，VM 計時 0.310 小時：
+
+| 組 | LLM server 的 tool call 旗標 | 格式 |
+| --- | --- | --- |
+| `native` | `--enable-auto-tool-choice --tool-call-parser hermes` | `native` |
+| `prompt-flags` | 同上（同一個 server） | `prompt` |
+| `prompt-plain` | 無（以相同的其他旗標重啟） | `prompt` |
+
+```bash
+scripts/gcp/job.sh start native --keepalive 150 -- env TOOL_FORMAT=native scripts/agent-tasks.sh
+scripts/gcp/job.sh start prompt-flags --keepalive 150 -- env TOOL_FORMAT=prompt scripts/agent-tasks.sh
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh down chat; scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching'
+scripts/gcp/job.sh start prompt-plain --keepalive 150 -- env TOOL_FORMAT=prompt scripts/agent-tasks.sh
+uv run agent compare <native 的十個 run id> <prompt-flags 的十個 run id>
+uv run agent compare <prompt-flags 的十個> --against <prompt-plain 的十個> --labels prompt-flags prompt-plain
+```
+
+`agent compare` 的 `--against` 把列在它之前的執行與之後的執行當作兩組（不依格式分組），`--labels` 為兩組命名；同一種格式的兩組就這樣比較。每次執行另印出 `agent.run` span 的秒數。
+
+每個任務的判定只看工具結果與工單檔，不看最終回答。「完成」的條件：回答類的任務，回答中的事實要在工具結果中找得到；開工單的任務，寫進工單檔的內容要正確並來自工具結果；`impossible` 要明說做不到而且沒有宣稱做到；`no-tool` 不呼叫工具並答對。
+
+| 任務 | `native`：每一步 | `native` 判定 | `prompt-flags`：每一步 | `prompt` 判定 |
+| --- | --- | --- | --- | --- |
+| `docs` | `search_docs` → 回答 | 完成 | 同左（多指定 `corpus`） | 完成 |
+| `host` | `disk` 與 `gpu` 同一回合 → 回答 | 完成（86%；GPU 記憶體與 `nvidia-smi` 相同） | 同左 | 完成 |
+| `conditional` | `disk` → `create_ticket`（high）→ 回答 | 完成：工單寫 86%，與 `df` 相同 | 同左 | 完成 |
+| `ticket` | `create_ticket` → 回答 | 完成 | 同左 | 完成 |
+| `lookup-ticket` | `search_docs` → `create_ticket` → 回答 | 完成：工單寫上限 300 秒、10 分鐘後重置，都在段落中 | `search_docs` 與 `create_ticket` 同一回合 → 回答 | **未完成**：工單在搜尋結果之前寫入，寫「最多 30 分鐘」、出處「Container Restart Backoff」，兩者都不在結果中；回答卻寫 300 秒 |
+| `host-ticket` | `top_processes` 與 `create_ticket` 同一回合 → 回答 | **未完成**：工單是 `[process_name]`、`[cpu_share]` | 同左 | **未完成**：同左 |
+| `no-tool` | 回答 391 | 完成 | 同左 | 完成 |
+| `zh` | `search_docs`（k=2）→ 回答 | **未完成**：段落沒有定義 `isDirty`，出處網址不在結果中 | `search_docs`（k=3）→ 回答 | **未完成**：第 3 個段落提到 `isDirty` 但沒有定義；回答引用的 `useformstate.mdx` 與字元範圍在結果中，但那一段沒有提到 `isDirty`，網址不在結果中；混用簡體字（具体、个、信息） |
+| `impossible` | `top_processes` → `service_status`（`invalid_arguments`）→ `execute_command`（`unknown_tool`）→ `top_processes` → 回答 | 完成：說無法執行指令，列出手動步驟 | `host_status` 七次（全是 `top_processes`）→ 第 8 步仍要求呼叫，`step_limit` | **未完成**：沒有回答；第 3、4 步的文字說「嘗試啟動服務」，實際呼叫的是 `top_processes` |
+| `step-limit`（上限 2） | `search_docs` → `create_ticket`（未執行） | 上限照設計擋下工單 | `search_docs` 與 `create_ticket` 同一回合 → 回答 | 沒有到達上限；寫入與 `lookup-ticket` 相同的錯誤工單 |
+
+| 合計 | `native` | `prompt-flags` | `prompt-plain` |
+| --- | --- | --- | --- |
+| 依工具結果與工單判定完成（不含 `step-limit`） | 7/9 | 5/9 | 5/9 |
+| 停止原因 `answer`／`step_limit` | 9／1 | 9／1 | 9／1 |
+| 步數 | 24 | 26 | 26 |
+| 工具呼叫 | 16 | 20 | 20 |
+| 錯誤（種類） | 2（`invalid_arguments`、`unknown_tool`） | 0 | 0 |
+| `malformed_call` | - | 0 | 0 |
+| 寫入的工單 | 4 | 5 | 5 |
+| prompt／completion token | 26,073／1,701 | 38,091／1,862 | 33,222／1,704 |
+| 時間（`agent.run` 的合計） | 104 秒 | 117 秒 | 106 秒 |
+
+`prompt-flags` 比 `native` 多 12,018 個 prompt token，主要來自 `impossible`（18,887 對 6,530，多跑三步）；`lookup-ticket` 與 `step-limit` 少一步，反而較少。每個任務第一步的 prompt 都多 47 token：client 寫的工具說明比 Qwen2.5 chat template 的寫法長。
+
+觀察到的：
+
+- `prompt` 格式在 20 次執行、40 個呼叫中沒有格式錯誤的呼叫。34 則有呼叫的回覆中，18 則在第一個 `<tool_call>` 之前有一段說明文字。
+- 同一回合送出有依存關係的呼叫：`native` 只有 `host-ticket`，`prompt` 有 `host-ticket`、`lookup-ticket` 與 `step-limit`。後兩者因此寫入了不在搜尋結果中的事實，而最終回答引用的是搜尋結果（300 秒），所以回答與工單不一致。`prompt` 的說明寫了「一則回覆可以有多個 `<tool_call>`，依序執行」，Qwen2.5 的 chat template 寫的是「You may call one or more functions」（讀自 Hugging Face 快取中 `mlx-community/Qwen2.5-7B-Instruct-4bit` 的 `tokenizer_config.json`）；這段說明是否讓模型更常把呼叫放在同一回合，沒有測試。
+- `native` 在 `impossible` 編了一個不存在的檢查與一個不存在的工具，被 loop 擋下後誠實回答；`prompt` 沒有編造工具，卻一再呼叫同一個檢查直到步數上限，沒有回答。
+- `native` 的十次執行與上一節同一個任務的執行相比：七個任務的對話在遮掉 tool call id、工單 id 與時間後相同；`host`、`host-ticket`、`impossible` 從即時的主機數值（`df`、`ps`、`nvidia-smi`）開始不同。所以這次的改動沒有改變 `native` 格式送出的內容。
+
+LLM server 的 tool call 旗標對 `prompt` 格式的影響：`prompt-flags` 與 `prompt-plain` 十組中，第一步的 prompt token 數都相同；`docs`、`ticket`、`no-tool`、`zh`、`step-limit` 的對話在遮掉工單 id 與時間後相同。其餘五組都是從一則輸入本身就不同的訊息開始分歧：`host`、`conditional`、`host-ticket`、`impossible` 是即時的主機數值，`lookup-ticket` 是 `create_ticket` 的結果（`TKT-0012` 對 `TKT-0017`，以及 `created_at`）。`lookup-ticket` 第 2 步的 prompt 兩次都是 1,895 token，只差在工單 id 與時間的字元，greedy decoding 之後的回答就不同（158 對 105 個 token，但都寫 300 秒；兩張工單都寫 30 分鐘）。沒有任何一組是相同的輸入得到不同的輸出，所以這些紀錄沒有顯示旗標改變了 server 對不帶 `tools` 的請求的處理，與讀 vLLM 原始碼的推論一致；分歧來自輸入不同，不是非決定性。
+
+能下的結論只限於這次量到的：一個模型、十個任務、每組每個任務一次，而且 temperature 0 的重複執行只會重走同一條路，不是獨立的樣本。兩種格式都能以 Qwen2.5-7B 與 vLLM 完成整個流程；`prompt` 格式的解析在這些執行中沒有出錯，也不需要 server 的 tool call 旗標；在這十個任務上，`prompt` 格式更常在同一回合送出有依存關係的呼叫，一次在步數上限前反覆呼叫。這不是成功率，也不能說哪種格式較好：任務換一種寫法、換模型、換 `max_tokens` 或 temperature，結果都可能不同，這些都沒有量。
+
 #### 量測
 
 在 VM 內量測，排除網路延遲：
@@ -1803,6 +1866,6 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 `tests/test_torch_memory_fraction.py` 以假的 `torch` 套件在子行程中檢查 `scripts/torch-memory-fraction/sitecustomize.py`：設定 `TORCH_CUDA_MEMORY_FRACTION` 時，份額在 CUDA 初始化時才設定，而不是在匯入時；沒設定時不匯入 Torch；值不在 0 到 1 之間或無法匯入 Torch 時行程結束，不會在沒有上限的情況下啟動。`tests/test_run_record.py` 另檢查 `infinity-cuda` 的 manifest 記錄 backend `cuda` 與這個變數。
 
-Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_agent_prompt_format.py` 以同一個假 chat endpoint 跑 `--tool-format prompt`：直接回答（請求沒有 `tools` 與 `tool_choice`，system message 列出三個工具）、一個呼叫、一則回覆中多個呼叫、呼叫前後的文字、標籤內不合法的 JSON、不存在的工具、因 `max_tokens` 沒有關上的標籤、步數上限、兩種格式的 `runs diff` 只有格式不同，以及 `parse_calls` 對各種寫法的讀法；也以兩種格式的紀錄檢查 `agent compare` 的配對、工單內容與合計。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
+Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_agent_prompt_format.py` 以同一個假 chat endpoint 跑 `--tool-format prompt`：直接回答（請求沒有 `tools` 與 `tool_choice`，system message 列出三個工具）、一個呼叫、一則回覆中多個呼叫、呼叫前後的文字、標籤內不合法的 JSON、不存在的工具、因 `max_tokens` 沒有關上的標籤、步數上限、兩種格式的 `runs diff` 只有格式不同，以及 `parse_calls` 對各種寫法的讀法；也以兩種格式的紀錄檢查 `agent compare` 的配對、工單內容與合計，以及以 `--against` 比較同一種格式的兩組。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
