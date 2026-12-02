@@ -116,8 +116,8 @@ def test_disk_is_billed_for_each_creation_to_deletion_span():
     assert lines[5] == "disk:    100 GiB x 7.000 h x US$0.000136986/GiB-h = US$0.10 (us-central1)"
 
 
-def test_each_region_is_priced_on_its_own_and_unconfirmed_prices_say_so(monkeypatch):
-    monkeypatch.setitem(gcp_usage.PRICES, "us-east1", gcp_usage.Price(2.0, 0.001, confirmed=False))
+def test_each_region_is_priced_on_its_own_and_assumed_disk_prices_say_so(monkeypatch):
+    monkeypatch.setitem(gcp_usage.PRICES, "us-east1", gcp_usage.Price(2.0, 0.001, disk_confirmed=False))
     log = (
         "2026-11-29T01:00:00+00:00\tstart\tvm\tus-central1-a\n"
         "2026-11-29T02:00:00+00:00\tstop\tvm\tus-central1-a\n"
@@ -130,10 +130,12 @@ def test_each_region_is_priced_on_its_own_and_unconfirmed_prices_say_so(monkeypa
 
     assert lines[2].split()[-1] == "us-east1"
     assert lines[3] == "machine: 1.000 h x US$0.853624312/h = US$0.85 (us-central1)"
-    assert lines[4] == "machine: 3.000 h x US$2.0/h = US$6.00 (us-east1, price unconfirmed: us-central1's)"
+    assert lines[4] == "machine: 3.000 h x US$2.0/h = US$6.00 (us-east1)"
     # Disks: 01:00-03:00 in us-central1, 04:00-11:00 (now) in us-east1.
     assert lines[5] == "disk:    100 GiB x 2.000 h x US$0.000136986/GiB-h = US$0.03 (us-central1)"
-    assert lines[6].startswith("disk:    100 GiB x 7.000 h x US$0.001/GiB-h = US$0.70 (us-east1")
+    assert lines[6] == (
+        "disk:    100 GiB x 7.000 h x US$0.001/GiB-h = US$0.70 (us-east1, disk price assumed: us-central1's)"
+    )
     assert lines[7] == "note: the disk in us-east1 still exists and is billed until deleted"
     assert lines[8] == "total:   US$7.58"
 
@@ -141,3 +143,12 @@ def test_each_region_is_priced_on_its_own_and_unconfirmed_prices_say_so(monkeypa
 def test_a_zone_outside_the_price_table_is_an_error():
     with pytest.raises(ValueError, match="no price for region europe-west4"):
         gcp_usage.report(gcp_usage.parse("2026-11-29T01:00:00+00:00\tstart\tvm\teurope-west4-a\n"), NOW)
+
+
+def test_us_east4_has_its_own_machine_price():
+    log = (
+        "2026-11-29T01:00:00+00:00\tstart\tvm\tus-east4-a\n"
+        "2026-11-29T03:00:00+00:00\tstop\tvm\tus-east4-a\n"
+    )
+
+    assert gcp_usage.report(gcp_usage.parse(log), NOW)[2] == "machine: 2.000 h x US$0.850829188/h = US$1.70 (us-east4)"

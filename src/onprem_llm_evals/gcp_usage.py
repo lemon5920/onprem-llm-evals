@@ -26,19 +26,22 @@ class Price:
     machine_usd_per_hour: float
     # pd-balanced.
     disk_usd_per_gib_hour: float
-    # False while the price is a stand-in rather than read from the price list.
-    confirmed: bool
+    # False when the disk price is another region's, assumed rather than read.
+    disk_confirmed: bool = True
 
 
-# us-central1 (Iowa) read from cloud.google.com/compute/all-pricing on
-# 2026-11-29. The other regions of scripts/gcp/common.sh's zones carry the
-# us-central1 price until their own prices are looked up.
-_US_CENTRAL1 = Price(0.853624312, 0.000136986, confirmed=True)
+# Machine prices: the g2-standard-8 row of
+# cloud.google.com/products/compute/pricing/accelerator-optimized, read per
+# region on 2026-12-02 (us-central1 first read from
+# cloud.google.com/compute/all-pricing on 2026-11-29, same value). Disk: the
+# pd-balanced price read for us-central1 on 2026-11-29; the other regions'
+# disk prices were not looked up, so they carry us-central1's and say so.
+_DISK_US_CENTRAL1 = 0.000136986
 PRICES = {
-    "us-central1": _US_CENTRAL1,
-    "us-east1": Price(_US_CENTRAL1.machine_usd_per_hour, _US_CENTRAL1.disk_usd_per_gib_hour, confirmed=False),
-    "us-west1": Price(_US_CENTRAL1.machine_usd_per_hour, _US_CENTRAL1.disk_usd_per_gib_hour, confirmed=False),
-    "us-east4": Price(_US_CENTRAL1.machine_usd_per_hour, _US_CENTRAL1.disk_usd_per_gib_hour, confirmed=False),
+    "us-central1": Price(0.853624312, _DISK_US_CENTRAL1),
+    "us-east1": Price(0.853624312, _DISK_US_CENTRAL1, disk_confirmed=False),
+    "us-west1": Price(0.853624312, _DISK_US_CENTRAL1, disk_confirmed=False),
+    "us-east4": Price(0.850829188, _DISK_US_CENTRAL1, disk_confirmed=False),
 }
 
 
@@ -125,8 +128,8 @@ def _by_region(intervals: list[Interval]) -> dict[str, float]:
     return hours
 
 
-def _flag(name: str) -> str:
-    return "" if _price(name).confirmed else ", price unconfirmed: us-central1's"
+def _disk_flag(name: str) -> str:
+    return "" if _price(name).disk_confirmed else ", disk price assumed: us-central1's"
 
 
 def report(events: list[Event], now: datetime) -> list[str]:
@@ -139,14 +142,14 @@ def report(events: list[Event], now: datetime) -> list[str]:
     for name, hours in _by_region(intervals).items():
         price = _price(name).machine_usd_per_hour
         total += hours * price
-        lines.append(f"machine: {hours:.3f} h x US${price}/h = US${hours * price:.2f} ({name}{_flag(name)})")
+        lines.append(f"machine: {hours:.3f} h x US${price}/h = US${hours * price:.2f} ({name})")
     disk_spans = disks(events, now)
     for name, hours in _by_region(disk_spans).items():
         price = _price(name).disk_usd_per_gib_hour
         cost = hours * DISK_GIB * price
         total += cost
         lines.append(
-            f"disk:    {DISK_GIB} GiB x {hours:.3f} h x US${price}/GiB-h = US${cost:.2f} ({name}{_flag(name)})"
+            f"disk:    {DISK_GIB} GiB x {hours:.3f} h x US${price}/GiB-h = US${cost:.2f} ({name}{_disk_flag(name)})"
         )
     if disk_spans and disk_spans[-1].open:
         lines.append(f"note: the disk in {disk_spans[-1].region} still exists and is billed until deleted")

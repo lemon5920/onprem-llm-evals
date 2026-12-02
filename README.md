@@ -1357,7 +1357,7 @@ uv run sweep --model Qwen/Qwen2.5-7B-Instruct --server-manifest .server/gcp-mani
 
 #### 計費與關機
 
-- VM 在 `RUNNING` 時，機器（含 GPU）與磁碟都計費。2026-11-29 us-central1 隨需價格：`g2-standard-8` 每小時 US$0.853624312，`pd-balanced` 每 GiB 每小時 US$0.000136986（100 GB 約每小時 US$0.0137）。us-east1、us-west1 與 us-east4 的價格尚未查證，`gcp_usage` 暫以 us-central1 的價格估算，並在那幾列註明。
+- VM 在 `RUNNING` 時，機器（含 GPU）與磁碟都計費。2026-11-29 us-central1 隨需價格：`g2-standard-8` 每小時 US$0.853624312，`pd-balanced` 每 GiB 每小時 US$0.000136986（100 GB 約每小時 US$0.0137）。2026-12-02 從 [accelerator-optimized 價格頁](https://cloud.google.com/products/compute/pricing/accelerator-optimized) 讀到的 `g2-standard-8` 每小時價格：us-east1 與 us-west1 與 us-central1 相同（US$0.853624312），us-east4 是 US$0.850829188。這三個區域的 `pd-balanced` 價格沒有查，`gcp_usage` 暫用 us-central1 的價格，並在磁碟那一列註明是假設值。
 - 停機的 VM 與開機磁碟綁在建立時的 zone。那個 zone 缺貨時 `start.sh` 會失敗，只能刪除後以 `create.sh` 在其他 zone 重建，VM 上安裝的引擎與下載的權重都要重新安裝（`setup-rag-cuda.sh`）。
 - 停機（`TERMINATED`）後機器不計費，**開機磁碟照常計費**，直到刪除。外部 IP 只在執行時配置。
 - 不用時立即停機，並確認狀態是 `TERMINATED`：
