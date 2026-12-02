@@ -1233,13 +1233,20 @@ scripts/gcp/ssh.sh -- nvidia-smi
 scripts/gcp/ssh.sh --tunnel   # 本機 127.0.0.1:8000 轉到 VM 的 127.0.0.1:8000
 scripts/gcp/pull.sh       # 把 VM 的 runs/ 與 server manifest 拷回本機
 scripts/gcp/stop.sh       # 停機
-scripts/gcp/start.sh      # 再次啟動
+scripts/gcp/start.sh      # 再次啟動，並設定 120 分鐘後自動關機
+scripts/gcp/keepalive.sh 120  # 把自動關機改到 120 分鐘後；off 取消
+scripts/gcp/job.sh start <名稱> [--keepalive 分鐘] -- <指令>  # 在 VM 上以 nohup 執行長時間的指令
+scripts/gcp/job.sh wait <名稱>   # 從本機等它結束，結束碼與該指令相同
 scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都不做
 ```
 
 `push.sh` 以 git bundle 經 SSH 傳送 HEAD，VM 不需要 GitHub 憑證，VM 上的 run record 記錄的 commit 與本機相同。未 commit 的修改不會送出。VM 上被忽略的目錄（`.engines`、`runs`、`.server`）保留。
 
-`pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`。
+`pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`，embedding 與重排序伺服器的 manifest 存成 `.server/gcp-embedding-manifest.json` 與 `.server/gcp-reranker-manifest.json`。每份 run record 已含它用到的伺服器的 manifest；`eval-misses`、`eval-answers` 等離線指令讀段落文字時讀本機的 `.rag/`，`pull.sh` 不寫入 `.rag/`。
+
+`keepalive.sh 分鐘` 在 VM 上執行 `sudo shutdown -h +分鐘`，取代之前排定的關機，印出 systemd 排定的時間（UTC）。這是防止忘記停機的保險，不依賴本機或任何人還在：時間到時 VM 從系統內關機，執行個體變成 `TERMINATED`，下一次 `start.sh` 或 `stop.sh` 會補記這次停機。`start.sh` 啟動後一律設定 120 分鐘，設定失敗時結束碼為 1（VM 仍在執行）。關機前 5 分鐘起 systemd 拒絕新的 SSH 登入。
+
+`job.sh start` 在 VM 的 `~/onprem-llm-evals` 以 `nohup` 執行指令（`uv` 在 `PATH` 上），輸出寫到 `.server/jobs/<名稱>.log`，結束時把結束碼寫到 `.server/jobs/<名稱>.exit`；開始前先以 `--keepalive`（預設 120）重設自動關機，所以比這更久的工作要給更長的時間。同名的工作還在執行時拒絕再啟動。`job.sh wait` 每 60 秒經 SSH 查一次，結束時印出記錄的最後 40 行；VM 連續 5 次沒有回應時（例如已自動關機）結束碼為 3。
 
 第一次執行 `gcloud compute ssh` 時，`gcloud` 會在本機產生 `~/.ssh/google_compute_engine` 金鑰。
 
@@ -1271,6 +1278,43 @@ scripts/serve-sglang-cuda.sh --model Qwen/Qwen2.5-7B-Instruct-AWQ
 預設模型是 `Qwen/Qwen2.5-7B-Instruct`（bf16），聽 `127.0.0.1:8000`，長度上限 8192，其餘用引擎的預設值。腳本先下載權重，再寫 server manifest，所以 manifest 記得到權重的 revision 與量化格式。一次只啟動一個 server。
 
 Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA 版本；`hardware` 是 CPU、記憶體，以及 `nvidia-smi` 回報的驅動版本、驅動支援的 CUDA 版本、每顆 GPU 的型號與 VRAM（MiB）；`launch.env` 只記 `CUDA_VISIBLE_DEVICES` 與選擇 attention backend 的變數。
+
+#### 在 VM 上執行 RAG 評測
+
+整套 RAG 評測（LLM、embedding、重排序伺服器與 Qdrant）可以都在 VM 上執行，評測的 client 也在 VM 上，所以耗時不含網路。三個模型伺服器共用一顆 24 GB 的 L4，各自有明確的 GPU 記憶體份額：
+
+| 伺服器 | 腳本 | 模型 | port | GPU 記憶體份額 |
+| --- | --- | --- | --- | --- |
+| LLM | `serve-vllm-cuda.sh`（vLLM 0.33.0） | `Qwen/Qwen2.5-7B-Instruct`（bf16） | 8000 | `--gpu-memory-utilization 0.75` |
+| embedding | `serve-embedding-cuda.sh`（vLLM 0.33.0） | `BAAI/bge-m3`，revision 與 `serve-embedding.sh` 相同，float16 | 8001 | `--gpu-memory-utilization 0.10` |
+| 重排序 | `serve-reranker-cuda.sh`（Infinity 0.0.80） | `BAAI/bge-reranker-v2-m3`，revision 與 `serve-reranker.sh` 相同，float16，batch 32 | 8002 | Torch 的 `set_per_process_memory_fraction(0.10)` |
+| Qdrant | `qdrant.sh`（Docker） | | 6333 | |
+
+份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。
+
+```bash
+scripts/gcp/start.sh
+scripts/gcp/push.sh
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/install-infinity-cuda.sh'   # 一次即可
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh up'
+scripts/gcp/job.sh start gen --keepalive 180 -- uv run rag eval-generation --no-rerank-cache
+scripts/gcp/job.sh wait gen
+scripts/gcp/pull.sh
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh down'
+scripts/gcp/stop.sh
+```
+
+`rag-stack-cuda.sh` 在 VM 上執行：
+
+```bash
+scripts/rag-stack-cuda.sh up                 # 依序啟動 Qdrant、LLM、embedding、重排序，等到各自回應
+scripts/rag-stack-cuda.sh status             # 各伺服器是否回應，以及 nvidia-smi 的每個行程的 GPU 記憶體
+scripts/rag-stack-cuda.sh down chat          # 只停 LLM server
+scripts/rag-stack-cuda.sh up chat -- --no-enable-prefix-caching   # `--` 之後的參數交給 vLLM
+scripts/rag-stack-cuda.sh down               # 全部停止
+```
+
+`up` 跳過已經回應的伺服器，其餘以 `nohup setsid` 在背景啟動，記錄寫到 `.server/logs/<伺服器>.log`，行程編號寫到 `.server/<伺服器>.pid`，每 5 秒檢查一次 `/v1/models`（Qdrant 是 `/readyz`），最多等 1200 秒（第一次啟動要下載 15 GB 的權重；可用 `READY_TIMEOUT_S` 改變）；伺服器在回應前結束時印出記錄的最後 30 行。`down` 依反序停止：三個模型伺服器只停這個腳本啟動的（依 `.server/<伺服器>.pid`），對整個行程群組送 `SIGINT`，60 秒內沒結束再送 `SIGTERM`、`SIGKILL`；Qdrant 以 `qdrant.sh stop` 停止，保留資料。
 
 #### 量測
 
@@ -1339,5 +1383,7 @@ uv run pytest
 RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。`tests/test_rag_bm25.py` 以三份文件的小語料檢查 tokenizer（camelCase、snake_case、中文兩字一組）與手算的 BM25 分數、同分時的順序與各範圍各自的統計量；`tests/test_rag_strategies.py` 檢查 reciprocal rank fusion 與重排序後的順序；`tests/test_rag_pipeline.py` 另以假的重排序伺服器跑過 `bm25`、`hybrid` 與 `hybrid+rerank`，檢查 BM25 的排名與直接計算的相同、`hybrid` 等於兩個排名的融合、重排序只重排前 N 名且每題只送一次請求、第二次執行全部從快取讀出、兩種策略的 `runs diff` 只有策略設定不同，以及執行中途題庫被改寫時 run record 仍記錄評分用的那份題庫。
 
 `tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
+
+`tests/test_torch_memory_fraction.py` 以假的 `torch` 套件在子行程中檢查 `scripts/torch-memory-fraction/sitecustomize.py`：設定 `TORCH_CUDA_MEMORY_FRACTION` 時，份額在 CUDA 初始化時才設定，而不是在匯入時；沒設定時不匯入 Torch；值不在 0 到 1 之間或無法匯入 Torch 時行程結束，不會在沒有上限的情況下啟動。`tests/test_run_record.py` 另檢查 `infinity-cuda` 的 manifest 記錄 backend `cuda` 與這個變數。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。

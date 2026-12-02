@@ -274,6 +274,22 @@ def test_cuda_build_records_cuda_backend_and_no_api_keys(monkeypatch):
     assert manifest["backend"] == {"name": "cuda", "version": "13.0"}
 
 
+def test_cuda_reranker_records_its_gpu_share(monkeypatch):
+    monkeypatch.setenv("TORCH_CUDA_MEMORY_FRACTION", "0.1")
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("VLLM_API_KEY", "secret")
+    monkeypatch.setattr(server_manifest, "_torch_cuda_version", lambda: "13.0")
+
+    manifest = server_manifest.build("infinity-cuda", MODEL, ["infinity_emb", "v2"])
+
+    assert manifest["launch"]["env"] == {
+        "CUDA_VISIBLE_DEVICES": "0", "DO_NOT_TRACK": "1", "TORCH_CUDA_MEMORY_FRACTION": "0.1",
+    }
+    assert manifest["engine"]["name"] == "infinity-emb"
+    assert manifest["backend"] == {"name": "cuda", "version": "13.0"}
+
+
 def test_cuda_version_is_read_from_torch_version_file():
     text = "__version__ = '2.14.0+cu130'\ncuda: Optional[str] = '13.0'\nhip: Optional[str] = None\n"
 

@@ -2,6 +2,10 @@
 # Start the stopped G2 VM. Machine billing resumes until stop.sh.
 #
 # Usage: GCP_PROJECT=... GCP_ACCOUNT=... scripts/gcp/start.sh
+#
+# Then arms the dead-man switch: the VM shuts itself down in 120 minutes
+# unless scripts/gcp/keepalive.sh is run again. Exits 1, with the VM running,
+# when the switch could not be armed.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -14,3 +18,4 @@ log_pending_stop "$zone"
 gc compute instances start "$INSTANCE" --zone="$zone"
 log_event start "$zone" "$(instance_field "$zone" lastStartTimestamp)"
 gc compute instances list --filter="name=($INSTANCE)"
+"$(dirname "${BASH_SOURCE[0]}")/keepalive.sh" 120

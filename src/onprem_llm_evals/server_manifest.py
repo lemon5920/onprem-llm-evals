@@ -109,6 +109,18 @@ ENGINES = {
         max_len_flag="--max-model-len",
         env_prefixes=("INFINITY_ANONYMOUS_USAGE_STATS", "DO_NOT_TRACK"),
     ),
+    # The same server on an NVIDIA GPU (scripts/serve-reranker-cuda.sh).
+    # TORCH_CUDA_MEMORY_FRACTION is its share of the GPU's memory.
+    "infinity-cuda": EngineSpec(
+        engine="infinity-emb",
+        backend=CUDA,
+        packages=("infinity-emb", "torch", "transformers", "sentence-transformers"),
+        max_len_flag="--max-model-len",
+        env_prefixes=(
+            "INFINITY_ANONYMOUS_USAGE_STATS", "DO_NOT_TRACK", "CUDA_VISIBLE_DEVICES",
+            "TORCH_CUDA_MEMORY_FRACTION",
+        ),
+    ),
     "sglang-cuda": EngineSpec(
         engine="sglang",
         backend=CUDA,

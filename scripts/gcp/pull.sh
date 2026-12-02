@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Copy run records and the current server manifest from the VM.
+# Copy run records and the current server manifests from the VM.
 #
 # Usage: GCP_PROJECT=... GCP_ACCOUNT=... scripts/gcp/pull.sh
 #
 # Runs land in runs/ and keep their run ids; runs already here are not
-# overwritten. The VM's .server/manifest.json is saved as
+# overwritten. Each run record already holds the manifests of the servers it
+# used, so the runs are all that offline analysis here needs; the passages
+# they point to are read from this machine's .rag/, which nothing here
+# writes. The VM's .server/manifest.json is saved as
 # .server/gcp-manifest.json, for `sweep --server-manifest` when measuring the
-# VM's server from this machine through scripts/gcp/ssh.sh --tunnel.
+# VM's server from this machine through scripts/gcp/ssh.sh --tunnel, and its
+# embedding and reranker manifests likewise as .server/gcp-<name>.json.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -25,11 +29,14 @@ gc compute ssh "$INSTANCE" --zone="$zone" \
   | tar -C "$REPO_ROOT" -xkf -
 echo "runs: $(( $(ls "$REPO_ROOT/runs" | wc -l) - before )) new in $REPO_ROOT/runs"
 
-if gc compute ssh "$INSTANCE" --zone="$zone" --command="cat onprem-llm-evals/.server/manifest.json" \
-    >"$REPO_ROOT/.server/gcp-manifest.json.tmp"; then
-  mv "$REPO_ROOT/.server/gcp-manifest.json.tmp" "$REPO_ROOT/.server/gcp-manifest.json"
-  echo "manifest: $REPO_ROOT/.server/gcp-manifest.json"
-else
-  rm -f "$REPO_ROOT/.server/gcp-manifest.json.tmp"
-  echo "manifest: none on the VM" >&2
-fi
+for name in manifest embedding-manifest reranker-manifest; do
+  out="$REPO_ROOT/.server/gcp-$name.json"
+  if gc compute ssh "$INSTANCE" --zone="$zone" --command="cat onprem-llm-evals/.server/$name.json 2>/dev/null" \
+      >"$out.tmp"; then
+    mv "$out.tmp" "$out"
+    echo "$name: $out"
+  else
+    rm -f "$out.tmp"
+    echo "$name: none on the VM" >&2
+  fi
+done

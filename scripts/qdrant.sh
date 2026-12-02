@@ -15,7 +15,14 @@ IMAGE="qdrant/qdrant:${VERSION}@sha256:d277592721d2e3b73f9b797b53cf05e6a5bb2134f
 NAME="onprem-llm-evals-qdrant"
 PORT="6333"
 
-exists() { docker container inspect "$NAME" >/dev/null 2>&1; }
+# Docker through sudo when this user cannot reach the Docker daemon but may
+# run sudo without a password, as on a fresh cloud VM.
+DOCKER=(docker)
+if ! docker info >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+  DOCKER=(sudo -n docker)
+fi
+
+exists() { "${DOCKER[@]}" container inspect "$NAME" >/dev/null 2>&1; }
 
 wait_ready() {
   for _ in $(seq 1 60); do
@@ -32,13 +39,13 @@ wait_ready() {
 case "${1:-}" in
   start)
     if exists; then
-      docker start "$NAME" >/dev/null
+      "${DOCKER[@]}" start "$NAME" >/dev/null
     else
-      if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null; then
+      if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
         echo "error: port $PORT is already in use" >&2
         exit 1
       fi
-      docker run -d --name "$NAME" \
+      "${DOCKER[@]}" run -d --name "$NAME" \
         -p "127.0.0.1:$PORT:6333" \
         -v "$NAME:/qdrant/storage" \
         -e QDRANT__TELEMETRY_DISABLED=true \
@@ -47,20 +54,20 @@ case "${1:-}" in
     wait_ready
     ;;
   stop)
-    if exists; then docker stop "$NAME" >/dev/null; fi
+    if exists; then "${DOCKER[@]}" stop "$NAME" >/dev/null; fi
     echo "stopped"
     ;;
   status)
     if exists; then
-      docker container inspect "$NAME" --format '{{.Name}} {{.State.Status}} {{.Config.Image}}'
+      "${DOCKER[@]}" container inspect "$NAME" --format '{{.Name}} {{.State.Status}} {{.Config.Image}}'
       curl -s "http://127.0.0.1:$PORT/" && echo || true
     else
       echo "$NAME does not exist"
     fi
     ;;
   delete)
-    if exists; then docker rm -f "$NAME" >/dev/null; fi
-    docker volume rm "$NAME" >/dev/null 2>&1 || true
+    if exists; then "${DOCKER[@]}" rm -f "$NAME" >/dev/null; fi
+    "${DOCKER[@]}" volume rm "$NAME" >/dev/null 2>&1 || true
     echo "deleted"
     ;;
   *)
