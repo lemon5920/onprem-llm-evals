@@ -149,7 +149,7 @@ case "$action" in
   down)
     for (( i=${#ALL[@]}-1; i>=0; i-- )); do
       name="${ALL[$i]}"
-      [[ " ${servers[*]} " == *" $name "* ]] && stop_one "$name"
+      if [[ " ${servers[*]} " == *" $name "* ]]; then stop_one "$name"; fi
     done
     ;;
   status) status ;;
