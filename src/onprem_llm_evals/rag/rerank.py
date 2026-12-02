@@ -55,10 +55,15 @@ class ScoreCache:
 
     def __init__(self, path: Path, model: str, revision: str, dtype: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self.prefix = [model, revision, dtype]
         self.db = sqlite3.connect(path)
         self.db.execute("CREATE TABLE IF NOT EXISTS scores (key TEXT PRIMARY KEY, score REAL NOT NULL)")
         self.hits = self.misses = 0
+
+    def describe(self) -> dict[str, Any]:
+        """The run record's `rerank_cache`: where the scores came from and how many were reused."""
+        return {"path": str(self.path), "hits": self.hits, "misses": self.misses}
 
     def _key(self, query: str, passage: str) -> str:
         return hashlib.sha256(json.dumps([*self.prefix, query, passage]).encode()).hexdigest()

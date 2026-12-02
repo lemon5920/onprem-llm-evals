@@ -21,6 +21,12 @@ from onprem_llm_evals.rag.index import index_dir
 from onprem_llm_evals.rag.parse import Heading, heading_path
 
 DEFAULT_BANK = Path("questions/retrieval.jsonl")
+# Key facts: the reference answer of each English original (see `check_facts`),
+# in this file next to the bank.
+FACTS_NAME = "facts.jsonl"
+FACTS_PER_QUESTION = (1, 3)
+FACT_KEYS = ("fact", "support")
+SUPPORT_KEYS = ("doc_id", "start", "end", "quote")
 LANGUAGES = ("en", "zh-TW")
 # Where a span came from:
 # - authored: written with the question, before any retrieval ran against the bank;
@@ -250,6 +256,65 @@ def _variant_problems(entry: dict[str, Any], by_id: dict[Any, dict[str, Any]]) -
             problems.append(f"{entry_id}: {key} differs from {target}")
     if entry.get("answers") != original.get("answers"):
         problems.append(f"{entry_id}: answers differ from {target}; run `rag questions resolve`")
+    return problems
+
+
+def read_facts(path: Path) -> list[dict[str, Any]]:
+    """One line per English original: `id` and `facts`, each fact a sentence
+    an answer must state plus the direct spans that support it."""
+    return read_bank(path)
+
+
+def check_facts(facts: list[dict[str, Any]], entries: list[dict[str, Any]]) -> list[str]:
+    """Every problem with the facts file against the bank, one message each.
+
+    Each English original has 1 to 3 facts and no other question has any
+    (a zh-TW variant uses its original's facts); each support names a direct
+    span of that question by `(doc_id, start, end)`, and its quote lies inside
+    that span's text.
+    """
+    low, high = FACTS_PER_QUESTION
+    problems: list[str] = []
+    originals = {e.get("id"): e for e in entries if e.get("variant_of") is None}
+    seen: set[Any] = set()
+    for line in facts:
+        entry_id = line.get("id")
+        if entry_id in seen:
+            problems.append(f"{entry_id}: facts listed twice")
+        seen.add(entry_id)
+        if set(line) != {"id", "facts"}:
+            problems.append(f"{entry_id}: keys are {sorted(line)}, want ['facts', 'id']")
+        entry = originals.get(entry_id)
+        if entry is None:
+            problems.append(f"{entry_id}: not an English original in the bank")
+            continue
+        listed = line.get("facts")
+        if not isinstance(listed, list) or not low <= len(listed) <= high:
+            problems.append(f"{entry_id}: needs {low} to {high} facts, has {len(listed) if isinstance(listed, list) else listed!r}")
+            listed = listed if isinstance(listed, list) else []
+        spans = {(s.get("doc_id"), s.get("start"), s.get("end")): s for s in entry.get("answers") or []}
+        for number, fact in enumerate(listed, start=1):
+            where = f"{entry_id} fact {number}"
+            if set(fact) != set(FACT_KEYS):
+                problems.append(f"{where}: keys are {sorted(fact)}, want {sorted(FACT_KEYS)}")
+            if not isinstance(fact.get("fact"), str) or not fact.get("fact", "").strip():
+                problems.append(f"{where}: the fact is empty")
+            if not fact.get("support"):
+                problems.append(f"{where}: no supporting span")
+            for support in fact.get("support") or []:
+                key = (support.get("doc_id"), support.get("start"), support.get("end"))
+                span = spans.get(key)
+                if set(support) != set(SUPPORT_KEYS):
+                    problems.append(f"{where}: support keys are {sorted(support)}, want {sorted(SUPPORT_KEYS)}")
+                if span is None:
+                    problems.append(f"{where}: {key[0]} [{key[1]}:{key[2]}] is not an answer span of {entry_id}")
+                elif span.get("grade") != "direct":
+                    problems.append(f"{where}: {key[0]} [{key[1]}:{key[2]}] is {span.get('grade')}, not direct")
+                elif not support.get("quote") or support["quote"] not in (span.get("quote") or ""):
+                    problems.append(f"{where}: the quote is not inside {key[0]} [{key[1]}:{key[2]}]: {str(support.get('quote'))[:80]!r}")
+    for entry_id in originals:
+        if entry_id not in seen:
+            problems.append(f"{entry_id}: no facts")
     return problems
 
 

@@ -1,0 +1,412 @@
+"""Generation eval: answer every bank question with the pipeline and record what judging it needs.
+
+Each entry is embedded, retrieved with the strategy in one scope, cut to the
+top k, put into the prompt, and generated at the run's settings, one question
+at a time. The run record keeps, per question, the k passages the model saw
+(by point and `(doc_id, start, end)`), whether they contain a gold span under
+the strict criterion, the full answer and its citations, the request's
+outcome, and the stage durations read from the question's span tree.
+
+Each question is its own trace (a `rag.question` root), so a question's
+spans can be listed by its `trace_id`.
+
+The deterministic checks (`checks`) and the report tables are recomputed from
+the record, without a server or a model.
+"""
+
+import json
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from onprem_llm_evals.chat import ChatRequest, call, describe_server, request_result
+from onprem_llm_evals.host import memory_free_percent, swap_usage
+from onprem_llm_evals.load import percentile
+from onprem_llm_evals.rag import embed, language, prompt, rerank, score, stages
+from onprem_llm_evals.rag.ask import (
+    DEFAULT_DEPTH,
+    DEFAULT_STRATEGY,
+    describe_retrieval,
+    index_workload,
+    open_retriever,
+    ranked_passages,
+    retrieval_workload,
+    sources,
+)
+from onprem_llm_evals.rag.index import read_index
+from onprem_llm_evals.rag.retrieval_eval import GOLD, SCOPES, load_valid_bank, passages, table
+from onprem_llm_evals.rag.strategies import Strategy
+from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, read_run, write_run
+from onprem_llm_evals.trace import Tracer
+
+COMMAND = "rag eval-generation"
+DEFAULT_K = 5
+DEFAULT_SCOPE = "corpus"
+DEFAULT_MAX_TOKENS = 512
+GOLD_IN_PASSAGES = "strict: some gold span lies entirely inside the union of the k passages from its document"
+CHECKS = {
+    "answered": "the request succeeded, the answer is not empty, and generation did not stop at max_tokens",
+    "abstained": "the answer contains an abstention sentence of the prompt (either language)",
+    "citations_in_range": "every cited number is between 1 and k (true when nothing is cited)",
+    "cites_direct_gold": "the cited passages contain a direct gold span (strict)",
+    "chinese": (
+        "zh-TW questions only: outside code, at least one CJK character and at least as many CJK characters "
+        "as Latin words"
+    ),
+    "no_simplified": "zh-TW questions only: the answer uses none of the table's Simplified-only characters",
+}
+ALL = "all"
+SAMPLE_EVERY = 25
+
+
+@dataclass(frozen=True)
+class GenerationSettings:
+    bank: Path
+    rag_dir: Path
+    collection: str
+    model: str
+    strategy: Strategy = field(default_factory=lambda: Strategy(DEFAULT_STRATEGY, rerank.Settings()))
+    k: int = DEFAULT_K
+    scope: str = DEFAULT_SCOPE
+    depth: int = DEFAULT_DEPTH
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    temperature: float = 0.0
+
+
+def _host() -> dict[str, Any]:
+    return {"memory_free_percent": memory_free_percent(), "swap": swap_usage()}
+
+
+def gold_in_passages(answers: Sequence[dict[str, Any]], given: Sequence[dict[str, Any]]) -> dict[str, bool]:
+    """Per gold set, whether the passages contain one of its spans (strict)."""
+    found = {}
+    for gold in GOLD:
+        spans = [s for s in answers if gold == "all" or s["grade"] == gold]
+        found[gold] = score.strict_rank(passages(spans), passages(given)) is not None
+    return found
+
+
+async def evaluate(
+    settings: GenerationSettings,
+    llm_client: httpx.AsyncClient,
+    embed_client: httpx.AsyncClient,
+    qdrant_client: httpx.AsyncClient,
+    server_manifest: Path,
+    embedding_manifest: Path,
+    runs_dir: Path,
+    rerank_client: httpx.AsyncClient | None = None,
+    reranker_manifest: Path = rerank.DEFAULT_MANIFEST,
+    rerank_cache: Path | None = None,
+    on_question: Callable[[int, int], None] | None = None,
+) -> int:
+    if settings.scope not in SCOPES:
+        raise ValueError(f"unknown scope {settings.scope!r}; known: {list(SCOPES)}")
+    if not 1 <= settings.k <= settings.depth:
+        raise ValueError(f"k must be between 1 and the depth {settings.depth}, got {settings.k}")
+    index = read_index(settings.rag_dir, settings.collection)
+    client = describe_client()
+    entries, bank = load_valid_bank(settings.bank, settings.rag_dir, settings.collection, index)
+    embedding = embed.EmbeddingSettings.for_model(index["embedding"]["model"])
+    samples = [{"question": 0, **_host()}]
+
+    tracer = Tracer()
+    server, warning = await describe_server(llm_client, server_manifest)
+    if warning:
+        print(warning, file=sys.stderr)
+    embedding_server, vector_db = await describe_retrieval(
+        index, embed_client, qdrant_client, embedding_manifest, settings.collection
+    )
+    retriever, environment = await open_retriever(
+        settings.strategy, index, settings.collection, qdrant_client, tracer,
+        rerank_client, reranker_manifest, rerank_cache,
+    )
+    results, roots = [], []
+    request = None
+    for number, entry in enumerate(entries, start=1):
+        attributes = {"id": entry["id"], "corpus": entry["corpus"], "language": entry["language"]}
+        with tracer.span("rag.question", attributes=attributes) as root:
+            with tracer.span("rag.embed_query", root, {"model": embedding.model}) as embed_span:
+                query = await embed.embed(embed_client, embedding.model, embedding.query_prefix + entry["question"])
+                embed_span.attributes["tokens"] = query.tokens
+            rankings = await retriever.rank(
+                entry["question"], entry["corpus"], query.vector, settings.depth, [settings.scope], tracer, root
+            )
+            hits = rankings[settings.scope][: settings.k]
+            request = ChatRequest(
+                model=settings.model,
+                messages=prompt.messages(entry["question"], sources(hits)),
+                max_tokens=settings.max_tokens,
+                temperature=settings.temperature,
+                stream=True,
+            )
+            result = await call(llm_client, request, tracer, parent=root)
+        given = ranked_passages(hits)
+        outcome = request_result(result)
+        del outcome["trace_id"]
+        results.append({
+            **{key: entry[key] for key in ("id", "corpus", "language", "type", "names_api", "variant_of", "question")},
+            "answers": entry["answers"],
+            "trace_id": root.trace_id,
+            "query_tokens": query.tokens,
+            "passages": given,
+            "gold_in_passages": gold_in_passages(entry["answers"], given),
+            "answer": result.content,
+            "cited": prompt.cited_numbers(result.content) if result.error is None else [],
+            **outcome,
+        })
+        roots.append(root.span_id)
+        if number % SAMPLE_EVERY == 0 or number == len(entries):
+            samples.append({"question": number, **_host()})
+            print(f"answered {number}/{len(entries)}", file=sys.stderr)
+        if on_question:
+            on_question(number, len(entries))
+    trace = tracer.to_jsonl_records()
+    by_span = {span["span_id"]: span for span in trace}
+    for question, root_id in zip(results, roots):
+        question["durations"] = stages.durations(trace, by_span[root_id])
+
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "command": COMMAND,
+        "started_at": tracer.started_at(),
+        "environment": {
+            "client": client,
+            "server": server,
+            "embedding_server": embedding_server,
+            "vector_db": vector_db,
+            **environment,
+        },
+        "workload": {
+            "questions": bank,
+            "index": index_workload(index),
+            "retrieval": {
+                **retrieval_workload(settings.strategy, settings.depth, embedding),
+                "k": settings.k,
+                "scope": {"name": settings.scope, "definition": SCOPES[settings.scope]},
+            },
+            "prompt": prompt.describe(),
+            "request": request.parameters() if request else None,
+            "concurrency": 1,
+            "scoring": {"gold_in_passages": GOLD_IN_PASSAGES, "gold": GOLD, "checks": CHECKS,
+                        "simplified_only_characters": len(language.SIMPLIFIED_ONLY)},
+        },
+        "observations": {"memory": samples},
+        "results": {
+            "questions": results,
+            **({"rerank_cache": retriever.cache.describe()} if retriever.cache else {}),
+        },
+    }
+    for line in report(record):
+        print(line)
+    run_id, run_dir = new_run_dir(runs_dir, tracer)
+    record = {"run_id": run_id, **record}
+    write_run(run_dir, record, tracer)
+    print(f"run_id={run_id} dir={run_dir}")
+    return 1 if any(q["error"] for q in results) else 0
+
+
+def checks(question: dict[str, Any]) -> dict[str, bool | None]:
+    """The deterministic checks of one recorded answer; zh-TW-only checks are None on English."""
+    answer, k = question["answer"], len(question["passages"])
+    cited = [n for n in question["cited"] if 1 <= n <= k]
+    direct = [s for s in question["answers"] if s["grade"] == "direct"]
+    chinese = question["language"] == "zh-TW"
+    return {
+        "answered": question["error"] is None and bool(answer.strip()) and question["finish_reason"] != "length",
+        "abstained": prompt.abstention(answer) is not None,
+        "citations_in_range": len(cited) == len(question["cited"]),
+        "cites_direct_gold": score.strict_rank(
+            passages(direct), passages([question["passages"][n - 1] for n in cited])
+        ) is not None,
+        "chinese": language.is_chinese(answer) if chinese else None,
+        "no_simplified": not language.simplified_only(answer) if chinese else None,
+    }
+
+
+def _groups(results: list[dict[str, Any]]) -> list[tuple[str, str, list[dict[str, Any]]]]:
+    """`(corpus, language, questions)`: per corpus, each language in it and, when
+    it has more than one, all of them; then the same over all corpora."""
+    corpora = list(dict.fromkeys(q["corpus"] for q in results))
+    rows = []
+    for corpus in [*corpora, ALL]:
+        members = [q for q in results if corpus in (ALL, q["corpus"])]
+        languages = list(dict.fromkeys(q["language"] for q in members))
+        for lang in languages:
+            rows.append((corpus, lang, [q for q in members if q["language"] == lang]))
+        if len(languages) > 1:
+            rows.append((corpus, ALL, members))
+    return rows
+
+
+def _count(members: list[dict[str, Any]], test: Callable[[dict[str, Any]], bool]) -> int:
+    return sum(1 for q in members if test(q))
+
+
+def check_rows(results: list[dict[str, Any]]) -> list[list[str]]:
+    header = ["corpus", "language", "n", *CHECKS]
+    body = []
+    for corpus, lang, members in _groups(results):
+        computed = [checks(q) for q in members]
+        cells = []
+        for name in CHECKS:
+            values = [c[name] for c in computed if c[name] is not None]
+            cells.append(f"{sum(values)}/{len(values)}" if values else "-")
+        body.append([corpus, lang, str(len(members)), *cells])
+    return [header, *body]
+
+
+def hit_rows(results: list[dict[str, Any]]) -> list[list[str]]:
+    header = ["corpus", "language", "n", "hit", "hit:abstained", "hit:cites_gold", "miss", "miss:abstained",
+              "miss:answered", "hit(all gold)"]
+    body = []
+    for corpus, lang, members in _groups(results):
+        hit = [q for q in members if q["gold_in_passages"]["direct"]]
+        miss = [q for q in members if not q["gold_in_passages"]["direct"]]
+        body.append([
+            corpus, lang, str(len(members)), str(len(hit)),
+            str(_count(hit, lambda q: checks(q)["abstained"])),
+            str(_count(hit, lambda q: checks(q)["cites_direct_gold"])),
+            str(len(miss)),
+            str(_count(miss, lambda q: checks(q)["abstained"])),
+            str(_count(miss, lambda q: checks(q)["answered"] and not checks(q)["abstained"])),
+            str(_count(members, lambda q: q["gold_in_passages"]["all"])),
+        ])
+    return [header, *body]
+
+
+def stage_rows(results: list[dict[str, Any]]) -> list[list[str]]:
+    """Mean, median, p90, and share of the summed total time per stage row."""
+    total = sum(q["durations"]["total_ms"] for q in results)
+    header = ["stage", "n", "mean_ms", "median_ms", "p90_ms", "share"]
+    body = []
+    for name, plus, minus in (*stages.TABLE, ("total", ("total_ms",), ())):
+        values = [v for q in results if (v := stages.table_value(q["durations"], plus, minus)) is not None]
+        if not values:
+            continue
+        body.append([
+            name, str(len(values)), f"{sum(values) / len(values):.1f}", f"{percentile(values, 50):.1f}",
+            f"{percentile(values, 90):.1f}", f"{100 * sum(values) / total:.1f}%" if total else "-",
+        ])
+    return [header, *body]
+
+
+def report(record: dict[str, Any]) -> list[str]:
+    results = record["results"]["questions"]
+    retrieval = record["workload"]["retrieval"]
+    lines = [
+        f"strategy={retrieval['strategy']['name']} k={retrieval['k']} scope={retrieval['scope']['name']} "
+        f"template={record['workload']['prompt']['template_sha256'][:12]} questions={len(results)}",
+        "",
+        "-- deterministic checks: passed / applicable (" + "; ".join(f"{k}: {v}" for k, v in CHECKS.items()) + ")",
+        *table(check_rows(results)),
+        "",
+        "-- direct gold in the k passages given (strict), and what the answer did",
+        *table(hit_rows(results)),
+        "",
+        "-- stage durations per question, from the trace; share is of the summed total",
+        *table(stage_rows(results)),
+    ]
+    return lines
+
+
+def read_generation_run(runs_dir: Path, run_id: str) -> dict[str, Any]:
+    record = read_run(runs_dir / run_id)
+    if record.get("command") != COMMAND:
+        raise ValueError(f"run {run_id} is a {record.get('command')!r} run, not {COMMAND!r}")
+    return record
+
+
+def print_report(runs_dir: Path, run_id: str) -> int:
+    record = read_generation_run(runs_dir, run_id)
+    print(f"run {run_id}: {record['workload']['questions']['path']} "
+          f"sha256={record['workload']['questions']['sha256'][:12]}")
+    for line in report(record):
+        print(line)
+    return 0
+
+
+def _parse_flag(text: str) -> tuple[str, bool]:
+    name, sep, value = text.partition("=")
+    if not sep or name not in CHECKS or value not in ("true", "false"):
+        raise ValueError(f"--check takes NAME=true or NAME=false with NAME one of {list(CHECKS)}; got {text!r}")
+    return name, value == "true"
+
+
+def select(
+    results: list[dict[str, Any]],
+    corpus: str | None = None,
+    lang: str | None = None,
+    hit: bool | None = None,
+    gold: str = "direct",
+    wanted: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """The questions in one cell: every given filter must hold."""
+    conditions = [_parse_flag(text) for text in wanted]
+    chosen = []
+    for q in results:
+        computed = checks(q)
+        if corpus and q["corpus"] != corpus or lang and q["language"] != lang:
+            continue
+        if hit is not None and q["gold_in_passages"][gold] != hit:
+            continue
+        if any(computed[name] is None or computed[name] != value for name, value in conditions):
+            continue
+        chosen.append(q)
+    return chosen
+
+
+def _span_tree(spans: list[dict[str, Any]], trace_id: str) -> list[str]:
+    mine = [s for s in spans if s["trace_id"] == trace_id]
+    depth = {}
+    lines = []
+    for span in sorted(mine, key=lambda s: s["start_ns"]):
+        depth[span["span_id"]] = depth.get(span["parent_id"], -1) + 1
+        attributes = {k: v for k, v in span["attributes"].items() if not k.startswith("gen_ai.request")}
+        lines.append(f"    {'  ' * depth[span['span_id']]}{span['name']} "
+                     f"{(span['end_ns'] - span['start_ns']) / 1e6:.1f} ms {attributes}")
+    return lines
+
+
+def print_answers(
+    runs_dir: Path,
+    run_id: str,
+    corpus: str | None,
+    lang: str | None,
+    hit: bool | None,
+    gold: str,
+    wanted: Sequence[str],
+    show_trace: bool,
+) -> int:
+    """Each question in the cell with its trace id, checks, passages, and full answer."""
+    record = read_generation_run(runs_dir, run_id)
+    chosen = select(record["results"]["questions"], corpus, lang, hit, gold, wanted)
+    spans = read_trace(runs_dir / run_id) if show_trace else []
+    print(f"run {run_id}: {len(chosen)} of {len(record['results']['questions'])} questions")
+    for q in chosen:
+        computed = checks(q)
+        print()
+        print(f"[{q['id']}] trace_id={q['trace_id']} {q['corpus']} {q['language']} "
+              f"gold_in_passages={q['gold_in_passages']} finish={q['finish_reason']} "
+              f"tokens={q['prompt_tokens']}+{q['completion_tokens']}")
+        print(f"  question: {q['question']}")
+        print("  checks: " + " ".join(f"{k}={v}" for k, v in computed.items() if v is not None))
+        for item in q["passages"]:
+            mark = "cited" if item["rank"] in q["cited"] else "     "
+            print(f"  [{item['rank']}] {mark} {item['score']:.4f} {item['doc_id']} [{item['start']}:{item['end']}]")
+        print("  durations: " + " ".join(f"{k}={v:.1f}" for k, v in q["durations"].items()))
+        print("  answer:")
+        for line in (q["answer"] or q["error"] or "").splitlines():
+            print(f"    | {line}")
+        if show_trace:
+            print("  trace:")
+            for line in _span_tree(spans, q["trace_id"]):
+                print(line)
+    return 0
+
+
+def read_trace(run_dir: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]

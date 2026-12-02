@@ -22,7 +22,8 @@ from onprem_llm_evals.trace import Span, Tracer
 
 FIRST_STAGES = ("dense", "bm25", "hybrid")
 RRF_K = 60
-POINT_FIELDS = ["corpus", "doc_id", "start", "end", "tokens", "text"]
+# BM25 hits carry these payload fields; `path` and `headings` label a passage in a prompt.
+POINT_FIELDS = ["corpus", "doc_id", "path", "start", "end", "headings", "tokens", "text"]
 
 
 @dataclass(frozen=True)
@@ -122,25 +123,29 @@ class Retriever:
             scope_corpus = corpus if scope == "corpus" else None
             attributes = {"scope": scope, "corpus": scope_corpus, "depth": depth, "strategy": self.strategy.label}
             with tracer.span("rag.retrieve", parent, attributes) as span:
-                rankings[scope] = await self._first_stage(question, scope_corpus, vector, depth)
+                rankings[scope] = await self._first_stage(question, scope_corpus, vector, depth, tracer, span)
                 span.attributes["hits"] = len(rankings[scope])
         if self.strategy.reranker:
             rankings = await self._rerank(question, rankings, tracer, parent)
         return rankings
 
     async def _first_stage(
-        self, question: str, corpus: str | None, vector: list[float], depth: int
+        self, question: str, corpus: str | None, vector: list[float], depth: int, tracer: Tracer, parent: Span
     ) -> list[qdrant.Hit]:
+        """Each list and the fusion is its own child span, so their times add up to the stage's."""
         lists = []
         if self.strategy.first in ("dense", "hybrid"):
-            lists.append(await qdrant.search(self.qdrant_client, self.collection, vector, depth, corpus))
+            with tracer.span("rag.dense", parent):
+                lists.append(await qdrant.search(self.qdrant_client, self.collection, vector, depth, corpus))
         if self.strategy.uses_bm25:
-            lists.append([
-                qdrant.Hit(point_id, score, self.payloads[point_id])
-                for point_id, score in self.indexes[corpus].search(question, depth)
-            ])
+            with tracer.span("rag.bm25", parent):
+                lists.append([
+                    qdrant.Hit(point_id, score, self.payloads[point_id])
+                    for point_id, score in self.indexes[corpus].search(question, depth)
+                ])
         if self.strategy.first == "hybrid":
-            return fuse(lists, self.strategy.rrf_k, depth)
+            with tracer.span("rag.fuse", parent):
+                return fuse(lists, self.strategy.rrf_k, depth)
         return lists[0]
 
     async def _rerank(

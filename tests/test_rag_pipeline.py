@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from onprem_llm_evals import runs
-from onprem_llm_evals.rag import bm25, cli, prompt
+from onprem_llm_evals.rag import bm25, cli, generation_eval, prompt
 from onprem_llm_evals.rag.ask import IndexMismatch, check_embedding_server
 from onprem_llm_evals.rag.qdrant import Hit
 from onprem_llm_evals.rag.strategies import fuse
@@ -150,6 +150,7 @@ class Servers:
         self.chat_bodies: list[dict] = []
         self.embedded: list[str] = []
         self.reranked: list[dict] = []
+        self.answer = lambda question: ANSWER
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         port = request.url.port
@@ -182,7 +183,8 @@ class Servers:
         body = json.loads(request.content)
         self.chat_bodies.append(body)
         events = [
-            {"choices": [{"delta": {"content": ANSWER}, "finish_reason": None}]},
+            {"choices": [{"delta": {"content": self.answer(body["messages"][-1]["content"].rpartition("Question: ")[2])},
+                          "finish_reason": None}]},
             {"choices": [{"delta": {}, "finish_reason": "stop"}]},
             {"choices": [], "usage": {"prompt_tokens": 300, "completion_tokens": 12}},
         ]
@@ -409,11 +411,17 @@ def test_index_refuses_an_overlap_for_a_structural_chunker(workspace, capsys):
     assert "no overlap" in capsys.readouterr().err
 
 
+def pipeline_flags(workspace: Path) -> list[str]:
+    """The test index is `rag-baseline`; the reranker's manifest and cache live in the workspace."""
+    return [*flags(workspace), "--collection", "rag-baseline", "--server-manifest", str(workspace / "manifest.json"),
+            "--model", LLM_MODEL, "--reranker-manifest", str(workspace / "reranker-manifest.json"),
+            "--rerank-cache", str(workspace / "cache.sqlite")]
+
+
 def ask(workspace: Path, servers: Servers, question: str, *extra: str) -> tuple[int, dict, list[dict]]:
     before = set(run_dirs(workspace))
     code = cli.main(
-        ["ask", question, *flags(workspace), "--server-manifest", str(workspace / "manifest.json"),
-         "--model", LLM_MODEL, *extra],
+        ["ask", question, *pipeline_flags(workspace), *extra],
         transport=servers.transport(),
     )
     (run_dir,) = set(run_dirs(workspace)) - before
@@ -431,7 +439,7 @@ def test_ask_prints_sources_and_records_everything_that_shapes_the_answer(worksp
     out = capsys.readouterr().out
 
     assert code == 0
-    assert "Retrieved 3 of k=3 from all corpora" in out
+    assert "Retrieved 3 of k=3 from all corpora (hybrid+rerank)" in out
     assert "[1] score=" in out
     assert ANSWER in out
     assert "[1] cited: " in out
@@ -448,9 +456,13 @@ def test_ask_prints_sources_and_records_everything_that_shapes_the_answer(worksp
     workload = record["workload"]
     assert record["command"] == "rag ask"
     assert workload["question"] == "How do I split an array into groups?"
-    assert workload["retrieval"] == {"k": 3, "corpus": None, "distance": "Cosine",
-                                     "search_params": {"exact": True}, "query_prefix": ""}
+    retrieval = workload["retrieval"]
+    assert {key: retrieval[key] for key in ("k", "corpus", "depth", "distance", "search_params", "query_prefix")} == {
+        "k": 3, "corpus": None, "depth": 200, "distance": "Cosine", "search_params": {"exact": True}, "query_prefix": "",
+    }
+    assert retrieval["strategy"]["name"] == "hybrid+rerank"
     assert workload["prompt"]["template_sha256"] == prompt.TEMPLATE_SHA256
+    assert workload["prompt"]["abstention"] == prompt.ABSTENTION
     assert workload["index"]["chunker"]["size"] == 200
     assert workload["index"]["corpora"][0]["commit"]
     assert workload["index"]["embedding_server_manifest"]["model"]["id"] == EMBED_MODEL
@@ -459,19 +471,46 @@ def test_ask_prints_sources_and_records_everything_that_shapes_the_answer(worksp
     assert environment["server"]["manifest"]["model"]["id"] == LLM_MODEL
     assert environment["embedding_server"]["manifest"]["model"]["id"] == EMBED_MODEL
     assert environment["vector_db"]["version"] == "1.20.2"
+    assert environment["reranker_server"]["manifest"]["model"]["id"] == RERANK_MODEL
     results = record["results"]
-    assert [hit["number"] for hit in results["retrieved"]] == [1, 2, 3]
+    assert [hit["rank"] for hit in results["retrieved"]] == [1, 2, 3]
     assert results["cited"] == [1, 2, 9]
     assert results["cited_unknown"] == [9]
-    assert set(results["durations"]) == {"embed_query_ms", "retrieve_ms", "generate_ms", "total_ms"}
+    assert [hit["first_stage_rank"] >= 1 for hit in results["retrieved"]] == [True] * 3
+    assert set(results["durations"]) == {
+        "total_ms", "embed_ms", "retrieve_ms", "dense_ms", "bm25_ms", "fuse_ms", "rerank_ms",
+        "generate_ms", "prefill_ms", "decode_ms",
+    }
 
     by_name = {span["name"]: span for span in spans}
     root = by_name["rag.ask"]
-    for name in ("rag.embed_query", "rag.retrieve", "chat.completions"):
+    for name in ("rag.embed_query", "rag.retrieve", "rag.rerank", "chat.completions"):
         assert by_name[name]["parent_id"] == root["span_id"]
         assert by_name[name]["trace_id"] == root["trace_id"]
+    for name in ("rag.dense", "rag.bm25", "rag.fuse"):
+        assert by_name[name]["parent_id"] == by_name["rag.retrieve"]["span_id"]
+    assert by_name["rag.read_points"]["parent_id"] is None
     assert by_name["rag.embed_query"]["end_ns"] <= by_name["rag.retrieve"]["start_ns"]
-    assert by_name["rag.retrieve"]["end_ns"] <= by_name["chat.completions"]["start_ns"]
+    assert by_name["rag.retrieve"]["end_ns"] <= by_name["rag.rerank"]["start_ns"]
+    assert by_name["rag.rerank"]["end_ns"] <= by_name["chat.completions"]["start_ns"]
+
+
+def test_ask_runs_any_strategy_and_records_only_the_stages_it_ran(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+
+    code, record, spans = ask(workspace, servers, "How do I split an array into groups?",
+                              "--strategy", "dense", "--no-rerank", "-k", "2")
+
+    assert code == 0
+    assert record["workload"]["retrieval"]["strategy"] == {"name": "dense", "first_stage": "dense"}
+    assert "reranker_server" not in record["environment"]
+    assert not servers.reranked
+    assert set(record["results"]["durations"]) == {
+        "total_ms", "embed_ms", "retrieve_ms", "dense_ms", "generate_ms", "prefill_ms", "decode_ms",
+    }
+    assert {span["name"] for span in spans} >= {"rag.ask", "rag.dense", "chat.completions"}
+    assert not {"rag.bm25", "rag.fuse", "rag.rerank", "rag.read_points"} & {span["name"] for span in spans}
 
 
 def test_ask_with_a_corpus_retrieves_only_from_it(workspace, capsys):
@@ -491,8 +530,7 @@ def test_ask_refuses_a_corpus_that_is_not_indexed(workspace, capsys):
     build_index(workspace, servers, "--corpus", "alpha")
 
     code = cli.main(
-        ["ask", "q", *flags(workspace), "--corpus", "beta",
-         "--server-manifest", str(workspace / "manifest.json")],
+        ["ask", "q", *pipeline_flags(workspace), "--corpus", "beta"],
         transport=servers.transport(),
     )
 
@@ -911,3 +949,108 @@ def test_cited_numbers_ignores_indexes_in_code_and_after_names():
     )
     assert prompt.cited_numbers(answer) == [2, 3]
     assert prompt.cited_numbers("state 會被保留[4]，也可以重置[1][5]。") == [4, 1, 5]
+
+
+def eval_generation(workspace: Path, servers: Servers, *extra: str) -> tuple[int, dict, list[dict]]:
+    before = set(run_dirs(workspace))
+    code = cli.main(
+        ["eval-generation", *pipeline_flags(workspace), "--bank", str(workspace / "bank.jsonl"), *extra],
+        transport=servers.transport(),
+    )
+    (run_dir,) = set(run_dirs(workspace)) - before
+    record = json.loads((run_dir / "run.json").read_text())
+    spans = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    return code, record, spans
+
+
+GENERATED = {
+    "split an array into groups": "Use chunk [1][2]. See [7].",
+    "cpu and memory limits": prompt.ABSTENTION["en"],
+    "如何限制 cpu 與記憶體": "设置 cpu 与内存限制 [1]。",
+}
+
+
+def test_eval_generation_records_what_judging_an_answer_needs(workspace, capsys):
+    servers = Servers()
+    servers.answer = GENERATED.__getitem__
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+    capsys.readouterr()
+
+    code, record, spans = eval_generation(workspace, servers, "-k", "2")
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert record["command"] == "rag eval-generation"
+    workload = record["workload"]
+    assert workload["retrieval"]["k"] == 2 and workload["retrieval"]["depth"] == 200
+    assert workload["retrieval"]["scope"]["name"] == "corpus"
+    assert workload["retrieval"]["strategy"]["name"] == "hybrid+rerank"
+    assert workload["prompt"]["template_sha256"] == prompt.TEMPLATE_SHA256
+    assert workload["request"] == {"model": LLM_MODEL, "max_tokens": 512, "temperature": 0.0, "stream": True,
+                                   "stream_options": {"include_usage": True}}
+    assert workload["questions"]["entries"] == 3
+    assert set(record["environment"]) == {"client", "server", "embedding_server", "vector_db", "reranker_server"}
+
+    by_id = {q["id"]: q for q in record["results"]["questions"]}
+    assert list(by_id) == ["a1", "b1", "b1-zh"]
+    for question in by_id.values():
+        assert [p["rank"] for p in question["passages"]] == [1, 2]
+        assert {p["doc_id"].split("/")[0] for p in question["passages"]} == {question["corpus"]}
+        assert question["finish_reason"] == "stop" and question["prompt_tokens"] == 300
+        assert set(question["durations"]) >= {"embed_ms", "dense_ms", "bm25_ms", "fuse_ms", "rerank_ms",
+                                              "prefill_ms", "decode_ms", "total_ms"}
+    assert by_id["a1"]["answer"] == GENERATED["split an array into groups"]
+    assert by_id["a1"]["cited"] == [1, 2, 7]
+    assert by_id["b1"]["gold_in_passages"] == {"direct": True, "all": True}
+    assert len(servers.chat_bodies) == 3
+    assert all(body["messages"][1]["content"].count("\n\n[") == 2 for body in servers.chat_bodies)
+
+    roots = [span for span in spans if span["name"] == "rag.question"]
+    assert [root["parent_id"] for root in roots] == [None] * 3
+    assert [root["trace_id"] for root in roots] == [q["trace_id"] for q in by_id.values()]
+    assert len({root["trace_id"] for root in roots}) == 3
+
+    a1, b1, zh = (generation_eval.checks(by_id[i]) for i in ("a1", "b1", "b1-zh"))
+    assert not a1["citations_in_range"] and a1["chinese"] is None
+    assert b1["abstained"] and b1["answered"] and b1["citations_in_range"]
+    assert zh["chinese"] and not zh["no_simplified"]
+    assert "-- deterministic checks" in out and "-- stage durations per question" in out
+
+    run_id = record["run_id"]
+    runs_flags = ["--runs-dir", str(workspace / "runs")]
+    assert cli.main(["eval-generation-report", run_id, *runs_flags]) == 0
+    report = capsys.readouterr().out
+    assert "rerank" in report and "prefill" in report and "share" in report
+
+    assert cli.main(["eval-answers", run_id, *runs_flags, "--check", "abstained=true"]) == 0
+    listed = capsys.readouterr().out
+    assert "1 of 3 questions" in listed and "[b1] trace_id=" in listed
+
+    assert cli.main(["eval-answers", run_id, *runs_flags, "--language", "zh-TW",
+                     "--check", "no_simplified=false", "--trace"]) == 0
+    listed = capsys.readouterr().out
+    assert "[b1-zh]" in listed and "rag.rerank" in listed and "chat.completions" in listed
+    assert "| 设置 cpu 与内存限制 [1]。" in listed
+
+    assert cli.main(["eval-answers", run_id, *runs_flags, "--check", "bogus=true"]) == 2
+
+    _, again, _ = eval_generation(workspace, servers, "-k", "2")
+    assert again["results"]["rerank_cache"]["misses"] == 0
+    assert [q["answer"] for q in again["results"]["questions"]] == [q["answer"] for q in by_id.values()]
+    assert runs.differences(record, again) == []
+
+
+def test_eval_generation_takes_a_scope_and_any_strategy(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+
+    code, record, spans = eval_generation(workspace, servers, "--scope", "all", "--strategy", "dense", "--no-rerank")
+
+    assert code == 0
+    assert record["workload"]["retrieval"]["scope"]["name"] == "all"
+    assert record["workload"]["retrieval"]["strategy"]["name"] == "dense"
+    assert not servers.reranked
+    assert all(len(q["passages"]) == 5 for q in record["results"]["questions"])
+    assert "rag.rerank" not in {span["name"] for span in spans}

@@ -9,9 +9,26 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.rag import bm25, chunk_stats, embed, eval_compare, qdrant, questions, rerank, retrieval_eval
+from onprem_llm_evals.rag import (
+    bm25,
+    chunk_stats,
+    embed,
+    eval_compare,
+    generation_eval,
+    qdrant,
+    questions,
+    rerank,
+    retrieval_eval,
+)
 from onprem_llm_evals.rag.strategies import FIRST_STAGES, RRF_K, Strategy
-from onprem_llm_evals.rag.ask import AskSettings, IndexMismatch, ask
+from onprem_llm_evals.rag.ask import (
+    DEFAULT_COLLECTION as PIPELINE_COLLECTION,
+    DEFAULT_DEPTH as PIPELINE_DEPTH,
+    DEFAULT_STRATEGY as PIPELINE_STRATEGY,
+    AskSettings,
+    IndexMismatch,
+    ask,
+)
 from onprem_llm_evals.rag.chunk import CHUNKERS, make_chunker
 from onprem_llm_evals.rag.corpus import (
     DEFAULT_CORPORA_DIR,
@@ -60,6 +77,45 @@ def _add_index_flags(parser: argparse.ArgumentParser, collection: str | None = D
     parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
 
 
+def _add_strategy_flags(parser: argparse.ArgumentParser, first: str, rerank_on: bool) -> None:
+    parser.add_argument("--strategy", choices=FIRST_STAGES, default=first, help=f"first-stage retrieval; default {first}")
+    parser.add_argument(
+        "--rerank", action=argparse.BooleanOptionalAction, default=rerank_on,
+        help=f"rerank the first stage's top N (dense or hybrid); default {'on' if rerank_on else 'off'}",
+    )
+    parser.add_argument("--rerank-top", type=int, default=rerank.DEFAULT_TOP)
+    parser.add_argument("--rrf-k", type=int, default=RRF_K, help="hybrid: the reciprocal rank fusion constant")
+    parser.add_argument("--bm25-k1", type=float, default=bm25.K1)
+    parser.add_argument("--bm25-b", type=float, default=bm25.B)
+    parser.add_argument("--reranker-base-url", default=rerank.DEFAULT_BASE_URL)
+    parser.add_argument("--reranker-model", default=rerank.DEFAULT_MODEL)
+    parser.add_argument("--reranker-manifest", type=Path, default=rerank.DEFAULT_MANIFEST)
+    parser.add_argument("--rerank-cache", type=Path, default=rerank.DEFAULT_CACHE,
+                        help="scores of pairs already scored by the same model, revision, and dtype")
+    parser.add_argument("--no-rerank-cache", action="store_true", help="score every pair on the server")
+
+
+def _strategy(args: argparse.Namespace) -> Strategy:
+    return Strategy(
+        first=args.strategy,
+        reranker=rerank.Settings(args.reranker_model, args.rerank_top) if args.rerank else None,
+        bm25_settings=bm25.Settings(args.bm25_k1, args.bm25_b),
+        rrf_k=args.rrf_k,
+    )
+
+
+def _add_generation_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-url", default=chat.DEFAULT_BASE_URL)
+    parser.add_argument("--model", default=chat.DEFAULT_MODEL)
+    parser.add_argument("--max-tokens", type=int, default=generation_eval.DEFAULT_MAX_TOKENS)
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
+    parser.add_argument(
+        "--depth", type=int, default=PIPELINE_DEPTH,
+        help=f"passages each first-stage list ranks before fusion and rerank; default {PIPELINE_DEPTH}",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -88,15 +144,12 @@ def build_parser() -> argparse.ArgumentParser:
     index_parser.add_argument("--embedding-concurrency", type=int, default=embed.DEFAULT_CONCURRENCY)
 
     ask_parser = commands.add_parser("ask", help="retrieve passages and answer with citations")
-    _add_index_flags(ask_parser)
+    _add_index_flags(ask_parser, collection=PIPELINE_COLLECTION)
     ask_parser.add_argument("question")
     ask_parser.add_argument("--corpus", help="retrieve from this corpus only")
-    ask_parser.add_argument("-k", type=int, default=5)
-    ask_parser.add_argument("--base-url", default=chat.DEFAULT_BASE_URL)
-    ask_parser.add_argument("--model", default=chat.DEFAULT_MODEL)
-    ask_parser.add_argument("--max-tokens", type=int, default=512)
-    ask_parser.add_argument("--temperature", type=float, default=0.0)
-    ask_parser.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
+    ask_parser.add_argument("-k", type=int, default=generation_eval.DEFAULT_K)
+    _add_generation_flags(ask_parser)
+    _add_strategy_flags(ask_parser, PIPELINE_STRATEGY, rerank_on=True)
 
     verify_parser = commands.add_parser(
         "verify-search",
@@ -124,6 +177,9 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         sub = question_commands.add_parser(name, help=text)
         sub.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
+        if name == "check":
+            sub.add_argument("--facts", type=Path,
+                             help=f"the key facts file, checked against the bank; default: {questions.FACTS_NAME} next to the bank")
         sub.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
         sub.add_argument("--collection", default=DEFAULT_COLLECTION)
 
@@ -133,18 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_index_flags(eval_parser)
     eval_parser.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
     eval_parser.add_argument("--depth", type=int, default=retrieval_eval.DEFAULT_DEPTH)
-    eval_parser.add_argument("--strategy", choices=FIRST_STAGES, default="dense", help="first-stage retrieval")
-    eval_parser.add_argument("--rerank", action="store_true", help="rerank the first stage's top N (dense or hybrid)")
-    eval_parser.add_argument("--rerank-top", type=int, default=rerank.DEFAULT_TOP)
-    eval_parser.add_argument("--rrf-k", type=int, default=RRF_K, help="hybrid: the reciprocal rank fusion constant")
-    eval_parser.add_argument("--bm25-k1", type=float, default=bm25.K1)
-    eval_parser.add_argument("--bm25-b", type=float, default=bm25.B)
-    eval_parser.add_argument("--reranker-base-url", default=rerank.DEFAULT_BASE_URL)
-    eval_parser.add_argument("--reranker-model", default=rerank.DEFAULT_MODEL)
-    eval_parser.add_argument("--reranker-manifest", type=Path, default=rerank.DEFAULT_MANIFEST)
-    eval_parser.add_argument("--rerank-cache", type=Path, default=rerank.DEFAULT_CACHE,
-                             help="scores of pairs already scored by the same model, revision, and dtype")
-    eval_parser.add_argument("--no-rerank-cache", action="store_true", help="score every pair on the server")
+    _add_strategy_flags(eval_parser, "dense", rerank_on=False)
     eval_parser.add_argument(
         "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
         help="answer spans to score against: direct (the primary gold set) or all",
@@ -200,6 +245,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="answer spans to score against: direct (the primary gold set) or all",
     )
     misses_parser.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
+    generation_parser = commands.add_parser(
+        "eval-generation", help="answer every bank question with the pipeline and write one run record"
+    )
+    _add_index_flags(generation_parser, collection=PIPELINE_COLLECTION)
+    generation_parser.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
+    generation_parser.add_argument("-k", type=int, default=generation_eval.DEFAULT_K, help="passages given to the model")
+    generation_parser.add_argument("--scope", choices=list(retrieval_eval.SCOPES), default=generation_eval.DEFAULT_SCOPE)
+    _add_generation_flags(generation_parser)
+    _add_strategy_flags(generation_parser, PIPELINE_STRATEGY, rerank_on=True)
+
+    generation_report_parser = commands.add_parser(
+        "eval-generation-report", help="print a generation eval run's checks, hit table, and stage table"
+    )
+    generation_report_parser.add_argument("run_id")
+    generation_report_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+
+    answers_parser = commands.add_parser(
+        "eval-answers", help="list the answers of a generation eval run in one cell, with trace ids"
+    )
+    answers_parser.add_argument("run_id")
+    answers_parser.add_argument("--corpus")
+    answers_parser.add_argument("--language", choices=list(questions.LANGUAGES))
+    answers_parser.add_argument("--hit", choices=["yes", "no"], help="whether the k passages contain a gold span")
+    answers_parser.add_argument("--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD)
+    answers_parser.add_argument(
+        "--check", action="append", default=[],
+        help=f"repeatable NAME=true|false; NAME one of {list(generation_eval.CHECKS)}",
+    )
+    answers_parser.add_argument("--trace", action="store_true", help="print each question's span tree")
+    answers_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
 
 
@@ -220,6 +295,13 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
             return retrieval_eval.print_misses(
                 args.runs_dir, args.rag_dir, args.run_id, args.scope, args.k, args.criterion,
                 args.corpus, args.excerpt, args.gold,
+            )
+        if args.command == "eval-generation-report":
+            return generation_eval.print_report(args.runs_dir, args.run_id)
+        if args.command == "eval-answers":
+            hit = None if args.hit is None else args.hit == "yes"
+            return generation_eval.print_answers(
+                args.runs_dir, args.run_id, args.corpus, args.language, hit, args.gold, args.check, args.trace,
             )
         if args.command == "chunk-stats":
             return asyncio.run(_chunk_stats(args, transport))
@@ -258,7 +340,20 @@ def _questions(args: argparse.Namespace) -> int:
         f"{args.bank}: {len(entries)} entries, {len(spans)} spans, "
         f"{len(problems)} problem(s) against {args.collection}"
     )
-    return 1 if problems else 0
+    facts_path = args.facts or args.bank.with_name(questions.FACTS_NAME)
+    fact_problems = []
+    if facts_path.exists() or args.facts:
+        facts = questions.read_facts(facts_path)
+        fact_problems = questions.check_facts(facts, entries)
+        for problem in fact_problems:
+            print(problem)
+        print(
+            f"{facts_path}: {len(facts)} questions, {sum(len(line.get('facts') or []) for line in facts)} facts, "
+            f"{len(fact_problems)} problem(s) against {args.bank}"
+        )
+    else:
+        print(f"{facts_path}: no key facts file; not checked")
+    return 1 if problems or fact_problems else 0
 
 
 async def _chunk_stats(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
@@ -289,42 +384,42 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
             )
             await build(settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir)
             return 0
-        if args.command == "ask":
-            settings = AskSettings(
-                question=args.question,
-                k=args.k,
-                corpus=args.corpus,
-                rag_dir=args.rag_dir,
-                collection=args.collection,
-                model=args.model,
-                max_tokens=args.max_tokens,
-                temperature=args.temperature,
-            )
-            async with _client(args.base_url, transport) as llm_client:
-                return await ask(
-                    settings, llm_client, embed_client, qdrant_client,
-                    args.server_manifest, args.embedding_manifest, args.runs_dir,
-                )
-        if args.command == "eval-retrieval":
-            strategy = Strategy(
-                first=args.strategy,
-                reranker=rerank.Settings(args.reranker_model, args.rerank_top) if args.rerank else None,
-                bm25_settings=bm25.Settings(args.bm25_k1, args.bm25_b),
-                rrf_k=args.rrf_k,
-            )
-            settings = retrieval_eval.EvalSettings(
-                bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, depth=args.depth,
-                gold=args.gold, strategy=strategy,
-            )
-            if not strategy.reranker:
-                return await retrieval_eval.evaluate(
-                    settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir
-                )
+        if args.command in ("ask", "eval-retrieval", "eval-generation"):
+            strategy = _strategy(args)
             async with _client(args.reranker_base_url, transport) as rerank_client:
-                return await retrieval_eval.evaluate(
-                    settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir,
-                    rerank_client, args.reranker_manifest, None if args.no_rerank_cache else args.rerank_cache,
+                reranking = (
+                    rerank_client if strategy.reranker else None,
+                    args.reranker_manifest,
+                    None if args.no_rerank_cache else args.rerank_cache,
                 )
+                if args.command == "eval-retrieval":
+                    settings = retrieval_eval.EvalSettings(
+                        bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, depth=args.depth,
+                        gold=args.gold, strategy=strategy,
+                    )
+                    return await retrieval_eval.evaluate(
+                        settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir, *reranking
+                    )
+                async with _client(args.base_url, transport) as llm_client:
+                    if args.command == "ask":
+                        settings = AskSettings(
+                            question=args.question, k=args.k, corpus=args.corpus, rag_dir=args.rag_dir,
+                            collection=args.collection, model=args.model, max_tokens=args.max_tokens,
+                            temperature=args.temperature, strategy=strategy, depth=args.depth,
+                        )
+                        return await ask(
+                            settings, llm_client, embed_client, qdrant_client,
+                            args.server_manifest, args.embedding_manifest, args.runs_dir, *reranking,
+                        )
+                    settings = generation_eval.GenerationSettings(
+                        bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, model=args.model,
+                        strategy=strategy, k=args.k, scope=args.scope, depth=args.depth,
+                        max_tokens=args.max_tokens, temperature=args.temperature,
+                    )
+                    return await generation_eval.evaluate(
+                        settings, llm_client, embed_client, qdrant_client,
+                        args.server_manifest, args.embedding_manifest, args.runs_dir, *reranking,
+                    )
         return await _verify(args, embed_client, qdrant_client)
 
 
