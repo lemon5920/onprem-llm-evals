@@ -1044,6 +1044,25 @@ def test_eval_generation_records_what_judging_an_answer_needs(workspace, capsys)
     assert runs.differences(record, again) == []
 
 
+def test_eval_generation_refuses_a_model_the_server_does_not_serve(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+    before = set(run_dirs(workspace))
+    capsys.readouterr()
+
+    code = cli.main(
+        ["eval-generation", *pipeline_flags(workspace), "--bank", str(workspace / "bank.jsonl"),
+         "--model", "someone/another-model"],
+        transport=servers.transport(),
+    )
+
+    assert code != 0
+    assert "not 'someone/another-model'; pass --model" in capsys.readouterr().err
+    assert not servers.chat_bodies
+    assert set(run_dirs(workspace)) == before
+
+
 def test_eval_generation_takes_a_scope_and_any_strategy(workspace, capsys):
     servers = Servers()
     build_index(workspace, servers)

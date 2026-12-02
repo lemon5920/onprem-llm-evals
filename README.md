@@ -1316,7 +1316,7 @@ scripts/gcp/stop.sh
 scripts/rag-stack-cuda.sh up                 # 依序啟動 Qdrant、LLM、embedding、重排序，等到各自回應
 scripts/rag-stack-cuda.sh status             # 各伺服器是否回應，以及 nvidia-smi 的每個行程的 GPU 記憶體
 scripts/rag-stack-cuda.sh down chat          # 只停 LLM server
-scripts/rag-stack-cuda.sh up chat -- --no-enable-prefix-caching   # `--` 之後的參數交給 vLLM
+scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching   # `--` 之後的參數交給 vLLM
 scripts/rag-stack-cuda.sh down               # 全部停止
 ```
 

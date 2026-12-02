@@ -15,7 +15,7 @@
 # without prefix caching:
 #
 #   scripts/rag-stack-cuda.sh down chat
-#   scripts/rag-stack-cuda.sh up chat -- --no-enable-prefix-caching
+#   scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

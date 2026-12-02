@@ -90,6 +90,16 @@ def gold_in_passages(answers: Sequence[dict[str, Any]], given: Sequence[dict[str
     return found
 
 
+def check_model_served(server: dict[str, Any], model: str) -> None:
+    """Refuse before the first question when the LLM server does not serve the
+    model: every request would fail, and the run would hold 150 errors."""
+    served = server["endpoint"]["models"]
+    if isinstance(served, list):
+        ids = [entry.get("id") for entry in served]
+        if model not in ids:
+            raise ValueError(f"the LLM server serves {ids}, not {model!r}; pass --model")
+
+
 async def evaluate(
     settings: GenerationSettings,
     llm_client: httpx.AsyncClient,
@@ -116,6 +126,7 @@ async def evaluate(
     server, warning = await describe_server(llm_client, server_manifest)
     if warning:
         print(warning, file=sys.stderr)
+    check_model_served(server, settings.model)
     embedding_server, vector_db = await describe_retrieval(
         index, embed_client, qdrant_client, embedding_manifest, settings.collection
     )
