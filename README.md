@@ -955,7 +955,7 @@ Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 I
 
 四個索引（`rag-baseline`、`rag-paragraph`、`rag-heading`、`rag-heading-min200`）各以五種策略評測，`--depth 200`，都以同一份題庫（SHA-256 `f9fdf933…`，460 段，英文題 289 段 `direct`）。題庫在這一輪先從 BM25 與 `hybrid` 的第一次評測補段落（只有 BM25 取到的段落只看它的前 5 名；讀了 2,288 個候選段落，加入 21 段），再從兩種重排序策略的第一次評測補段落（讀了 1,336 個，加入 16 段），全部是 `pooled`、`direct`，每個讀過的段落都記在 `questions/judgements.jsonl`。之後 20 種組合都以最終題庫各跑兩次，兩次的排名與指標完全相同，排名也與各自的第一次評測相同；重排序的兩次都從快取讀出全部分數。
 
-英文原題、嚴格命中、`direct`、`corpus` 範圍、全部語料一起（每格的語料細分在 ticket #7 的報告中）：
+英文原題、嚴格命中、`direct`、`corpus` 範圍、全部語料一起（每格的語料細分在 PR #22 的說明中）：
 
 | 索引 | 策略 | recall@1 | recall@5 | recall@10 | MRR | 5,000 字元內 | `all` 範圍 5,000 字元內 | `all` 答案集合 recall@5 / 5,000 字元內 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -989,7 +989,7 @@ Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 I
 - `react-hook-form` 的同名表格列（`corpus` 範圍的名次）：`control`（react-hook-form-013）在 `rag-baseline` 與 `rag-paragraph` 上從 `dense` 的第 21、15 名進到 BM25 與 `hybrid` 的第 1 至 3 名、重排序的第 3 至 5 名，在 `heading` 系列上重排序後仍在第 14 名之後；`disabled`（react-hook-form-027）在 BM25 與兩種重排序下四個索引都是第 1 名；`isDirty`（react-hook-form-001）在 `rag-baseline` 的 `dense+rerank` 下從第 7 名退到第 13 名，在其他三個索引上重排序後是第 8 或 9 名。
 - 不限語料時 `lodash` 前 5 名被其他語料占去的比例：`rag-baseline` 的 `dense` 47%、BM25 37%、`hybrid` 33%、`dense+rerank` 30%，k=5 命中 24、24、28、27 題（共 35 題）。
 
-這些 p 值沒有校正多重比較。完整的矩陣（每份語料、兩種範圍、兩種答案集合）與逐題比較記在 ticket #7 的報告中；同一批執行可用 `uv run rag eval-compare` 與 `uv run rag eval-paired` 重算。
+這些 p 值沒有校正多重比較。完整的矩陣（每份語料、兩種範圍、兩種答案集合）記在 PR #22 的說明中；同一批執行可用 `uv run rag eval-compare` 與 `uv run rag eval-paired` 重算。
 
 ### GCP G2
 
