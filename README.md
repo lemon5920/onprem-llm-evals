@@ -51,7 +51,7 @@
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
-| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop（引擎原生的 tool call 格式）與紀錄；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；權限控管與人工核准未實作 |
+| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；權限控管與人工核准未實作 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
 ## 用法
@@ -1256,7 +1256,9 @@ agent run "TASK"   agent loop：LLM（:8000）⇄ MCP client ⇄ MCP server → 
 - **只做工具**：沒有 resources、prompts、sampling、elicitation、logging、tasks、`subscriptions/listen` 與 multi round-trip requests，capabilities 只有 `tools`（`listChanged: false`）。
 - **工具在 server 的一個 asyncio event loop 中執行**（背景執行緒），所以 `search_docs` 的 HTTP client 在所有呼叫間共用；HTTP 由標準函式庫的 `ThreadingHTTPServer` 處理。參數的 JSON Schema 檢查是手寫的，只支援工具用到的關鍵字（`type`、`properties`、`required`、`additionalProperties: false`、`enum`、長度與數值範圍、`items`），工具定義用到其他關鍵字時 server 不啟動。
 - **Server 在 `server/discover` 與 `initialize` 結果的 `_meta` 回報設定**（`onprem-llm-evals/settings`）：`search_docs` 的索引與檢索設定、`host_status` 的檢查清單與限制、`create_ticket` 的工單檔。這些設定在 server 端，client 無法從工具定義得知，所以 agent 的 run record 從這裡記下來。
-- **Tool call 用引擎原生的格式**：請求帶 `tools`（每個 MCP 工具一個 function，`parameters` 就是工具的 `inputSchema`）與 `"tool_choice": "auto"`，回應的 assistant message 帶結構化的 `tool_calls`，每個結果以一則 `tool` message（帶 `tool_call_id`）送回。格式是 agent loop 中可替換的一塊（`agent/loop.py` 的 `ToolCallFormat`），由 prompt 說明格式、再由 client 自行解析模型文字的第二種格式尚未實作。
+- **兩種 tool call 格式**，以 `agent run --tool-format` 選擇，其餘設定相同，用來比較同一個模型在兩種格式下的表現。格式是 agent loop 中可替換的一塊（`agent/loop.py` 的 `ToolCallFormat`）：決定 system message、請求多帶哪些欄位、怎麼從回應讀出呼叫，以及結果怎麼送回。
+  - `native`（預設）：引擎原生的格式。請求帶 `tools`（每個 MCP 工具一個 function，`parameters` 就是工具的 `inputSchema`）與 `"tool_choice": "auto"`，由 chat template 把工具放進 prompt、由引擎的 parser 讀出呼叫；回應的 assistant message 帶結構化的 `tool_calls`，每個結果以一則 `tool` message（帶 `tool_call_id`）送回。LLM server 要能回傳 `tool_calls`（vLLM 要以 `--enable-auto-tool-choice --tool-call-parser hermes` 啟動）。
+  - `prompt`：請求不帶 `tools` 也不帶 `tool_choice`。System message 在原本的內容之後列出工具與一種呼叫的寫法，client 自己從模型的文字讀出呼叫，結果以一般的 `user` message 送回，所以 LLM server 不需要任何 tool call 的設定。寫法與讀法見下面的 [prompt 格式](#prompt-格式)。
 - **每次工具呼叫前有一個檢查點**（`ToolGate`），在參數驗證之後、送出之前，看得到工具名稱、解析後的參數與工具定義（包括 annotations）。目前的 `allow_all` 全部允許；票 #10 的政策檢查放在這裡。被拒絕的呼叫以錯誤結果回給模型。
 
 #### 工具
@@ -1297,7 +1299,7 @@ uv run agent run "Is the root filesystem more than 80% full? If it is, open a ti
 
 Loop 的一步是一次模型呼叫與它要求的工具呼叫。模型回傳 tool call 時，每個呼叫依序：名稱不在工具清單中、參數不是合法的 JSON、不是 JSON 物件、不符合工具的 schema 時都不送出；通過後經過檢查點，再以 MCP client 呼叫（逾時預設 60 秒）。每種失敗都以 `Error: ` 開頭的文字當作這個呼叫的結果回給模型，並依種類計數，loop 繼續。模型不呼叫工具時以它的文字作為最終回答結束（`answer`）。第 8 步（`--max-steps`）的模型仍要求工具時，這些呼叫不執行（沒有下一次模型呼叫會讀到結果），以 `step_limit` 結束；模型呼叫失敗時以 `model_error` 結束。每一步印出模型要求的呼叫數與 token 數，每個呼叫印出工具名稱、模型寫的參數，以及結果的長度與前 200 個字元（失敗時是種類）；因步數上限不執行的呼叫也印出名稱與參數，標為 `(not run)`。最後印出回答與停止原因。結束碼：`answer` 為 0，`step_limit` 與 `model_error` 為 1，MCP server 無法連線或連線失敗時為 2（不寫 run record）。
 
-System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，請求不串流，temperature 預設 0。LLM server 要回傳結構化的 `tool_calls`。vLLM 的作法是以 `--enable-auto-tool-choice --tool-call-parser hermes`（Qwen2.5 的 tool call 格式）啟動，2026-12-02 在 VM 上的結果見 [2026-12-02 在 VM 上執行 agent](#2026-12-02-在-vm-上執行-agent)。請求只帶 `temperature`，vLLM 其餘的取樣參數取自模型的 `generation_config.json`，run record 看不到，見該節。
+System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，請求不串流，temperature 預設 0。`native` 格式時 LLM server 要回傳結構化的 `tool_calls`，vLLM 的作法是以 `--enable-auto-tool-choice --tool-call-parser hermes`（Qwen2.5 的 tool call 格式）啟動，2026-12-02 在 VM 上的結果見 [2026-12-02 在 VM 上執行 agent](#2026-12-02-在-vm-上執行-agent)。請求只帶 `temperature`，vLLM 其餘的取樣參數取自模型的 `generation_config.json`，run record 看不到，見該節。
 
 | `agent serve` 的旗標 | 預設值 |
 | --- | --- |
@@ -1315,9 +1317,52 @@ System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，�
 | `--max-tokens` | 1024（每次模型呼叫） |
 | `--temperature` | 0.0 |
 | `--max-steps` | 8 |
+| `--tool-format` | `native`（另一個是 `prompt`） |
 | `--tool-timeout` | 60 秒（每次工具呼叫） |
 | `--server-manifest` | `.server/manifest.json` |
 | `--runs-dir` | `runs` |
+
+#### prompt 格式
+
+`agent run --tool-format prompt` 的請求只有 `messages`，system message 是 `SYSTEM_PROMPT` 加上一段工具說明（樣板是 `agent/prompt_format.py` 的 `INSTRUCTIONS`）：每行一個工具，是含 `name`、`description` 與 `parameters`（工具的 `inputSchema`）的 JSON 物件，取自 `tools/list` 的結果，與 `native` 格式送出的定義相同；接著說明呼叫的寫法：
+
+```
+<tool_call>
+{"name": "host_status", "arguments": {"check": "disk"}}
+</tool_call>
+```
+
+選這個寫法的原因：它是 Qwen2.5 的 chat template 教模型呼叫工具的寫法，7B 模型在沒有 template 幫助時也照得出來；固定的標籤加上一個 JSON 物件，讓 client 可以嚴格地讀，寫錯時也知道錯在哪裡。代價是這個寫法對 Qwen 系列最熟悉，換成其他模型時它只是一段說明；比較的對象是「誰把工具放進 prompt、誰讀出呼叫、結果以什麼角色送回」，不是標籤本身。
+
+讀法（`parse_calls`）：
+
+- 回覆中沒有 `<tool_call>` 也沒有 `</tool_call>`：整段是最終回答。
+- 每一對 `<tool_call>`…`</tool_call>` 是一個呼叫，同一則回覆可以有多個，依出現的順序執行。標籤外的文字保留在對話與紀錄中，但有呼叫時它不是回答。
+- 標籤之間要是一個 JSON 物件，只有 `name`（非空字串）與 `arguments`（物件；省略時當作 `{}`）兩個鍵。不是合法的 JSON、不是物件、沒有 `name`、`arguments` 不是物件（例如寫成 JSON 字串），或有其他的鍵，都是格式錯誤的呼叫。
+- `<tool_call>` 在下一個 `<tool_call>` 或回覆結尾之前沒有 `</tool_call>`、或 `</tool_call>` 之前沒有 `<tool_call>`，也是格式錯誤的呼叫。回覆因 `max_tokens` 停止（`finish_reason` 是 `length`）而標籤沒有關上時，錯誤訊息說明呼叫被截斷。
+- 格式錯誤的呼叫不執行，以 `Error: ` 開頭的說明（包括正確的寫法）當作它的結果回給模型，計入 `malformed_call`，loop 繼續。所以明顯想呼叫工具的回覆不會被當成最終回答。讀得出來的呼叫之後的檢查與 `native` 相同：不存在的工具是 `unknown_tool`，參數不符 schema 是 `invalid_arguments`。
+- 呼叫的 id 是 `call-<步數>-<序號>`。紀錄中的 `arguments` 是解析後重新序列化的 JSON；模型寫的原文在該步的 `content`。
+
+結果在同一步的所有呼叫執行完後，以一則 `user` message 送回，每個呼叫一段，順序與呼叫相同：
+
+```
+<tool_response name="host_status">
+{"check": "disk", ...}
+</tool_response>
+```
+
+LLM server 不需要 tool call 的設定。依 vLLM 0.33.0 的原始碼，以 `--enable-auto-tool-choice --tool-call-parser hermes` 啟動的 server 也可以用：沒有 `tools` 的請求，`tool_choice` 預設是 `none`，hermes parser 不從文字中取出呼叫，`<tool_call>` 原樣留在 `content`（`entrypoints/openai/chat_completion/protocol.py`、`parser/abstract_parser.py` 的 `_extract_tool_calls`）。這是讀原始碼的推論，在 VM 上的量測見下一節。
+
+#### 兩種格式的比較
+
+```bash
+TOOL_FORMAT=prompt scripts/agent-tasks.sh          # 十個任務，prompt 格式；預設是 native
+uv run agent compare --since <第一個 run id>      # 或列出 run id
+```
+
+`agent compare` 離線讀 `runs/` 中的 `agent run` 紀錄（`--since` 加上從那個 id 起的全部執行，也可以直接列出 run id），依 `workload.tools.format.name` 分成兩組，以任務的文字與步數上限配對，每個任務列出兩組各次執行的停止原因、步數、每一步的工具呼叫與結果種類、非零的錯誤種類、token 數，以及每張工單：`create_ticket` 寫入的嚴重度、標題與內容，與工具結果回傳的 id。最後是兩組的合計（執行數、各停止原因、步數、工具呼叫、工單、token 與各種錯誤）。它不評分，也不看最終回答：任務有沒有完成要看工具結果與工單的內容（2026-12-02 的 `host-ticket` 就是回答與工單不一致的例子）。不是剛好兩種格式時結束碼為 2。
+
+以真的模型量測的結果：尚未執行。
 
 #### 紀錄
 
@@ -1329,16 +1374,16 @@ System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，�
 | `environment.mcp_server` | MCP server 的 port；這次連線實際使用的 `protocol_version`（`2026-07-28` 或 `2025-11-25`）與 `negotiation`（`server/discover`，或 `initialize` 與 `server/discover` 被拒絕的情形）；`server/discover` 列出的 `supported_versions`（握手時是 null）；server 回報的 `server_info`（名稱、版本）、`capabilities`、`meta`（server 的設定）與 `instructions` |
 | `workload.task` | 任務 |
 | `workload.system_prompt` | system message 全文與 SHA-256 |
-| `workload.request` | 每次模型呼叫的參數：`model`、`max_tokens`、`temperature`、`tool_choice`、`stream` |
-| `workload.tools` | tool call 格式（`format`）、`tools/list` 回傳的工具定義（`definitions`）與它的 SHA-256（以排序鍵、無空白的 JSON 計算） |
+| `workload.request` | 每次模型呼叫的參數：`model`、`max_tokens`、`temperature`、`stream`；格式自己的欄位（`native` 的 `tool_choice`）記在 `workload.tools.format` |
+| `workload.tools` | tool call 格式（`format`：`name` 是 `native` 或 `prompt`，`prompt` 另記 system message 中工具說明的全文樣板 `instructions`）、`tools/list` 回傳的工具定義（`definitions`）與它的 SHA-256（以排序鍵、無空白的 JSON 計算） |
 | `workload.max_steps`、`workload.tool_timeout_s`、`workload.gate` | 步數上限、每次工具呼叫的逾時、檢查點（`allow_all`） |
 | `results.stop_reason`、`results.steps_taken`、`results.answer` | 停止原因（`answer`、`step_limit`、`model_error`）、步數、最終回答 |
-| `results.tool_calls`、`results.errors`、`results.tokens` | 工具呼叫數；依種類的錯誤數（`invalid_json`、`invalid_arguments`、`unknown_tool`、`denied`、`tool_error`、`timeout`、`protocol_error`、`transport_error`）；全部模型呼叫的 prompt 與 completion token 數 |
+| `results.tool_calls`、`results.errors`、`results.tokens` | 工具呼叫數；依種類的錯誤數（`malformed_call`（只在 `prompt` 格式）、`invalid_json`、`invalid_arguments`、`unknown_tool`、`denied`、`tool_error`、`timeout`、`protocol_error`、`transport_error`）；全部模型呼叫的 prompt 與 completion token 數 |
 | `results.steps[]` | 每一步的模型呼叫結果（`trace_id`、`error`、`finish_reason`、token 數）、模型的文字，以及每個工具呼叫的 id、名稱、模型寫的參數原文、結果種類（`ok` 或錯誤種類，步數上限時是 `not_run`）、回給模型的文字、字元數、毫秒數與 span id |
-| `results.messages` | 送給模型的完整對話：system、user、每一步的 assistant message 與 tool message |
+| `results.messages` | 送給模型的完整對話：system（`prompt` 格式包括工具說明）、user、每一步的 assistant message 與結果（`native` 是 `tool` message，`prompt` 是 `user` message） |
 | `results.requests[]` | 每次模型呼叫的結果，與 `chat` 相同 |
 
-設定相同的兩次 `agent run`，`runs diff` 印出 `identical`；回答、步數與工具結果都在 `results`，不比對。
+設定相同的兩次 `agent run`，`runs diff` 印出 `identical`；回答、步數與工具結果都在 `results`，不比對。同一個任務以兩種格式各跑一次，`runs diff` 只列出 `workload.tools.format` 底下的欄位（`workload.system_prompt` 記的是兩種格式共用的部分）。這個 commit 之前的 `native` 執行把 `tool_choice` 記在 `workload.request`，與之後的執行比較時會多出這兩行。
 
 Trace 是一棵樹：根是 `agent.run`（屬性有 `run_id`、步數上限與停止原因），底下依序是 `mcp.connect`（屬性 `mcp.protocol_version` 與 `mcp.negotiation`）、`mcp.tools_list`，以及每一步的 `chat.completions`（屬性 `agent.step`，底下的 span 與 `chat` 相同）與每個工具呼叫的 `agent.tool_call`。`agent.tool_call` 的屬性是 `agent.step`、`tool.name`、`tool.call_id`、`tool.arguments`（模型寫的原文，最多 2,000 字元）、`policy.allowed`（呼叫有經過檢查點時）、`tool.outcome`、`tool.is_error` 與 `tool.result_chars`，span 的長度就是呼叫的時間；失敗的呼叫 `status` 是 `error`。
 
@@ -1366,7 +1411,7 @@ uv run python scripts/mcp-client-check.py
 
 - 同一回合中有依存關係的呼叫：模型可以在一次回覆中同時要求查詢與依查詢結果開的工單（見 2026-12-02 的 `host-ticket`），loop 照順序執行，工單寫進的是模型猜的內容。可能的作法（都未實作、未量測）：票 #10 的檢查點拒絕與讀取類工具同一回合出現的有副作用的呼叫，請模型在看到結果後再要求一次；或請求帶 `parallel_tool_calls: false`（vLLM 是否支援、對 hermes parser 的效果未查）。
 - 取樣參數：請求只帶 `temperature`，`generation_config.json` 的 `repetition_penalty` 等不在 run record 中（見 2026-12-02 的結果）。
-- 第二種 tool call 格式：由 prompt 說明格式，client 自行解析模型的文字，與原生格式在其他條件相同下比較。
+- 以真的模型比較兩種 tool call 格式（見 [兩種格式的比較](#兩種格式的比較)）。
 - 票 #10 的權限控管與人工核准：檢查點目前全部允許。
 - 票 #11 的固定任務集與成功率。
 
@@ -1758,6 +1803,6 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 `tests/test_torch_memory_fraction.py` 以假的 `torch` 套件在子行程中檢查 `scripts/torch-memory-fraction/sitecustomize.py`：設定 `TORCH_CUDA_MEMORY_FRACTION` 時，份額在 CUDA 初始化時才設定，而不是在匯入時；沒設定時不匯入 Torch；值不在 0 到 1 之間或無法匯入 Torch 時行程結束，不會在沒有上限的情況下啟動。`tests/test_run_record.py` 另檢查 `infinity-cuda` 的 manifest 記錄 backend `cuda` 與這個變數。
 
-Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
+Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_agent_prompt_format.py` 以同一個假 chat endpoint 跑 `--tool-format prompt`：直接回答（請求沒有 `tools` 與 `tool_choice`，system message 列出三個工具）、一個呼叫、一則回覆中多個呼叫、呼叫前後的文字、標籤內不合法的 JSON、不存在的工具、因 `max_tokens` 沒有關上的標籤、步數上限、兩種格式的 `runs diff` 只有格式不同，以及 `parse_calls` 對各種寫法的讀法；也以兩種格式的紀錄檢查 `agent compare` 的配對、工單內容與合計。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
