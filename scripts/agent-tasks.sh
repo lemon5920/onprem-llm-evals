@@ -4,12 +4,14 @@
 #
 # Usage: scripts/agent-tasks.sh [task ...]    # default: every task, in order
 #
-# MODEL overrides the chat model (default Qwen/Qwen2.5-7B-Instruct). A task
+# MODEL overrides the chat model (default Qwen/Qwen2.5-7B-Instruct), and
+# TOOL_FORMAT the tool-call format (`native`, the default, or `prompt`). A task
 # that stops at its step limit exits 1; the script goes on to the next task
 # and exits 1 at the end if any task did not exit 0.
 set -uo pipefail
 
 MODEL="${MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+TOOL_FORMAT="${TOOL_FORMAT:-native}"
 ORDER=(docs host conditional ticket lookup-ticket host-ticket no-tool zh impossible step-limit)
 
 LOOKUP_TICKET="Look up in the Kubernetes documentation how long Kubernetes waits before restarting a container that keeps crashing, then open a ticket with severity medium titled 'Review restart backoff' that summarizes what you found and names the source."
@@ -44,7 +46,7 @@ done
 status=0
 for name in "${tasks[@]}"; do
   task "$name"
-  args=(--model "$MODEL")
+  args=(--model "$MODEL" --tool-format "$TOOL_FORMAT")
   [[ -z "$STEPS" ]] || args+=(--max-steps "$STEPS")
   echo "=== task $name"
   uv run agent run "${args[@]}" "$TEXT"

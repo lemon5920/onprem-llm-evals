@@ -6,7 +6,8 @@ replaceable without touching the loop:
 
 - `ToolCallFormat`: how tools reach the model and how calls come back. The
   native format sends the request's `tools` field and reads the response's
-  structured `tool_calls`.
+  structured `tool_calls`; the prompt format (`prompt_format.PromptFormat`)
+  describes the tools in the system message and parses the model's text.
 - `ToolGate`: a check before each tool call runs. The default allows every
   call; a policy that asks a person or refuses a call goes here.
 
@@ -42,7 +43,7 @@ SPAN_ARGUMENT_CHARS = 2000
 PRINTED_RESULT_CHARS = 200
 
 ERROR_KINDS = (
-    "invalid_json", "invalid_arguments", "unknown_tool", "denied",
+    "malformed_call", "invalid_json", "invalid_arguments", "unknown_tool", "denied",
     "tool_error", "timeout", "protocol_error", "transport_error",
 )
 
@@ -51,23 +52,36 @@ ERROR_KINDS = (
 class ToolCall:
     id: str
     name: str
-    arguments: str  # the arguments exactly as the model wrote them
+    arguments: str  # the arguments as the model wrote them (the native format) or as parsed (the prompt format)
+    # Why the call could not be read, when the model clearly attempted one but wrote it wrongly.
+    # Such a call is not run; the problem goes back to the model as a `malformed_call` error.
+    problem: str | None = None
 
 
 class ToolCallFormat(Protocol):
+    def system_prompt(self, base: str, tools: list[dict[str, Any]]) -> str: ...
+
     def request_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]] | None: ...
+
+    def request_options(self) -> dict[str, Any]: ...
 
     def calls(self, result: CallResult, step: int) -> list[ToolCall]: ...
 
     def assistant_message(self, result: CallResult) -> AnyMessage: ...
 
-    def tool_message(self, call: ToolCall, content: str) -> AnyMessage: ...
+    def result_messages(self, results: list[tuple[ToolCall, str]]) -> list[AnyMessage]: ...
 
     def describe(self) -> dict[str, Any]: ...
 
 
 class NativeFormat:
     """The engine's own tool calling: `tools` in the request, `tool_calls` in the response."""
+
+    def system_prompt(self, base: str, tools: list[dict[str, Any]]) -> str:
+        return base
+
+    def request_options(self) -> dict[str, Any]:
+        return {"tool_choice": "auto"}
 
     def request_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -96,13 +110,14 @@ class NativeFormat:
             message["tool_calls"] = list(result.tool_calls)
         return message
 
-    def tool_message(self, call: ToolCall, content: str) -> AnyMessage:
-        return {"role": "tool", "tool_call_id": call.id, "content": content}
+    def result_messages(self, results: list[tuple[ToolCall, str]]) -> list[AnyMessage]:
+        return [{"role": "tool", "tool_call_id": call.id, "content": content} for call, content in results]
 
     def describe(self) -> dict[str, Any]:
         return {
             "name": "native",
             "request": "OpenAI `tools` field, one function per MCP tool, `parameters` = the tool's inputSchema",
+            "tool_choice": "auto",
             "response": "the assistant message's `tool_calls`",
             "results": "one `tool` message per call, with its tool_call_id",
         }
@@ -141,11 +156,13 @@ class AgentSettings:
         if self.max_steps < 1:
             raise ValueError(f"the step limit must be at least 1, got {self.max_steps}")
 
-    def request(self, messages: list[AnyMessage], tools: list[dict[str, Any]] | None) -> ChatRequest:
-        options = {"tool_choice": "auto"} if tools else {}
+    def request(
+        self, messages: list[AnyMessage], tools: list[dict[str, Any]] | None = None, options: dict[str, Any] | None = None,
+    ) -> ChatRequest:
+        """A chat request; the tool format adds `tools` and its own fields such as `tool_choice`."""
         return ChatRequest(
             model=self.model, messages=messages, max_tokens=self.max_tokens,
-            temperature=self.temperature, stream=False, options=options, tools=tools,
+            temperature=self.temperature, stream=False, options=dict(options or {}), tools=tools,
         )
 
 
@@ -184,6 +201,11 @@ def result_text(result: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def _label(call: ToolCall) -> str:
+    """How a printed step names a call: its tool, or that it could not be read."""
+    return call.name if call.problem is None else "(malformed call)"
+
+
 def _one_line(text: str, limit: int) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
@@ -212,15 +234,17 @@ class Agent:
         self.gate = gate or AllowAll()
         self.emit = emit
         self.request_tools = self.format.request_tools(tools) if tools else None
+        self.request_options = self.format.request_options() if self.request_tools else {}
+        self.system_prompt = self.format.system_prompt(settings.system_prompt, tools)
 
     async def run(self, task: str, root: Span) -> Outcome:
         outcome = Outcome(messages=[
-            {"role": "system", "content": self.settings.system_prompt},
+            {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": task},
         ])
         for step in range(1, self.settings.max_steps + 1):
             result = await call(
-                self.llm_client, self.settings.request(list(outcome.messages), self.request_tools),
+                self.llm_client, self.settings.request(list(outcome.messages), self.request_tools, self.request_options),
                 self.tracer, attributes={"agent.step": step}, parent=root,
             )
             outcome.results.append(result)
@@ -243,16 +267,18 @@ class Agent:
                     {"id": c.id, "name": c.name, "arguments": c.arguments, "outcome": "not_run"} for c in calls
                 ]
                 for c in calls:
-                    self.emit(f"  -> {c.name} {c.arguments} (not run)")
+                    self.emit(f"  -> {_label(c)} {c.arguments} (not run)")
                 self.emit(f"stop: step limit of {self.settings.max_steps} reached with {len(calls)} tool call(s) not run")
                 outcome.stop_reason = "step_limit"
                 return outcome
+            results = []
             for tool_call in calls:
                 entry = await self._run_tool(tool_call, step, root)
                 record["tool_calls"].append(entry)
                 if entry["outcome"] != "ok":
                     outcome.errors[entry["outcome"]] += 1
-                outcome.messages.append(self.format.tool_message(tool_call, entry["result"]))
+                results.append((tool_call, entry["result"]))
+            outcome.messages.extend(self.format.result_messages(results))
         raise AssertionError("unreachable: the last step returns")
 
     def _summary(self, result: CallResult, calls: list[ToolCall]) -> str:
@@ -266,7 +292,7 @@ class Agent:
             "agent.step": step, "tool.name": tool_call.name, "tool.call_id": tool_call.id,
             "tool.arguments": tool_call.arguments[:SPAN_ARGUMENT_CHARS],
         }
-        self.emit(f"  -> {tool_call.name} {tool_call.arguments}")
+        self.emit(f"  -> {_label(tool_call)} {tool_call.arguments}")
         with self.tracer.span("agent.tool_call", root, attributes) as span:
             kind, text = await self._execute(tool_call, span)
             span.attributes.update({
@@ -285,6 +311,8 @@ class Agent:
 
     async def _execute(self, tool_call: ToolCall, span: Span) -> tuple[str, str]:
         """The outcome kind and the text the model gets back."""
+        if tool_call.problem is not None:
+            return "malformed_call", f"Error: {tool_call.problem}"
         tool = self.tools.get(tool_call.name)
         if tool is None:
             return "unknown_tool", f"Error: there is no tool named {tool_call.name!r}. Available tools: {sorted(self.tools)}."

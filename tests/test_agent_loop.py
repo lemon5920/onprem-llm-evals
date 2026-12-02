@@ -6,26 +6,12 @@ import json
 
 import httpx
 import pytest
-from agent_fakes import LLM_URL, MCP_URL, MODEL, FakeChat, FakeDocs, FakeHost, Routes, completion, dispatcher, tool_call
+from agent_fakes import LLM_URL, MCP_URL, MODEL, FakeChat, FakeDocs, FakeHost, Routes, agent_run, completion, dispatcher, tool_call
 
 from onprem_llm_evals import runs
 from onprem_llm_evals.agent import cli, loop
 from onprem_llm_evals.mcp.client import McpClient
-from onprem_llm_evals.run_record import read_run
 from onprem_llm_evals.trace import Tracer
-
-
-def agent_run(tmp_path, script, *extra, docs=None, host=None, raise_for=None, task="Is the disk full?", legacy_only=False):
-    chat = FakeChat(script)
-    routes = Routes(chat, dispatcher(tmp_path, docs, host), raise_for, legacy_only)
-    runs_dir = tmp_path / "runs"
-    code = cli.main([
-        "run", task, "--mcp-url", MCP_URL, "--base-url", LLM_URL, "--model", MODEL,
-        "--runs-dir", str(runs_dir), "--server-manifest", str(tmp_path / "no-manifest.json"), *extra,
-    ], transport=routes)
-    (run_dir,) = [path for path in runs_dir.iterdir()]
-    trace = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
-    return code, read_run(run_dir), trace, chat, routes
 
 
 def test_a_direct_answer_takes_one_step_and_records_the_settings(tmp_path, capsys):
@@ -51,8 +37,9 @@ def test_a_direct_answer_takes_one_step_and_records_the_settings(tmp_path, capsy
     assert "onprem-llm-evals/settings" in mcp["meta"]
     workload = record["workload"]
     assert workload["task"] == "Is the disk full?"
-    assert workload["request"] == {"model": MODEL, "max_tokens": loop.DEFAULT_MAX_TOKENS, "temperature": 0.0,
-                                   "tool_choice": "auto", "stream": False}
+    # tool_choice is the native format's field, so it is recorded with the format, not the request.
+    assert workload["request"] == {"model": MODEL, "max_tokens": loop.DEFAULT_MAX_TOKENS, "temperature": 0.0, "stream": False}
+    assert workload["tools"]["format"]["tool_choice"] == "auto"
     assert workload["tools"]["sha256"] == loop.tools_sha256(workload["tools"]["definitions"])
     assert workload["tools"]["format"]["name"] == "native"
     assert (workload["max_steps"], workload["gate"]) == (8, {"name": "allow_all"})
@@ -129,7 +116,7 @@ def test_bad_arguments_and_unknown_tools_go_back_to_the_model_as_errors_and_are_
     assert replies["u"].startswith("Error: there is no tool named 'delete_everything'")
     assert [m["method"] for m in routes.mcp_messages].count("tools/call") == 0, "nothing invalid reached the server"
     assert record["results"]["errors"] == {
-        "invalid_json": 1, "invalid_arguments": 2, "unknown_tool": 1, "denied": 0,
+        "malformed_call": 0, "invalid_json": 1, "invalid_arguments": 2, "unknown_tool": 1, "denied": 0,
         "tool_error": 0, "timeout": 0, "protocol_error": 0, "transport_error": 0,
     }
     assert "     <- invalid_json: Error: the arguments are not valid JSON" in out

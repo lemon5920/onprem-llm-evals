@@ -17,7 +17,8 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.agent import loop, tools
+from onprem_llm_evals.agent import compare, loop, tools
+from onprem_llm_evals.agent.prompt_format import PromptFormat
 from onprem_llm_evals.agent.docs import RetrievalDocsSearch, RetrievalSettings, UnavailableDocsSearch
 from onprem_llm_evals.mcp.client import McpClient, McpTransportError
 from onprem_llm_evals.mcp.protocol import RpcError
@@ -26,6 +27,8 @@ from onprem_llm_evals.rag.ask import DEFAULT_COLLECTION, DEFAULT_DEPTH, DEFAULT_
 from onprem_llm_evals.rag.cli import add_index_flags, add_strategy_flags, http_client, strategy_from_args
 from onprem_llm_evals.run_record import DEFAULT_RUNS_DIR, SCHEMA_VERSION, describe_client, new_run_dir, write_run
 from onprem_llm_evals.trace import Tracer
+
+TOOL_FORMATS = {"native": loop.NativeFormat, "prompt": PromptFormat}
 
 DEFAULT_PORT = 8003
 DEFAULT_MCP_URL = f"http://127.0.0.1:{DEFAULT_PORT}{ENDPOINT}"
@@ -59,9 +62,18 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-tokens", type=int, default=loop.DEFAULT_MAX_TOKENS)
     run.add_argument("--temperature", type=float, default=0.0)
     run.add_argument("--max-steps", type=int, default=loop.DEFAULT_MAX_STEPS)
+    run.add_argument("--tool-format", choices=sorted(TOOL_FORMATS), default="native",
+                     help="native: the request's tools field and the engine's tool calls; "
+                          "prompt: tools in the system message, calls parsed from the text")
     run.add_argument("--tool-timeout", type=float, default=loop.DEFAULT_TOOL_TIMEOUT_S, help="seconds per tool call")
     run.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     run.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+
+    comparing = commands.add_parser(
+        "compare", help="compare the agent runs of two tool-call formats task by task (offline; judges nothing)")
+    comparing.add_argument("run_ids", nargs="*", metavar="RUN_ID")
+    comparing.add_argument("--since", metavar="RUN_ID", help="also every run whose id sorts at or after this one")
+    comparing.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
 
 
@@ -69,6 +81,8 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
     args = build_parser().parse_args(argv)
     if args.command == "serve":
         return serve(args, transport)
+    if args.command == "compare":
+        return compare.main(args.runs_dir, args.run_ids, args.since)
     return asyncio.run(run(args, transport))
 
 
@@ -157,7 +171,7 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
                 return 2
             print(f"MCP server {identity.server_info.get('name')} {identity.server_info.get('version')} "
                   f"(protocol {identity.protocol_version}); tools: {', '.join(t['name'] for t in definitions)}")
-            agent = loop.Agent(settings, llm, mcp, definitions, tracer, run_id)
+            agent = loop.Agent(settings, llm, mcp, definitions, tracer, run_id, tool_format=TOOL_FORMATS[args.tool_format]())
             outcome = await agent.run(args.task, root)
             root.attributes["agent.stop_reason"] = outcome.stop_reason
 

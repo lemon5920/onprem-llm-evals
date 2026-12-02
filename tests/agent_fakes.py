@@ -9,9 +9,11 @@ from typing import Any
 import httpx
 
 from onprem_llm_evals.agent import tools
+from onprem_llm_evals.agent import cli
 from onprem_llm_evals.agent.cli import build_dispatcher
 from onprem_llm_evals.mcp.protocol import MODERN_VERSION, ToolFailure
 from onprem_llm_evals.mcp.server import Dispatcher
+from onprem_llm_evals.run_record import read_run
 
 LLM_URL = "http://llm.test/v1"
 MCP_URL = "http://mcp.test/mcp"
@@ -65,13 +67,13 @@ def tool_call(name: str, arguments: str | dict[str, Any], call_id: str) -> dict[
 
 
 def completion(content: str | None = None, calls: Sequence[dict[str, Any]] = (), prompt: int = 100,
-               completion_tokens: int = 10) -> dict[str, Any]:
+               completion_tokens: int = 10, finish_reason: str | None = None) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": content}
     if calls:
         message["tool_calls"] = list(calls)
     return {
         "id": "cmpl", "object": "chat.completion", "model": MODEL,
-        "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason or ("tool_calls" if calls else "stop")}],
         "usage": {"prompt_tokens": prompt, "completion_tokens": completion_tokens, "total_tokens": prompt + completion_tokens},
     }
 
@@ -126,3 +128,17 @@ class Routes(httpx.AsyncBaseTransport):
                 "code": -32600, "message": "unsupported MCP-Protocol-Version"}})
         status, body = await self.mcp.handle(message, dict(request.headers))
         return httpx.Response(status, json=body) if body is not None else httpx.Response(status)
+
+
+def agent_run(tmp_path, script, *extra, docs=None, host=None, raise_for=None, task="Is the disk full?", legacy_only=False):
+    """Run `agent run` against the scripted chat and the fake tools; the exit code, record, trace, chat, and routes."""
+    chat = FakeChat(script)
+    routes = Routes(chat, dispatcher(tmp_path, docs, host), raise_for, legacy_only)
+    runs_dir = tmp_path / "runs"
+    code = cli.main([
+        "run", task, "--mcp-url", MCP_URL, "--base-url", LLM_URL, "--model", MODEL,
+        "--runs-dir", str(runs_dir), "--server-manifest", str(tmp_path / "no-manifest.json"), *extra,
+    ], transport=routes)
+    (run_dir,) = [path for path in runs_dir.iterdir()]
+    trace = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    return code, read_run(run_dir), trace, chat, routes
