@@ -15,9 +15,9 @@ from onprem_llm_evals.run_record import read_run
 from onprem_llm_evals.trace import Tracer
 
 
-def agent_run(tmp_path, script, *extra, docs=None, host=None, raise_for=None, task="Is the disk full?"):
+def agent_run(tmp_path, script, *extra, docs=None, host=None, raise_for=None, task="Is the disk full?", legacy_only=False):
     chat = FakeChat(script)
-    routes = Routes(chat, dispatcher(tmp_path, docs, host), raise_for)
+    routes = Routes(chat, dispatcher(tmp_path, docs, host), raise_for, legacy_only)
     runs_dir = tmp_path / "runs"
     code = cli.main([
         "run", task, "--mcp-url", MCP_URL, "--base-url", LLM_URL, "--model", MODEL,
@@ -41,11 +41,13 @@ def test_a_direct_answer_takes_one_step_and_records_the_settings(tmp_path, capsy
     assert [t["function"]["name"] for t in sent["tools"]] == ["search_docs", "host_status", "create_ticket"]
     assert sent["tools"][1]["function"]["parameters"]["properties"]["check"]["enum"][0] == "uptime"
     assert [m["role"] for m in sent["messages"]] == ["system", "user"]
-    assert [m["method"] for m in routes.mcp_messages] == ["initialize", "notifications/initialized", "tools/list"]
+    assert [m["method"] for m in routes.mcp_messages] == ["server/discover", "tools/list"]
 
     assert record["command"] == "agent run"
     mcp = record["environment"]["mcp_server"]
-    assert mcp["protocol_version"] == "2025-11-25" and mcp["server_info"]["name"] == "onprem-llm-evals-tools"
+    assert (mcp["protocol_version"], mcp["negotiation"]) == ("2026-07-28", "server/discover")
+    assert mcp["supported_versions"] == ["2026-07-28", "2025-11-25"]
+    assert mcp["server_info"]["name"] == "onprem-llm-evals-tools"
     assert "onprem-llm-evals/settings" in mcp["meta"]
     workload = record["workload"]
     assert workload["task"] == "Is the disk full?"
@@ -99,7 +101,7 @@ def test_several_calls_in_one_turn_run_in_order_and_the_ticket_names_the_run(tmp
     assert code == 0 and host.calls[0][0] == ("df", "-h")
     calls = [m for m in routes.mcp_messages if m.get("method") == "tools/call"]
     assert [c["params"]["name"] for c in calls] == ["host_status", "create_ticket"]
-    assert all(c["params"]["_meta"] == {"onprem-llm-evals/run_id": record["run_id"]} for c in calls)
+    assert all(c["params"]["_meta"]["onprem-llm-evals/run_id"] == record["run_id"] for c in calls)
     (ticket,) = [json.loads(line) for line in (tmp_path / "tickets.jsonl").read_text().splitlines()]
     assert ticket["run_id"] == record["run_id"]
     roles = [(m["role"], m.get("tool_call_id")) for m in chat.requests[1]["messages"]]
@@ -187,7 +189,7 @@ def test_every_model_and_tool_call_is_a_span_in_one_trace(tmp_path):
     (root,) = [span for span in trace if span["parent_id"] is None]
     assert root["name"] == "agent.run" and root["attributes"]["agent.stop_reason"] == "answer"
     children = [span["name"] for span in trace if span["parent_id"] == root["span_id"]]
-    assert children == ["mcp.initialize", "mcp.tools_list", "chat.completions", "agent.tool_call", "chat.completions"]
+    assert children == ["mcp.connect", "mcp.tools_list", "chat.completions", "agent.tool_call", "chat.completions"]
     models = [span for span in trace if span["name"] == "chat.completions"]
     assert [m["attributes"]["agent.step"] for m in models] == [1, 2]
     assert models[0]["attributes"]["gen_ai.usage.input_tokens"] == 100
@@ -208,6 +210,21 @@ def test_runs_diff_of_two_agent_runs_shows_settings_only(tmp_path):
         record["environment"]["mcp_server"]["meta"]["onprem-llm-evals/settings"]["create_ticket"]["path"] = "tickets.jsonl"
     assert runs.differences(first, second) == []
     assert [path for path, _, _ in runs.differences(first, third)] == ["workload.max_steps", "workload.task"]
+
+
+def test_a_server_that_only_speaks_the_handshake_is_used_through_it_and_the_record_says_so(tmp_path, capsys):
+    script = [completion(None, [tool_call("host_status", {"check": "uptime"}, "u")]), completion("Up.")]
+    code, record, trace, _, routes = agent_run(tmp_path, script, legacy_only=True)
+    assert code == 0
+    assert [m["method"] for m in routes.mcp_messages] == [
+        "server/discover", "initialize", "notifications/initialized", "tools/list", "tools/call",
+    ]
+    mcp = record["environment"]["mcp_server"]
+    assert mcp["protocol_version"] == "2025-11-25" and mcp["supported_versions"] is None
+    assert mcp["negotiation"] == "initialize, after server/discover was refused: HTTP 400 with JSON-RPC error -32600"
+    (connect,) = [span for span in trace if span["name"] == "mcp.connect"]
+    assert connect["attributes"]["mcp.protocol_version"] == "2025-11-25"
+    assert "(protocol 2025-11-25)" in capsys.readouterr().out
 
 
 def test_an_unreachable_mcp_server_fails_before_any_model_call(tmp_path, capsys):
@@ -245,7 +262,7 @@ def test_a_gate_can_refuse_a_call_before_it_runs(tmp_path):
         tracer = Tracer()
         async with McpClient(MCP_URL, {"name": "t", "version": "1"}, transport=routes) as mcp, \
                 httpx.AsyncClient(base_url=LLM_URL, transport=routes) as llm:
-            await mcp.initialize()
+            await mcp.connect()
             definitions = await mcp.list_tools()
             agent = loop.Agent(loop.AgentSettings(model=MODEL), llm, mcp, definitions, tracer, "run-x",
                                gate=NoTickets(), emit=lambda line: None)

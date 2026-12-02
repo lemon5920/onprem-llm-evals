@@ -144,8 +144,10 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
             print(warning, file=sys.stderr)
         with tracer.span("agent.run", attributes={"run_id": run_id, "max_steps": settings.max_steps}) as root:
             try:
-                with tracer.span("mcp.initialize", root):
-                    identity = await mcp.initialize()
+                with tracer.span("mcp.connect", root) as connecting:
+                    identity = await mcp.connect()
+                    connecting.attributes["mcp.protocol_version"] = identity.protocol_version
+                    connecting.attributes["mcp.negotiation"] = identity.negotiation
                 with tracer.span("mcp.tools_list", root) as listing:
                     definitions = await mcp.list_tools()
                     listing.attributes["tools"] = len(definitions)

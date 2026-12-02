@@ -1,12 +1,20 @@
-"""The parts of MCP revision 2025-11-25 this project speaks: JSON-RPC 2.0
-messages, the error codes, and the tool types.
+"""The parts of MCP this project speaks: JSON-RPC 2.0 messages, the error
+codes, the per-request metadata, the request headers, and the tool types.
 
-Specification: https://modelcontextprotocol.io/specification/2025-11-25
-(Basic: Overview and Lifecycle; Transports: Streamable HTTP; Server: Tools;
-the Schema Reference). Revision 2026-07-28 removed the `initialize` handshake;
-this project implements the handshake revision.
+Two revisions, chosen per request (see `server.Dispatcher`):
+
+- 2026-07-28, the current one (https://modelcontextprotocol.io/specification/2026-07-28):
+  stateless. Every request carries its protocol version and the client's
+  capabilities in `params._meta`, HTTP requests mirror the method and tool
+  name into headers, `server/discover` replaces the handshake, and every
+  result has a `resultType`.
+- 2025-11-25, the last revision with the `initialize` handshake
+  (https://modelcontextprotocol.io/specification/2025-11-25), kept for
+  clients that only speak the handshake.
 """
 
+import base64
+import binascii
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -14,9 +22,23 @@ from typing import Any
 
 from onprem_llm_evals.mcp import jsonschema
 
-PROTOCOL_VERSION = "2025-11-25"
+MODERN_VERSION = "2026-07-28"
+LEGACY_VERSION = "2025-11-25"
+# What `server/discover` and an unsupported-version error list, newest first.
+SUPPORTED_VERSIONS = [MODERN_VERSION, LEGACY_VERSION]
+
 PROTOCOL_VERSION_HEADER = "MCP-Protocol-Version"
+METHOD_HEADER = "Mcp-Method"
+NAME_HEADER = "Mcp-Name"
+PARAM_HEADER_PREFIX = "Mcp-Param-"
 SESSION_HEADER = "MCP-Session-Id"
+
+# Per-request and per-result `_meta` keys of 2026-07-28.
+META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
+META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo"
+META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+
 # The `_meta` key on `tools/call` that names the agent run making the call.
 RUN_ID_META = "onprem-llm-evals/run_id"
 
@@ -26,6 +48,36 @@ INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
+# MCP 2026-07-28 codes; a client that receives one knows the server is modern.
+HEADER_MISMATCH = -32020
+MISSING_REQUIRED_CLIENT_CAPABILITY = -32021
+UNSUPPORTED_PROTOCOL_VERSION = -32022
+MODERN_ERRORS = {HEADER_MISMATCH, MISSING_REQUIRED_CLIENT_CAPABILITY, UNSUPPORTED_PROTOCOL_VERSION}
+
+_BASE64_START, _BASE64_END = "=?base64?", "?="
+
+
+def encode_header_value(value: str) -> str:
+    """A header value as 2026-07-28 sends it: plain when it is visible ASCII or
+    inner spaces and tabs, otherwise the Base64 sentinel form."""
+    plain = (
+        all(c in "\t " or 0x21 <= ord(c) <= 0x7E for c in value)
+        and value == value.strip()
+        and not (value.startswith(_BASE64_START) and value.endswith(_BASE64_END))
+    )
+    if plain:
+        return value
+    return _BASE64_START + base64.b64encode(value.encode()).decode() + _BASE64_END
+
+
+def decode_header_value(value: str) -> str | None:
+    """The value a header stands for; None when a Base64 sentinel does not decode."""
+    if not (value.startswith(_BASE64_START) and value.endswith(_BASE64_END) and len(value) >= 11):
+        return value
+    try:
+        return base64.b64decode(value[len(_BASE64_START):-len(_BASE64_END)], validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError):
+        return None
 
 
 class RpcError(Exception):

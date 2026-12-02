@@ -4,12 +4,13 @@ Runs with the SDK's own environment, not the project's:
 
     .engines/mcp-sdk/bin/python -I scripts/mcp-interop.py http://127.0.0.1:8003/mcp
 
-It connects twice, once in the SDK's default `auto` mode (which first probes
-for a 2026-07-28 server and then falls back to the `initialize` handshake)
-and once in `legacy` mode, and in each lists the tools and calls each one:
-a host check, a ticket, a search, and three calls that must fail as tool
-errors or protocol errors. It prints what came back and exits 1 on any
-surprise.
+It connects three times: in the SDK's default `auto` mode (it sends
+`server/discover` and falls back to the `initialize` handshake only if the
+server refuses it), pinned to `2026-07-28` (no discovery, no fallback), and in
+`legacy` mode (the handshake only). Each time it checks the protocol version
+the session uses, lists the tools, and calls each one: a host check, a
+ticket, a search, and three calls that must fail as tool errors or protocol
+errors. It prints what came back and exits 1 on any surprise.
 """
 
 import asyncio
@@ -21,10 +22,16 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 
 
+MODES = {"auto": "2026-07-28", "2026-07-28": "2026-07-28", "legacy": "2025-11-25"}
+
+
 async def session(url: str, mode: str) -> list[str]:
     problems: list[str] = []
     async with Client(url, mode=mode) as client:
-        print(f"[{mode}] protocol {client.protocol_version}; server {client.server_info.name} {client.server_info.version}")
+        info = client.server_info
+        print(f"[{mode}] protocol {client.protocol_version}; server {info.name if info else None} {info.version if info else None}")
+        if client.protocol_version != MODES[mode]:
+            problems.append(f"{mode}: protocol {client.protocol_version}, expected {MODES[mode]}")
         print(f"[{mode}] capabilities {client.server_capabilities.model_dump(exclude_none=True)}")
         listed = await client.list_tools()
         for tool in listed.tools:
@@ -57,7 +64,9 @@ async def session(url: str, mode: str) -> list[str]:
 
 async def main(url: str) -> int:
     print(f"mcp {importlib.metadata.version('mcp')} against {url}")
-    problems = await session(url, "auto") + await session(url, "legacy")
+    problems = []
+    for mode in MODES:
+        problems += await session(url, mode)
     for problem in problems:
         print(f"PROBLEM: {problem}")
     return 1 if problems else 0

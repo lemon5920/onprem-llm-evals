@@ -1,14 +1,18 @@
 """A minimal MCP server: tools only, over Streamable HTTP, answering with plain JSON.
 
-`Dispatcher` turns one decoded JSON-RPC message into a response; it knows
-nothing about HTTP. `McpHttpServer` is the transport: one endpoint path that
-takes POST, validates the headers the specification asks servers to check,
-and runs every tool on one asyncio loop in a background thread, so tools can
-share async HTTP clients.
+It is dual-era. A request that carries the 2026-07-28 per-request metadata
+(or names that version in its `MCP-Protocol-Version` header, or is
+`server/discover`) is served statelessly by that revision. Anything else is
+served by 2025-11-25, whose clients open with the `initialize` handshake.
 
-What the server does not do: sessions (no `MCP-Session-Id`), the GET stream
-for server-initiated messages (GET answers 405), SSE responses, resources,
-prompts, logging, and tasks. Each request is answered on its own.
+`Dispatcher` turns one decoded JSON-RPC message and its HTTP headers into a
+status and a body. `McpHttpServer` is the transport: one endpoint path that
+takes POST, checks origin, content type, and size, and runs every tool on one
+asyncio loop in a background thread, so tools can share async HTTP clients.
+
+What the server does not do: sessions (no `MCP-Session-Id`, in either era),
+GET streams (405), SSE responses, `subscriptions/listen`, resources, prompts,
+logging, tasks, or multi round-trip requests.
 """
 
 import asyncio
@@ -17,24 +21,31 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
 from onprem_llm_evals.mcp import jsonschema
 from onprem_llm_evals.mcp.protocol import (
+    HEADER_MISMATCH,
     INVALID_PARAMS,
     INVALID_REQUEST,
+    LEGACY_VERSION,
+    META_CLIENT_CAPABILITIES,
+    META_PROTOCOL_VERSION,
+    META_SERVER_INFO,
     METHOD_NOT_FOUND,
+    MODERN_VERSION,
     PARSE_ERROR,
-    PROTOCOL_VERSION,
-    PROTOCOL_VERSION_HEADER,
+    SUPPORTED_VERSIONS,
+    UNSUPPORTED_PROTOCOL_VERSION,
     CallContext,
     RpcError,
     Tool,
     ToolFailure,
     ToolResult,
+    decode_header_value,
     error_response,
     error_result,
     is_request_id,
@@ -44,10 +55,24 @@ from onprem_llm_evals.mcp.protocol import (
 ENDPOINT = "/mcp"
 MAX_BODY_BYTES = 1 << 20
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# Caching hints on `server/discover` and `tools/list` (2026-07-28). The tools
+# are fixed for the life of the process, but a restart may change them, so
+# results are stale at once; nothing in them is specific to a caller.
+TTL_MS = 0
+CACHE_SCOPE = "public"
+
+Reply = tuple[int, dict[str, Any] | None]
+
+
+def _unsupported(request_id: Any, requested: Any) -> Reply:
+    error = RpcError(UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version",
+                     {"supported": SUPPORTED_VERSIONS, "requested": requested})
+    return 400, error_response(request_id, error)
 
 
 class Dispatcher:
-    """Answers `initialize`, `ping`, `tools/list`, and `tools/call`; accepts any notification."""
+    """Serves `server/discover`, `tools/list`, and `tools/call` (2026-07-28), and
+    `initialize`, `ping`, `tools/list`, and `tools/call` (2025-11-25)."""
 
     def __init__(
         self, tools: Sequence[Tool], server_info: dict[str, Any], meta: dict[str, Any] | None = None
@@ -59,8 +84,9 @@ class Dispatcher:
         self.server_info = server_info
         self.meta = meta or {}
 
-    async def handle(self, message: Any) -> tuple[int, dict[str, Any] | None]:
+    async def handle(self, message: Any, headers: Mapping[str, str] | None = None) -> Reply:
         """The HTTP status and the JSON body (None for 202 Accepted) for one message."""
+        headers = {name.lower(): value for name, value in (headers or {}).items()}
         if not isinstance(message, dict):
             return 400, error_response(None, RpcError(INVALID_REQUEST, "the body must be one JSON-RPC message object"))
         request_id = message.get("id")
@@ -79,21 +105,96 @@ class Dispatcher:
             return 202, None  # notifications/initialized, notifications/cancelled, and the rest need no answer
         if readable_id is None:
             return 400, error_response(None, RpcError(INVALID_REQUEST, "id must be a string or an integer"))
+        if self.era(method, params, headers) == MODERN_VERSION:
+            return await self._modern(request_id, method, params, headers)
+        return await self._legacy(request_id, method, params, headers)
+
+    @staticmethod
+    def era(method: str, params: dict[str, Any], headers: Mapping[str, str]) -> str:
+        """Which revision serves a request: what it carries, never what came before it."""
+        meta = params.get("_meta")
+        if (
+            (isinstance(meta, dict) and META_PROTOCOL_VERSION in meta)
+            or headers.get("mcp-protocol-version") == MODERN_VERSION
+            or method == "server/discover"
+        ):
+            return MODERN_VERSION
+        return LEGACY_VERSION
+
+    async def _modern(self, request_id: Any, method: str, params: dict[str, Any], headers: Mapping[str, str]) -> Reply:
+        meta = params.get("_meta")
+        meta = meta if isinstance(meta, dict) else {}
+        version = meta.get(META_PROTOCOL_VERSION)
+        missing = [key for key, kind in ((META_PROTOCOL_VERSION, str), (META_CLIENT_CAPABILITIES, dict))
+                   if not isinstance(meta.get(key), kind)]
+        if missing:
+            return 400, error_response(request_id, RpcError(INVALID_PARAMS, f"_meta is missing or has a malformed {', '.join(missing)}"))
+        if version != MODERN_VERSION:
+            return _unsupported(request_id, version)
+        mismatches = self._header_mismatches(method, params, version, headers)
+        if mismatches:
+            return 400, error_response(request_id, RpcError(HEADER_MISMATCH, "Header mismatch: " + "; ".join(mismatches)))
+        if method == "server/discover":
+            result: dict[str, Any] = {
+                "supportedVersions": SUPPORTED_VERSIONS,
+                "capabilities": {"tools": {"listChanged": False}},
+                "ttlMs": TTL_MS,
+                "cacheScope": CACHE_SCOPE,
+                "_meta": dict(self.meta),
+            }
+        elif method == "tools/list":
+            result = {"tools": self._definitions(), "ttlMs": TTL_MS, "cacheScope": CACHE_SCOPE}
+        elif method == "tools/call":
+            try:
+                result = (await self._call_tool(params)).to_json()
+            except RpcError as error:
+                return 200, error_response(request_id, error)
+        else:
+            return 404, error_response(request_id, RpcError(METHOD_NOT_FOUND, f"Method not found: {method}"))
+        result["resultType"] = "complete"
+        result["_meta"] = {**result.get("_meta", {}), META_SERVER_INFO: self.server_info}
+        return 200, result_response(request_id, result)
+
+    @staticmethod
+    def _header_mismatches(method: str, params: dict[str, Any], version: str, headers: Mapping[str, str]) -> list[str]:
+        """The standard request headers must be present and say what the body says."""
+        expected = {"mcp-protocol-version": version, "mcp-method": method}
+        if method == "tools/call":
+            expected["mcp-name"] = params.get("name")
+        problems = []
+        for name, body_value in expected.items():
+            sent = headers.get(name)
+            if sent is None:
+                problems.append(f"the {name} header is missing")
+                continue
+            value = decode_header_value(sent) if name == "mcp-name" else sent
+            if value != body_value:
+                problems.append(f"{name} header value {sent!r} does not match body value {body_value!r}")
+        return problems
+
+    async def _legacy(self, request_id: Any, method: str, params: dict[str, Any], headers: Mapping[str, str]) -> Reply:
+        # A handshake-era client sends the negotiated version after `initialize`;
+        # an absent header is accepted, as for clients older than 2025-06-18.
+        sent = headers.get("mcp-protocol-version")
+        if method != "initialize" and sent is not None and sent != LEGACY_VERSION:
+            return _unsupported(request_id, sent)
         try:
-            return 200, result_response(request_id, await self._call(method, params))
+            if method == "initialize":
+                result = self._initialize(params)
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": self._definitions()}
+            elif method == "tools/call":
+                result = (await self._call_tool(params)).to_json()
+            else:
+                raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
         except RpcError as error:
             return 200, error_response(request_id, error)
+        return 200, result_response(request_id, result)
 
-    async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if method == "initialize":
-            return self._initialize(params)
-        if method == "ping":
-            return {}
-        if method == "tools/list":
-            return {"tools": [tool.definition() for tool in self.tools.values()]}
-        if method == "tools/call":
-            return (await self._call_tool(params)).to_json()
-        raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+    def _definitions(self) -> list[dict[str, Any]]:
+        return [tool.definition() for tool in self.tools.values()]
 
     def _initialize(self, params: dict[str, Any]) -> dict[str, Any]:
         problems = jsonschema.errors(params, {
@@ -107,9 +208,9 @@ class Dispatcher:
         }, "params")
         if problems:
             raise RpcError(INVALID_PARAMS, "Invalid initialize params", problems)
-        # A server that does not support the requested version answers with the one it does.
+        # The handshake reaches one version; a client asking for another gets it and decides.
         result: dict[str, Any] = {
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": LEGACY_VERSION,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": self.server_info,
         }
@@ -167,22 +268,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(400, error_response(None, RpcError(PARSE_ERROR, f"Parse error: {error}")))
             return
         if isinstance(message, list):
-            self._reply(400, error_response(None, RpcError(INVALID_REQUEST, "batches are not part of MCP 2025-11-25")))
-            return
-        if (
-            isinstance(message, dict)
-            and message.get("method") != "initialize"
-            and self.headers.get(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION) != PROTOCOL_VERSION
-        ):
-            text = f"unsupported {PROTOCOL_VERSION_HEADER}: {self.headers[PROTOCOL_VERSION_HEADER]}; this server speaks {PROTOCOL_VERSION}"
-            readable = message.get("id") if is_request_id(message.get("id")) else None
-            body = error_response(readable, RpcError(INVALID_REQUEST, text))
-            self.server.log(message, body, 0.0)
-            self._reply(400, body)
+            self._reply(400, error_response(None, RpcError(INVALID_REQUEST, "batches are not part of MCP")))
             return
         started = time.perf_counter()
-        status, body = self.server.run(self.server.dispatcher.handle(message))
-        self.server.log(message, body, time.perf_counter() - started)
+        status, body = self.server.run(self.server.dispatcher.handle(message, dict(self.headers.items())))
+        self.server.log(message, dict(self.headers.items()), body, time.perf_counter() - started)
         self._reply(status, body)
 
     def _refusal(self) -> tuple[int, str] | None:
@@ -242,16 +332,17 @@ class McpHttpServer(ThreadingHTTPServer):
     def run(self, coroutine: Any) -> Any:
         return asyncio.run_coroutine_threadsafe(coroutine, self.loop).result()
 
-    def log(self, message: Any, body: dict[str, Any] | None, seconds: float) -> None:
+    def log(self, message: Any, headers: dict[str, str], body: dict[str, Any] | None, seconds: float) -> None:
         if self.quiet or not isinstance(message, dict):
             return
         method = message.get("method", "response")
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
         detail = f" {params.get('name')}" if method == "tools/call" else ""
-        outcome = "accepted" if body is None else "error" if "error" in body else "ok"
+        era = Dispatcher.era(method, params, {k.lower(): v for k, v in headers.items()}) if "id" in message else "-"
+        outcome = "accepted" if body is None else f"error {body['error'].get('code')}" if "error" in body else "ok"
         if body and body.get("result", {}).get("isError"):
             outcome = "isError"
-        print(f"mcp {method}{detail} {outcome} {seconds * 1000:.0f} ms", file=sys.stderr, flush=True)
+        print(f"mcp [{era}] {method}{detail} {outcome} {seconds * 1000:.0f} ms", file=sys.stderr, flush=True)
 
 
 class LoopThread:

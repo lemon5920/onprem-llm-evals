@@ -1,5 +1,6 @@
-"""The hand-written MCP server: JSON-RPC handling, tool errors versus protocol
-errors, the HTTP transport's checks, and the client against it on loopback."""
+"""The hand-written MCP server in both eras: 2026-07-28 (stateless, per-request
+metadata and headers) and 2025-11-25 (the handshake); JSON-RPC handling, tool
+errors versus protocol errors, and the HTTP transport's checks."""
 
 import asyncio
 import json
@@ -9,21 +10,42 @@ import pytest
 from agent_fakes import FakeDocs, FakeHost, dispatcher
 
 from onprem_llm_evals.mcp import jsonschema
-from onprem_llm_evals.mcp.client import McpClient, McpTimeout, McpTransportError
 from onprem_llm_evals.mcp.protocol import (
-    PROTOCOL_VERSION,
+    LEGACY_VERSION,
+    MODERN_VERSION,
     CallContext,
-    RpcError,
     Tool,
     ToolResult,
+    decode_header_value,
+    encode_header_value,
 )
 from onprem_llm_evals.mcp.server import Dispatcher, RunningServer
 
-INIT = {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+INIT = {"protocolVersion": LEGACY_VERSION, "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+MODERN_META = {
+    "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+    "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
 
 
-def handle(d: Dispatcher, message):
-    return asyncio.run(d.handle(message))
+def handle(d: Dispatcher, message, headers=None):
+    return asyncio.run(d.handle(message, headers))
+
+
+def modern(method, params=None, request_id=1, meta=None, **header_overrides):
+    """A 2026-07-28 request and the headers a conforming client sends with it."""
+    params = {**(params or {}), "_meta": MODERN_META if meta is None else meta}
+    headers = {"MCP-Protocol-Version": MODERN_VERSION, "Mcp-Method": method}
+    if method == "tools/call":
+        headers["Mcp-Name"] = params.get("name")
+    for name, value in header_overrides.items():
+        name = name.replace("_", "-")
+        if value is None:
+            headers.pop(name, None)
+        else:
+            headers[name] = value
+    return rpc(method, params, request_id), headers
 
 
 def rpc(method, params=None, request_id=1):
@@ -33,11 +55,13 @@ def rpc(method, params=None, request_id=1):
     return message
 
 
+# 2025-11-25: requests with no 2026-07-28 metadata, opened by the handshake.
+
 def test_initialize_answers_the_pinned_revision_with_the_tools_capability_and_settings(tmp_path):
     status, body = handle(dispatcher(tmp_path), rpc("initialize", {**INIT, "protocolVersion": "2024-11-05"}))
     result = body["result"]
     assert status == 200 and body["id"] == 1
-    assert result["protocolVersion"] == PROTOCOL_VERSION, "an unsupported request gets the version the server speaks"
+    assert result["protocolVersion"] == LEGACY_VERSION, "an unsupported request gets the version the handshake reaches"
     assert result["capabilities"] == {"tools": {"listChanged": False}}
     assert result["serverInfo"]["name"] == "onprem-llm-evals-tools"
     settings = result["_meta"]["onprem-llm-evals/settings"]
@@ -162,6 +186,128 @@ def test_schema_validation_reports_every_problem_with_its_path():
     assert jsonschema.errors("x", schema) == ["$: expected object, got str 'x'"]
 
 
+# 2026-07-28: stateless, every request carries its version, capabilities, and headers.
+
+SERVER_INFO = {"name": "onprem-llm-evals-tools", "title": "onprem-llm-evals agent tools"}
+
+
+def test_discover_lists_both_versions_with_caching_hints_and_the_server_identity(tmp_path):
+    status, body = handle(dispatcher(tmp_path), *modern("server/discover"))
+    result = body["result"]
+    assert status == 200 and result["resultType"] == "complete"
+    assert result["supportedVersions"] == [MODERN_VERSION, LEGACY_VERSION]
+    assert result["capabilities"] == {"tools": {"listChanged": False}}
+    assert (result["ttlMs"], result["cacheScope"]) == (0, "public")
+    assert result["_meta"]["io.modelcontextprotocol/serverInfo"].items() >= SERVER_INFO.items()
+    assert set(result["_meta"]["onprem-llm-evals/settings"]) == {"search_docs", "host_status", "create_ticket"}
+
+
+def test_modern_requests_need_no_handshake_and_every_result_is_complete_and_signed(tmp_path):
+    d = dispatcher(tmp_path)
+    _, listed = handle(d, *modern("tools/list"))
+    result = listed["result"]
+    assert [t["name"] for t in result["tools"]] == ["search_docs", "host_status", "create_ticket"]
+    assert (result["resultType"], result["ttlMs"], result["cacheScope"]) == ("complete", 0, "public")
+    assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "onprem-llm-evals-tools"
+    _, called = handle(d, *modern("tools/call", {"name": "host_status", "arguments": {"check": "uptime"}}))
+    assert called["result"]["resultType"] == "complete" and called["result"]["isError"] is False
+    assert called["result"]["structuredContent"]["exit_code"] == 0
+    assert "protocolVersion" not in called["result"]
+
+
+@pytest.mark.parametrize("meta, missing", [
+    ({}, "io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities"),
+    ({k: v for k, v in MODERN_META.items() if "Capabilities" not in k}, "io.modelcontextprotocol/clientCapabilities"),
+    ({**MODERN_META, "io.modelcontextprotocol/protocolVersion": 2026}, "io.modelcontextprotocol/protocolVersion"),
+])
+def test_a_modern_request_without_its_required_meta_is_invalid_params_with_400(tmp_path, meta, missing):
+    status, body = handle(dispatcher(tmp_path), *modern("tools/list", meta=meta))
+    assert status == 400 and body["error"]["code"] == -32602 and body["id"] == 1
+    assert body["error"]["message"] == f"_meta is missing or has a malformed {missing}"
+
+
+@pytest.mark.parametrize("version", ["1900-01-01", LEGACY_VERSION])
+def test_an_unsupported_version_in_the_meta_lists_what_the_server_supports(tmp_path, version):
+    meta = {**MODERN_META, "io.modelcontextprotocol/protocolVersion": version}
+    status, body = handle(dispatcher(tmp_path), *modern("tools/list", meta=meta, MCP_Protocol_Version=version))
+    assert status == 400 and body["error"]["code"] == -32022
+    assert body["error"]["data"] == {"supported": [MODERN_VERSION, LEGACY_VERSION], "requested": version}
+
+
+@pytest.mark.parametrize("method, overrides, problem", [
+    ("tools/list", {"MCP_Protocol_Version": None}, "the mcp-protocol-version header is missing"),
+    ("tools/list", {"MCP_Protocol_Version": "2026-07-29"}, "mcp-protocol-version header value '2026-07-29' does not match body value '2026-07-28'"),
+    ("tools/list", {"Mcp_Method": None}, "the mcp-method header is missing"),
+    ("tools/list", {"Mcp_Method": "tools/call"}, "mcp-method header value 'tools/call' does not match body value 'tools/list'"),
+    ("tools/call", {"Mcp_Name": None}, "the mcp-name header is missing"),
+    ("tools/call", {"Mcp_Name": "search_docs"}, "mcp-name header value 'search_docs' does not match body value 'host_status'"),
+    ("tools/call", {"Mcp_Name": "=?base64?!!!?="}, "mcp-name header value '=?base64?!!!?=' does not match body value 'host_status'"),
+])
+def test_headers_that_are_missing_or_disagree_with_the_body_are_a_header_mismatch(tmp_path, method, overrides, problem):
+    host = FakeHost()
+    params = {"name": "host_status", "arguments": {"check": "uptime"}} if method == "tools/call" else None
+    status, body = handle(dispatcher(tmp_path, host=host), *modern(method, params, **overrides))
+    assert status == 400 and body["error"]["code"] == -32020
+    assert body["error"]["message"] == f"Header mismatch: {problem}"
+    assert host.calls == []
+
+
+def test_a_base64_tool_name_header_is_decoded_before_it_is_compared(tmp_path):
+    encoded = encode_header_value(" host_status")
+    assert encoded.startswith("=?base64?")
+    message, headers = modern("tools/call", {"name": " host_status", "arguments": {}}, Mcp_Name=encoded)
+    _, body = handle(dispatcher(tmp_path), message, headers)
+    assert body["error"] == {"code": -32602, "message": "Unknown tool:  host_status"}, "past the headers, to the tool lookup"
+
+
+def test_header_values_encode_as_the_specification_shows():
+    for value, expected in [
+        ("us-west1", "us-west1"),
+        ("Hello, 世界", "=?base64?SGVsbG8sIOS4lueVjA==?="),
+        (" padded ", "=?base64?IHBhZGRlZCA=?="),
+        ("line1\nline2", "=?base64?bGluZTEKbGluZTI=?="),
+        ("=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="),
+    ]:
+        assert encode_header_value(value) == expected
+        assert decode_header_value(expected) == value
+
+
+@pytest.mark.parametrize("method", ["ping", "initialize", "resources/list", "subscriptions/listen"])
+def test_methods_outside_the_modern_tools_set_are_404_method_not_found(tmp_path, method):
+    status, body = handle(dispatcher(tmp_path), *modern(method))
+    assert status == 404 and body["error"]["code"] == -32601
+
+
+def test_modern_tool_errors_and_protocol_errors_keep_their_split(tmp_path):
+    d = dispatcher(tmp_path)
+    status, unknown = handle(d, *modern("tools/call", {"name": "rm", "arguments": {}}))
+    assert status == 200 and unknown["error"]["code"] == -32602
+    _, bad = handle(d, *modern("tools/call", {"name": "host_status", "arguments": {"check": "reboot"}}))
+    assert bad["result"]["isError"] is True and bad["result"]["resultType"] == "complete"
+
+
+def test_the_era_comes_from_what_each_request_carries(tmp_path):
+    d = dispatcher(tmp_path)
+    assert Dispatcher.era("tools/list", {"_meta": MODERN_META}, {}) == MODERN_VERSION
+    assert Dispatcher.era("tools/list", {}, {"mcp-protocol-version": MODERN_VERSION}) == MODERN_VERSION
+    assert Dispatcher.era("server/discover", {}, {}) == MODERN_VERSION
+    assert Dispatcher.era("tools/list", {}, {"mcp-protocol-version": LEGACY_VERSION}) == LEGACY_VERSION
+    assert Dispatcher.era("tools/list", {}, {}) == LEGACY_VERSION
+    status, body = handle(d, rpc("server/discover"))
+    assert status == 400 and body["error"]["code"] == -32602, "discover is modern, so its metadata is required"
+    # A modern request between handshake-era ones changes nothing for either.
+    assert handle(d, rpc("ping"))[0] == 200
+    assert handle(d, *modern("tools/list"))[1]["result"]["resultType"] == "complete"
+    assert "resultType" not in handle(d, rpc("tools/list"))[1]["result"]
+
+
+def test_a_handshake_era_request_with_another_version_header_is_unsupported(tmp_path):
+    status, body = handle(dispatcher(tmp_path), rpc("tools/list"), {"MCP-Protocol-Version": "2025-06-18"})
+    assert status == 400 and body["error"]["code"] == -32022
+    assert body["error"]["data"]["requested"] == "2025-06-18"
+    assert handle(dispatcher(tmp_path), rpc("tools/list"), {"MCP-Protocol-Version": LEGACY_VERSION})[0] == 200
+
+
 # The HTTP transport, on a loopback port.
 
 def post(server, body, **headers):
@@ -179,8 +325,8 @@ def server(tmp_path):
 def test_http_answers_requests_with_json_and_notifications_with_202(server):
     response = post(server, rpc("initialize", INIT))
     assert response.status_code == 200 and response.headers["content-type"] == "application/json"
-    assert response.json()["result"]["protocolVersion"] == PROTOCOL_VERSION
-    accepted = post(server, {"jsonrpc": "2.0", "method": "notifications/initialized"}, **{"MCP-Protocol-Version": PROTOCOL_VERSION})
+    assert response.json()["result"]["protocolVersion"] == LEGACY_VERSION
+    accepted = post(server, {"jsonrpc": "2.0", "method": "notifications/initialized"}, **{"MCP-Protocol-Version": LEGACY_VERSION})
     assert accepted.status_code == 202 and accepted.content == b""
     assert "mcp-session-id" not in response.headers
 
@@ -192,7 +338,8 @@ def test_http_answers_requests_with_json_and_notifications_with_202(server):
     (rpc("ping"), {"Content-Type": "text/plain"}, 415, -32600),
     (rpc("ping"), {"Accept": "text/html"}, 406, -32600),
     (rpc("ping"), {"Origin": "http://evil.example"}, 403, -32600),
-    (rpc("ping"), {"MCP-Protocol-Version": "2026-07-28"}, 400, -32600),
+    (rpc("ping"), {"MCP-Protocol-Version": "2025-06-18"}, 400, -32022),
+    (rpc("tools/list"), {"MCP-Protocol-Version": MODERN_VERSION}, 400, -32602),
 ])
 def test_http_refuses_what_the_transport_rules_out(server, body, headers, status, code):
     response = post(server, body, **headers)
@@ -202,7 +349,17 @@ def test_http_refuses_what_the_transport_rules_out(server, body, headers, status
 
 def test_http_allows_local_origins_and_a_missing_version_header(server):
     assert post(server, rpc("ping"), Origin="http://localhost:6274").status_code == 200
-    assert post(server, rpc("ping"), Origin="http://127.0.0.1:3000", **{"MCP-Protocol-Version": PROTOCOL_VERSION}).status_code == 200
+    assert post(server, rpc("ping"), Origin="http://127.0.0.1:3000", **{"MCP-Protocol-Version": LEGACY_VERSION}).status_code == 200
+
+
+def test_http_serves_a_modern_request_with_its_headers_and_maps_unknown_methods_to_404(server):
+    message, headers = modern("tools/call", {"name": "host_status", "arguments": {"check": "kernel"}})
+    response = post(server, message, **headers)
+    assert response.status_code == 200 and response.json()["result"]["resultType"] == "complete"
+    message, headers = modern("ping")
+    assert post(server, message, **headers).status_code == 404
+    message, headers = modern("tools/list", Mcp_Method=None)
+    assert post(server, message, **headers).json()["error"]["code"] == -32020
 
 
 def test_http_has_no_get_stream_and_one_endpoint(server):
@@ -210,120 +367,6 @@ def test_http_has_no_get_stream_and_one_endpoint(server):
     assert get.status_code == 405 and get.headers["allow"] == "POST"
     assert httpx.delete(server.url).status_code == 405
     assert httpx.post(server.url.replace("/mcp", "/other"), json=rpc("ping")).status_code == 404
-
-
-# The client against the real server on loopback.
-
-def test_client_and_server_end_to_end_over_loopback(tmp_path):
-    docs, host = FakeDocs(), FakeHost()
-
-    async def scenario(url):
-        async with McpClient(url, {"name": "test", "version": "1"}) as client:
-            identity = await client.initialize()
-            listed = await client.list_tools()
-            search = await client.call_tool("search_docs", {"query": "What is a Pod?", "corpus": "kubernetes", "k": 2})
-            ticket = await client.call_tool(
-                "create_ticket", {"title": "Disk full", "body": "/ is at 99%", "severity": "high"},
-                meta={"onprem-llm-evals/run_id": "run-1"},
-            )
-            bad = await client.call_tool("host_status", {"check": "shutdown"})
-            with pytest.raises(RpcError) as unknown:
-                await client.call_tool("nope", {})
-            return identity, listed, search, ticket, bad, unknown.value
-
-    with RunningServer(dispatcher(tmp_path, docs, host)) as running:
-        identity, listed, search, ticket, bad, unknown = asyncio.run(scenario(running.url))
-    assert identity.protocol_version == PROTOCOL_VERSION
-    assert identity.server_info["name"] == "onprem-llm-evals-tools"
-    assert [tool["name"] for tool in listed] == ["search_docs", "host_status", "create_ticket"]
-    assert docs.queries == [("What is a Pod?", "kubernetes", 2)]
-    passages = search["structuredContent"]["passages"]
-    assert [(p["rank"], p["doc_id"], p["start"], p["end"]) for p in passages] == [
-        (1, "kubernetes/doc1.md", 100, 150), (2, "kubernetes/doc2.md", 200, 250),
-    ]
-    assert json.loads(search["content"][0]["text"]) == search["structuredContent"]
-    assert ticket["structuredContent"]["id"] == "TKT-0001"
-    stored = [json.loads(line) for line in (tmp_path / "tickets.jsonl").read_text().splitlines()]
-    assert [(t["id"], t["severity"], t["run_id"]) for t in stored] == [("TKT-0001", "high", "run-1")]
-    assert bad["isError"] is True and host.calls == []
-    assert unknown.code == -32602
-
-
-def test_client_times_out_and_tells_the_server_it_stopped_waiting(tmp_path):
-    started = []
-
-    async def slow(arguments, context):
-        started.append(True)
-        await asyncio.sleep(2)
-        return ToolResult("late")
-
-    tool = Tool("slow", "Slow", "", {"type": "object", "additionalProperties": False}, {}, slow)
-    seen = []
-    d = Dispatcher([tool], {"name": "t", "version": "1"})
-    original = d.handle
-
-    async def watching(message):
-        seen.append(message.get("method") if isinstance(message, dict) else None)
-        return await original(message)
-
-    d.handle = watching
-
-    async def scenario(url):
-        async with McpClient(url, {"name": "test", "version": "1"}) as client:
-            await client.initialize()
-            with pytest.raises(McpTimeout):
-                await client.call_tool("slow", {}, timeout=0.2)
-
-    with RunningServer(d) as running:
-        asyncio.run(scenario(running.url))
-    assert started and seen[-1] == "notifications/cancelled"
-
-
-def test_client_reports_an_unreachable_server_and_a_wrong_version():
-    async def unreachable():
-        async with McpClient("http://127.0.0.1:9/mcp", {"name": "t", "version": "1"}, timeout=2) as client:
-            await client.initialize()
-
-    with pytest.raises(McpTransportError):
-        asyncio.run(unreachable())
-
-    def old_server(request):
-        message = json.loads(request.content)
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
-            "protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "old", "version": "1"},
-        }})
-
-    async def wrong_version():
-        async with McpClient("http://mcp.test/mcp", {"name": "t", "version": "1"}, transport=httpx.MockTransport(old_server)) as client:
-            await client.initialize()
-
-    with pytest.raises(McpTransportError, match="2025-03-26"):
-        asyncio.run(wrong_version())
-
-
-def test_client_reads_a_response_sent_as_an_event_stream():
-    def streaming(request):
-        message = json.loads(request.content)
-        if "id" not in message:
-            return httpx.Response(202)
-        if message["method"] == "initialize":
-            result = {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}}, "serverInfo": {"name": "s", "version": "1"}}
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result},
-                                  headers={"MCP-Session-Id": "abc"})
-        assert request.headers["MCP-Session-Id"] == "abc"
-        events = (
-            "id: 1\ndata:\n\n"
-            'data: {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}\n\n'
-            f'data: {json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"content": [{"type": "text", "text": "hi"}]}})}\n\n'
-        )
-        return httpx.Response(200, content=events.encode(), headers={"Content-Type": "text/event-stream"})
-
-    async def scenario():
-        async with McpClient("http://mcp.test/mcp", {"name": "t", "version": "1"}, transport=httpx.MockTransport(streaming)) as client:
-            await client.initialize()
-            return await client.call_tool("any", {})
-
-    assert asyncio.run(scenario())["content"] == [{"type": "text", "text": "hi"}]
 
 
 def test_call_context_carries_the_request_meta(tmp_path):

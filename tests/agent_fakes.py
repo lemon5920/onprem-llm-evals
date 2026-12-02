@@ -10,7 +10,7 @@ import httpx
 
 from onprem_llm_evals.agent import tools
 from onprem_llm_evals.agent.cli import build_dispatcher
-from onprem_llm_evals.mcp.protocol import ToolFailure
+from onprem_llm_evals.mcp.protocol import MODERN_VERSION, ToolFailure
 from onprem_llm_evals.mcp.server import Dispatcher
 
 LLM_URL = "http://llm.test/v1"
@@ -99,14 +99,18 @@ class Routes(httpx.AsyncBaseTransport):
     """`llm.test` goes to the fake chat endpoint; `mcp.test` straight to the dispatcher.
 
     `raise_for` maps a tool name to an exception raised instead of answering,
-    to stand for a transport failure such as a timeout.
+    to stand for a transport failure such as a timeout. With `legacy_only`, a
+    2026-07-28 request gets what a 2025-11-25-only server answers: 400 with
+    JSON-RPC error -32600 for a protocol version header it does not know.
     """
 
     def __init__(self, chat: FakeChat, mcp: Dispatcher,
-                 raise_for: dict[str, Callable[[httpx.Request], Exception]] | None = None) -> None:
+                 raise_for: dict[str, Callable[[httpx.Request], Exception]] | None = None,
+                 legacy_only: bool = False) -> None:
         self.chat = chat
         self.mcp = mcp
         self.raise_for = raise_for or {}
+        self.legacy_only = legacy_only
         self.mcp_messages: list[dict[str, Any]] = []
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -117,5 +121,8 @@ class Routes(httpx.AsyncBaseTransport):
         name = message.get("params", {}).get("name")
         if message.get("method") == "tools/call" and name in self.raise_for:
             raise self.raise_for[name](request)
-        status, body = await self.mcp.handle(message)
+        if self.legacy_only and Dispatcher.era(message.get("method", ""), message.get("params", {}), request.headers) == MODERN_VERSION:
+            return httpx.Response(400, json={"jsonrpc": "2.0", "id": message.get("id"), "error": {
+                "code": -32600, "message": "unsupported MCP-Protocol-Version"}})
+        status, body = await self.mcp.handle(message, dict(request.headers))
         return httpx.Response(status, json=body) if body is not None else httpx.Response(status)
