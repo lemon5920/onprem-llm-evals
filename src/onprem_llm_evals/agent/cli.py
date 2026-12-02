@@ -73,6 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
         "compare", help="compare the agent runs of two tool-call formats task by task (offline; judges nothing)")
     comparing.add_argument("run_ids", nargs="*", metavar="RUN_ID")
     comparing.add_argument("--since", metavar="RUN_ID", help="also every run whose id sorts at or after this one")
+    comparing.add_argument("--against", nargs="+", metavar="RUN_ID",
+                           help="compare the runs named before this flag with these instead of splitting by format")
+    comparing.add_argument("--labels", nargs=2, metavar=("FIRST", "SECOND"), help="names for the two sets")
     comparing.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
 
@@ -82,7 +85,7 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
     if args.command == "serve":
         return serve(args, transport)
     if args.command == "compare":
-        return compare.main(args.runs_dir, args.run_ids, args.since)
+        return compare.main(args.runs_dir, args.run_ids, args.since, args.against, args.labels)
     return asyncio.run(run(args, transport))
 
 

@@ -182,3 +182,24 @@ def test_compare_needs_exactly_two_formats(tmp_path, capsys):
     agent_run(tmp_path, [completion("yes")])
     assert cli.main(["compare", "--runs-dir", str(tmp_path / "runs"), "--since", "0"]) == 2
     assert "exactly two tool-call formats, found ['native']" in capsys.readouterr().err
+
+
+def test_compare_can_set_two_explicit_sets_of_one_format_side_by_side(tmp_path, capsys):
+    ids = []
+    for name in ("a", "b"):
+        prompt_run(tmp_path / name, [completion(call("host_status", {"check": "disk"})), completion("ok")], task="Check the disk")
+        (run_dir,) = (tmp_path / name / "runs").iterdir()
+        shutil.copytree(run_dir, tmp_path / "all" / run_dir.name)
+        ids.append(run_dir.name)
+    capsys.readouterr()
+    runs_dir = str(tmp_path / "all")
+    assert cli.main(["compare", "--runs-dir", runs_dir, ids[0]]) == 2
+    assert "give --against" in capsys.readouterr().err
+    assert cli.main(["compare", "--runs-dir", runs_dir, ids[0], "--against", ids[1], "--labels", "flags-on", "flags-off"]) == 0
+    out = capsys.readouterr().out
+    assert f"  flags-on  {ids[0]}  answer" in out and f"  flags-off {ids[1]}  answer" in out
+    assert out.count("host_status:ok | answer") == 2 and " s\n" in out  # each run's time from its trace
+    header = [line for line in out.splitlines() if "flags-on" in line and "flags-off" in line]
+    assert header and "seconds" in out
+    assert cli.main(["compare", "--runs-dir", runs_dir, ids[0], "--against", ids[1]]) == 0
+    assert "  first    " in capsys.readouterr().out
