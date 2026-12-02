@@ -50,7 +50,7 @@
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
-| 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）；以 LLM judge 為答案評分與四類歸因表未實作 |
+| 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 未開始 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
@@ -718,7 +718,7 @@ uv run rag questions check
 
 寫題目時，答案只寫 `doc_id` 與 `quote`，不手打位置。`resolve` 在文件的 canonical text 中找引文，填上 `start` 與 `end`；引文不存在或出現不只一次時印出錯誤，該段保持未解析，引文要加長到唯一為止。已有位置的段落不動。`resolve` 也把每題英文題的答案複製到它的翻譯題。
 
-`check` 離線驗證整份題庫與關鍵事實，有任何問題時結束碼為 1。題庫：ID 不重複、欄位齊全且值合法、文件存在於索引且屬於題目的語料、每段的 `quote` 等於 canonical text 的 `[start:end]`、同一題沒有重複的段落、`variant_of` 指向一題英文原題且兩題的語料、題型、`names_api` 與答案都相同。引文對不上時，訊息說明引文是否仍出現在該文件的其他位置（例如解析器改變使文字位移），可以據此重新定位。關鍵事實（`--facts`，預設是題庫旁的 `facts.jsonl`，不存在時印出一行說明、不檢查）：每題英文原題有 1 到 3 個事實、其他題目沒有、每個事實不是空的、每個 `support` 指向該題的一段答案且等級是 `direct`、`quote` 在那段答案的文字中。
+`check` 離線驗證整份題庫與關鍵事實，有任何問題時結束碼為 1。題庫：ID 不重複、欄位齊全且值合法、文件存在於索引且屬於題目的語料、每段的 `quote` 等於 canonical text 的 `[start:end]`、同一題沒有重複的段落、`variant_of` 指向一題英文原題且兩題的語料、題型、`names_api` 與答案都相同。引文對不上時，訊息說明引文是否仍出現在該文件的其他位置（例如解析器改變使文字位移），可以據此重新定位。關鍵事實（`--facts`，預設是題庫旁的 `facts.jsonl`，不存在時印出一行說明、不檢查）：每題英文原題有 1 到 3 個事實、其他題目沒有、每個事實不是空的、每個 `support` 指向該題的一段答案且等級是 `direct`、`quote` 在那段答案的文字中。judge 的標註集（`--labels`，預設是題庫旁的 `judge-labels.jsonl`）：每行欄位齊全、題目在題庫中、`fact_index` 指向該題（翻譯題是其原題）的事實且文字相同、語言與題庫相同、`answer_sha256` 是回答的 SHA-256、標註是三種之一、兩位標註者的標註與 `resolution` 一致（`agreed` 時兩者相同且等於標註），同一個 (題目, 事實) 不重複。
 
 兩個指令都讀 `.rag/<collection>/documents/`，`--collection`（預設 `rag-baseline`）、`--rag-dir`、`--bank` 可以覆寫。
 
@@ -1135,6 +1135,42 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 `eval-generation-report` 先印出策略、k、範圍與模板雜湊，再印出三張表：確定性檢查（每份語料的每種語言、語料內合計、每種語言跨語料，以及全部；每格是通過數／適用題數）；交給模型的 k 個段落是否含有 `direct` 答案（`hit`）與回答的情況：命中時放棄回答的題數與引用了答案段落的題數，沒命中時放棄回答的題數與沒有放棄、照常回答的題數，最後一欄是以全部段落計算的命中數；以及階段耗時表。有任何重排序的段落來自快取時，表下另印一行說明，因為那時的重排序耗時不是伺服器的延遲。
 
 `eval-answers` 列出某一格的題目，條件可以組合：`--corpus`、`--language`、`--hit yes|no`（以 `--gold`，預設 `direct`）、可重複的 `--check 名稱=true|false`。每題印出 ID、`trace_id`、命中情況、`finish_reason`、token 數、各項檢查、k 個段落（標出被引用的）、各階段耗時與完整的回答；`--trace` 另外從 `trace.jsonl` 印出這一題的 span 樹與每個 span 的耗時。
+
+#### 判斷答案是否正確（LLM judge）
+
+```bash
+uv run rag eval-judge <generation_run> --model Qwen/Qwen2.5-32B-Instruct-AWQ
+uv run rag eval-judge-report <judge_run> --labels questions/judge-labels.jsonl
+uv run rag eval-judge-report <judge_run> --against <另一次 judge_run>
+uv run rag eval-answers <generation_run> --judge <judge_run> --outcome wrong --hit yes
+```
+
+`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，回覆必須剛好是兩行：
+
+```
+VERDICT: STATED 或 NOT_STATED 或 CONTRADICTED
+REASON: 一句話
+```
+
+`STATED` 是回答表達了事實的內容（任何措辭或語言，可以更詳細，明確示範它的程式碼也算，但要明確說出，含糊的提及不算）；`CONTRADICTED` 是回答說了與事實不相容的內容，包括對事實所回答的那一點給了另一個答案（另一個函式或選項、相反的是非、另一個值或行為），回答同時說出事實又說了不相容的內容時也是 `CONTRADICTED`；其餘是 `NOT_STATED`。回覆嚴格解析：多一行、少一行、大小寫不同、加了 markdown、或因 `max_tokens` 被截斷，都記為 `malformed`，不猜測。
+
+每個回答的結果：
+
+| 結果 | 條件 |
+| --- | --- |
+| `correct` | 每個事實都是 `STATED`，沒有 `CONTRADICTED` |
+| `wrong` | 有事實是 `CONTRADICTED`（`contradicted`），或有事實不是 `STATED`（`incomplete`） |
+| `abstained` | 回答只有放棄回答的那一句；由程式判斷，不問 judge |
+| `unjudged` | 有事實的回覆是 `malformed` 或請求失敗 |
+| `no_answer` | 生成請求失敗 |
+
+回答了內容又接上放棄回答的句子時，以內容判斷，並標記 `abstention_appended`。run record 記錄 judge 的 server 與 manifest、生成執行的 run ID、事實檔的 SHA-256、prompt 全文與雜湊、請求參數，以及每個事實的判斷、理由、原始回覆、token 數與耗時。
+
+`eval-judge-report` 印出結果與檢索的交叉表：每份語料的每種語言、語料內合計與全部，欄位是命中且正確、命中但錯、未命中且錯、未命中但正確、命中而放棄、未命中而放棄、`unjudged`（含 `no_answer`），以及接上放棄句子的題數；「命中」是交給模型的 k 個段落含有 `direct` 答案（嚴格命中）。`--labels` 另外以標註集評分 judge：只計 judge 被問到的標註（只有放棄句子的回答由程式判斷，列為略過），印出一致率、Cohen's kappa、`malformed` 數、依標註類別與依語言的一致數、混淆表（列是標註、欄是 judge），以及依標註推得的回答結果與 judge 的結果相同的題數。標註的回答與 judge 判斷的回答 SHA-256 不同時拒絕計算。`--against` 比較同一批回答的另一次 judge 執行，印出相同的判斷數、相同的原始回覆數與相同的回答結果數。
+
+`eval-answers --judge <judge_run>` 在每題下印出 judge 的結果與每個事實的判斷及理由，`--outcome` 只列出某種結果，可與 `--hit`、`--corpus`、`--language` 組合，列出交叉表任一格的題目（judge 執行必須是同一次生成執行的）。
+
+標註集 `questions/judge-labels.jsonl`（納入版控）是評分 judge 的參考：從一次生成執行（`20261202T162432361Z-acede8`，關閉 prefix caching，可重現）分層抽出 60 個回答，含全部 18 題檢索未命中與全部放棄回答的題目，其餘依語料與語言抽樣（固定亂數種子），共 77 個 (回答, 事實)。每一對由兩位互不知道對方結果、也看不到任何 judge 判斷的標註者獨立標註（看到問題、事實、回答與事實的出處引文），兩位在 76 對一致（Cohen's kappa 0.964），不一致的 1 對由第三位判定。每行記錄題目、事實、回答全文與其 SHA-256、標註與理由、兩位標註者的標註，以及 `resolution`（`agreed` 或 `third_pass`）。
 
 #### 量測結果
 
