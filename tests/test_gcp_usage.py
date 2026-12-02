@@ -48,6 +48,20 @@ def test_disk_billing_ends_at_delete():
     )
 
 
+def test_stops_logged_by_failed_starts_add_no_machine_time():
+    # A start that fails for lack of capacity moves GCP's lastStopTimestamp,
+    # so the next start.sh or stop.sh logs a stop with no start before it.
+    failed = (
+        "2026-11-29T05:00:00+00:00\tstop\tvm\tus-central1-a\n"
+        "2026-11-29T05:10:00+00:00\tstop\tvm\tus-central1-a\n"
+    )
+
+    lines = gcp_usage.report(gcp_usage.parse(LOG + failed), NOW)
+
+    assert lines[3] == "machine: 2.500 h x US$0.853624312/h = US$2.13"
+    assert lines[4].startswith("disk:    100 GiB x 10.000 h")
+
+
 STUB_GCLOUD = """#!/usr/bin/env bash
 case "$*" in
   *"value(zone.basename())"*) echo us-central1-c ;;
