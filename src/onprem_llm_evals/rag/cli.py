@@ -59,7 +59,7 @@ TIMEOUT = httpx.Timeout(300.0, connect=10.0)
 LIMITS = httpx.Limits(keepalive_expiry=2.0)
 
 
-def _client(base_url: str, transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+def http_client(base_url: str, transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
     return httpx.AsyncClient(base_url=base_url, timeout=TIMEOUT, transport=transport, limits=LIMITS)
 
 
@@ -68,7 +68,7 @@ def _add_corpus_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corpora-dir", type=Path, default=DEFAULT_CORPORA_DIR)
 
 
-def _add_index_flags(parser: argparse.ArgumentParser, collection: str | None = DEFAULT_COLLECTION) -> None:
+def add_index_flags(parser: argparse.ArgumentParser, collection: str | None = DEFAULT_COLLECTION) -> None:
     parser.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
     parser.add_argument("--collection", default=collection)
     parser.add_argument("--qdrant-url", default=qdrant.DEFAULT_URL)
@@ -77,7 +77,7 @@ def _add_index_flags(parser: argparse.ArgumentParser, collection: str | None = D
     parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
 
 
-def _add_strategy_flags(parser: argparse.ArgumentParser, first: str, rerank_on: bool) -> None:
+def add_strategy_flags(parser: argparse.ArgumentParser, first: str, rerank_on: bool) -> None:
     parser.add_argument("--strategy", choices=FIRST_STAGES, default=first, help=f"first-stage retrieval; default {first}")
     parser.add_argument(
         "--rerank", action=argparse.BooleanOptionalAction, default=rerank_on,
@@ -95,7 +95,7 @@ def _add_strategy_flags(parser: argparse.ArgumentParser, first: str, rerank_on: 
     parser.add_argument("--no-rerank-cache", action="store_true", help="score every pair on the server")
 
 
-def _strategy(args: argparse.Namespace) -> Strategy:
+def strategy_from_args(args: argparse.Namespace) -> Strategy:
     return Strategy(
         first=args.strategy,
         reranker=rerank.Settings(args.reranker_model, args.rerank_top) if args.rerank else None,
@@ -128,7 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
         "index", help="build the collection from scratch: parse, chunk, embed, write"
     )
     _add_corpus_flags(index_parser)
-    _add_index_flags(index_parser, collection=None)
+    add_index_flags(index_parser, collection=None)
     index_parser.add_argument("--corpus", action="append", help="repeatable; default: all")
     index_parser.add_argument("--chunker", choices=CHUNKERS, default="fixed")
     index_parser.add_argument(
@@ -144,18 +144,18 @@ def build_parser() -> argparse.ArgumentParser:
     index_parser.add_argument("--embedding-concurrency", type=int, default=embed.DEFAULT_CONCURRENCY)
 
     ask_parser = commands.add_parser("ask", help="retrieve passages and answer with citations")
-    _add_index_flags(ask_parser, collection=PIPELINE_COLLECTION)
+    add_index_flags(ask_parser, collection=PIPELINE_COLLECTION)
     ask_parser.add_argument("question")
     ask_parser.add_argument("--corpus", help="retrieve from this corpus only")
     ask_parser.add_argument("-k", type=int, default=generation_eval.DEFAULT_K)
     _add_generation_flags(ask_parser)
-    _add_strategy_flags(ask_parser, PIPELINE_STRATEGY, rerank_on=True)
+    add_strategy_flags(ask_parser, PIPELINE_STRATEGY, rerank_on=True)
 
     verify_parser = commands.add_parser(
         "verify-search",
         help="compare Qdrant's exact top-k with a brute-force search over the stored vectors",
     )
-    _add_index_flags(verify_parser)
+    add_index_flags(verify_parser)
     verify_parser.add_argument("-k", type=int, default=10)
     verify_parser.add_argument(
         "--question", action="append",
@@ -186,10 +186,10 @@ def build_parser() -> argparse.ArgumentParser:
     eval_parser = commands.add_parser(
         "eval-retrieval", help="score retrieval against the question bank and write a run record"
     )
-    _add_index_flags(eval_parser)
+    add_index_flags(eval_parser)
     eval_parser.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
     eval_parser.add_argument("--depth", type=int, default=retrieval_eval.DEFAULT_DEPTH)
-    _add_strategy_flags(eval_parser, "dense", rerank_on=False)
+    add_strategy_flags(eval_parser, "dense", rerank_on=False)
     eval_parser.add_argument(
         "--gold", choices=list(retrieval_eval.GOLD), default=retrieval_eval.DEFAULT_GOLD,
         help="answer spans to score against: direct (the primary gold set) or all",
@@ -260,12 +260,12 @@ def build_parser() -> argparse.ArgumentParser:
     generation_parser = commands.add_parser(
         "eval-generation", help="answer every bank question with the pipeline and write one run record"
     )
-    _add_index_flags(generation_parser, collection=PIPELINE_COLLECTION)
+    add_index_flags(generation_parser, collection=PIPELINE_COLLECTION)
     generation_parser.add_argument("--bank", type=Path, default=questions.DEFAULT_BANK)
     generation_parser.add_argument("-k", type=int, default=generation_eval.DEFAULT_K, help="passages given to the model")
     generation_parser.add_argument("--scope", choices=list(retrieval_eval.SCOPES), default=generation_eval.DEFAULT_SCOPE)
     _add_generation_flags(generation_parser)
-    _add_strategy_flags(generation_parser, PIPELINE_STRATEGY, rerank_on=True)
+    add_strategy_flags(generation_parser, PIPELINE_STRATEGY, rerank_on=True)
 
     generation_report_parser = commands.add_parser(
         "eval-generation-report", help="print a generation eval run's checks, hit table, and stage table"
@@ -371,7 +371,7 @@ def _questions(args: argparse.Namespace) -> int:
 
 
 async def _chunk_stats(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
-    async with _client(args.qdrant_url, transport) as qdrant_client:
+    async with http_client(args.qdrant_url, transport) as qdrant_client:
         stats = await chunk_stats.chunk_stats(args.rag_dir, args.collection, qdrant_client)
     for line in chunk_stats.report(stats):
         print(line)
@@ -383,8 +383,8 @@ async def _chunk_stats(args: argparse.Namespace, transport: httpx.AsyncBaseTrans
 
 async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
     async with (
-        _client(args.embedding_base_url, transport) as embed_client,
-        _client(args.qdrant_url, transport) as qdrant_client,
+        http_client(args.embedding_base_url, transport) as embed_client,
+        http_client(args.qdrant_url, transport) as qdrant_client,
     ):
         if args.command == "index":
             settings = IndexSettings(
@@ -399,8 +399,8 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
             await build(settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir)
             return 0
         if args.command in ("ask", "eval-retrieval", "eval-generation"):
-            strategy = _strategy(args)
-            async with _client(args.reranker_base_url, transport) as rerank_client:
+            strategy = strategy_from_args(args)
+            async with http_client(args.reranker_base_url, transport) as rerank_client:
                 reranking = (
                     rerank_client if strategy.reranker else None,
                     args.reranker_manifest,
@@ -414,7 +414,7 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                     return await retrieval_eval.evaluate(
                         settings, embed_client, qdrant_client, args.embedding_manifest, args.runs_dir, *reranking
                     )
-                async with _client(args.base_url, transport) as llm_client:
+                async with http_client(args.base_url, transport) as llm_client:
                     if args.command == "ask":
                         settings = AskSettings(
                             question=args.question, k=args.k, corpus=args.corpus, rag_dir=args.rag_dir,

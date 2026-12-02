@@ -37,15 +37,23 @@ class Message(TypedDict):
     content: str
 
 
+# An agent's history also holds assistant messages with `tool_calls` and
+# `tool` messages, in the OpenAI chat format.
+AnyMessage = Message | dict[str, Any]
+
+
 @dataclass(frozen=True)
 class ChatRequest:
     model: str
-    messages: list[Message]
+    messages: list[AnyMessage]
     max_tokens: int
     temperature: float
     stream: bool
     # Extra body fields such as `seed` or vLLM's `ignore_eos`, sent as given.
     options: dict[str, Any] = field(default_factory=dict)
+    # Tool definitions in the OpenAI `tools` format; sent, but kept out of
+    # `parameters()` like the messages, since a run records them on their own.
+    tools: list[dict[str, Any]] | None = None
 
     def parameters(self) -> dict[str, Any]:
         """The request body except the messages."""
@@ -61,7 +69,10 @@ class ChatRequest:
         return parameters
 
     def body(self) -> dict[str, Any]:
-        return {**self.parameters(), "messages": self.messages}
+        body = {**self.parameters(), "messages": self.messages}
+        if self.tools is not None:
+            body["tools"] = self.tools
+        return body
 
 
 @dataclass(frozen=True)
@@ -96,6 +107,8 @@ class CallResult:
     ended_ns: int
     text_chunk_ns: tuple[int, ...]
     connect_ns: int | None
+    # The assistant message's `tool_calls`, as the server returned them (non-streaming only).
+    tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 class EndpointError(Exception):
@@ -137,6 +150,7 @@ async def call(
         finish_reason = None
         usage = None
         error = None
+        tool_calls: list[dict[str, Any]] = []
         try:
             if request.stream:
                 async for chunk, arrived_ns in _stream(client, http_request, tracer, root):
@@ -149,7 +163,7 @@ async def call(
                     finish_reason = chunk.finish_reason or finish_reason
                     usage = chunk.usage or usage
             else:
-                text, finish_reason, usage = await _complete(
+                text, finish_reason, usage, tool_calls = await _complete(
                     client, http_request, tracer, root
                 )
                 content.append(text)
@@ -171,6 +185,7 @@ async def call(
             ended_ns=ended_ns,
             text_chunk_ns=tuple(text_chunk_ns),
             connect_ns=connect["end"] - connect["start"] if "end" in connect else None,
+            tool_calls=tuple(tool_calls) if error is None else (),
         )
         if error is None:
             root.attributes.update(_response_attributes(result))
@@ -179,7 +194,7 @@ async def call(
 
 async def _complete(
     client: httpx.AsyncClient, http_request: httpx.Request, tracer: Tracer, root: Span
-) -> tuple[str, str | None, Usage | None]:
+) -> tuple[str, str | None, Usage | None, list[dict[str, Any]]]:
     response = await _send(client, http_request, tracer, root)
     try:
         with tracer.span("http.response_body", root):
@@ -189,10 +204,13 @@ async def _complete(
     _raise_for_status(response)
     data = response.json()
     choice = data["choices"][0]
+    message = choice["message"]
     return (
-        choice["message"]["content"],
+        # A message that only calls tools may have null content.
+        message.get("content") or "",
         choice.get("finish_reason"),
         _parse_usage(data.get("usage")),
+        list(message.get("tool_calls") or []),
     )
 
 
