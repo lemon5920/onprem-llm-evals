@@ -84,3 +84,10 @@ def table_value(measured: dict[str, float], plus: Iterable[str], minus: Iterable
     if any(key not in measured for key in plus):
         return None
     return sum(measured[key] for key in plus) - sum(measured.get(key, 0.0) for key in minus)
+
+
+def rerank_pairs(spans: Sequence[dict[str, Any]], root: dict[str, Any]) -> dict[str, int]:
+    """Passage pairs the question's rerank needed, and how many the server scored
+    (the rest came from the score cache)."""
+    found = [s for s in _descendants(spans, root["span_id"]) if s["name"] == "rag.rerank"]
+    return {key: sum(int(s["attributes"].get(key) or 0) for s in found) for key in ("pairs", "scored")}

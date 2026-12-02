@@ -949,6 +949,9 @@ def test_cited_numbers_ignores_indexes_in_code_and_after_names():
     )
     assert prompt.cited_numbers(answer) == [2, 3]
     assert prompt.cited_numbers("state 會被保留[4]，也可以重置[1][5]。") == [4, 1, 5]
+    assert prompt.cited_numbers("The default is 5[1]. Kubernetes 1.27[2] adds it.") == [1, 2]
+    assert prompt.cited_numbers("設為 3[1]。") == [1]
+    assert prompt.cited_numbers("call fn()[0] or a[0][1] in prose") == []
 
 
 def eval_generation(workspace: Path, servers: Servers, *extra: str) -> tuple[int, dict, list[dict]]:
@@ -1054,3 +1057,80 @@ def test_eval_generation_takes_a_scope_and_any_strategy(workspace, capsys):
     assert not servers.reranked
     assert all(len(q["passages"]) == 5 for q in record["results"]["questions"])
     assert "rag.rerank" not in {span["name"] for span in spans}
+
+
+def test_a_retrieval_failure_is_one_questions_error_and_the_run_is_still_written(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+    handle = servers.handle
+    reranks = []
+
+    def fail_second_rerank(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8002 and request.url.path == "/v1/rerank":
+            reranks.append(request)
+            if len(reranks) == 2:
+                return httpx.Response(503, text="busy")
+        return handle(request)
+
+    servers.handle = fail_second_rerank
+    code, record, _ = eval_generation(workspace, servers, "--no-rerank-cache")
+
+    assert code == 1
+    by_id = {q["id"]: q for q in record["results"]["questions"]}
+    assert by_id["b1"]["error"].startswith("retrieval: RerankError")
+    assert by_id["b1"]["passages"] == [] and by_id["b1"]["answer"] == ""
+    assert by_id["a1"]["error"] is None and by_id["b1-zh"]["error"] is None
+    assert len(servers.chat_bodies) == 2
+    assert generation_eval.checks(by_id["b1"])["answered"] is False
+
+
+def test_the_rerank_cache_is_a_workload_setting_and_the_report_says_when_it_was_used(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+
+    _, scored, _ = eval_generation(workspace, servers, "--no-rerank-cache")
+    _, primed, _ = eval_generation(workspace, servers)
+    _, cached, _ = eval_generation(workspace, servers)
+    capsys.readouterr()
+
+    assert scored["workload"]["retrieval"]["rerank_cache"] == "off"
+    assert [path for path, _, _ in runs.differences(scored, cached)] == ["workload.retrieval.rerank_cache"]
+    assert all(q["rerank"]["pairs"] == q["rerank"]["scored"] > 0 for q in scored["results"]["questions"])
+    assert all(q["rerank"]["scored"] == 0 for q in cached["results"]["questions"])
+    assert primed["results"]["rerank_cache"]["misses"] > 0 and cached["results"]["rerank_cache"]["misses"] == 0
+
+    runs_flags = ["--runs-dir", str(workspace / "runs")]
+    assert cli.main(["eval-generation-report", scored["run_id"], *runs_flags]) == 0
+    assert "came from the cache" not in capsys.readouterr().out
+    assert cli.main(["eval-generation-report", cached["run_id"], *runs_flags]) == 0
+    assert "rerank pairs came from the cache" in capsys.readouterr().out
+
+    assert cli.main(["eval-answers", cached["run_id"], *runs_flags, "--hit", "no", "--gold", "all"]) == 0
+    missed = [q["id"] for q in cached["results"]["questions"] if not q["gold_in_passages"]["all"]]
+    assert f"{len(missed)} of 3 questions" in capsys.readouterr().out
+
+
+def test_questions_check_validates_the_facts_file_next_to_the_bank(workspace, capsys):
+    servers = Servers()
+    build_index(workspace, servers)
+    bank = resolved_bank(workspace)
+    capsys.readouterr()
+    rag = ["questions", "check", "--bank", str(bank), "--rag-dir", str(workspace / ".rag")]
+
+    assert cli.main(rag) == 0
+    assert "facts.jsonl: no key facts file; not checked" in capsys.readouterr().out
+
+    span = next(json.loads(line) for line in bank.read_text().splitlines())["answers"][0]
+    support = {key: span[key] for key in ("doc_id", "start", "end")} | {"quote": span["quote"][:10]}
+    facts = [{"id": "a1", "facts": [{"fact": "chunk splits an array.", "support": [support]}]}]
+    (workspace / "facts.jsonl").write_text("".join(json.dumps(line) + "\n" for line in facts))
+    assert cli.main(rag) == 1
+    out = capsys.readouterr().out
+    assert "b1: no facts" in out and "1 problem(s)" in out
+
+    facts.append({"id": "b1", "facts": ["a bare string"]})
+    (workspace / "facts.jsonl").write_text("".join(json.dumps(line) + "\n" for line in facts))
+    assert cli.main(rag) == 1
+    assert "b1 fact 1: must be an object" in capsys.readouterr().out

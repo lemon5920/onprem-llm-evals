@@ -295,13 +295,20 @@ def check_facts(facts: list[dict[str, Any]], entries: list[dict[str, Any]]) -> l
         spans = {(s.get("doc_id"), s.get("start"), s.get("end")): s for s in entry.get("answers") or []}
         for number, fact in enumerate(listed, start=1):
             where = f"{entry_id} fact {number}"
+            if not isinstance(fact, dict):
+                problems.append(f"{where}: must be an object with {list(FACT_KEYS)}")
+                continue
             if set(fact) != set(FACT_KEYS):
                 problems.append(f"{where}: keys are {sorted(fact)}, want {sorted(FACT_KEYS)}")
             if not isinstance(fact.get("fact"), str) or not fact.get("fact", "").strip():
                 problems.append(f"{where}: the fact is empty")
             if not fact.get("support"):
                 problems.append(f"{where}: no supporting span")
-            for support in fact.get("support") or []:
+            supports = fact.get("support") or []
+            if not isinstance(supports, list) or not all(isinstance(item, dict) for item in supports):
+                problems.append(f"{where}: support must be a list of objects with {list(SUPPORT_KEYS)}")
+                continue
+            for support in supports:
                 key = (support.get("doc_id"), support.get("start"), support.get("end"))
                 span = spans.get(key)
                 if set(support) != set(SUPPORT_KEYS):

@@ -17,7 +17,7 @@ the record, without a server or a model.
 import json
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,7 @@ import httpx
 from onprem_llm_evals.chat import ChatRequest, call, describe_server, request_result
 from onprem_llm_evals.host import memory_free_percent, swap_usage
 from onprem_llm_evals.load import percentile
-from onprem_llm_evals.rag import embed, language, prompt, rerank, score, stages
+from onprem_llm_evals.rag import embed, language, prompt, qdrant, rerank, score, stages
 from onprem_llm_evals.rag.ask import (
     DEFAULT_DEPTH,
     DEFAULT_STRATEGY,
@@ -39,9 +39,9 @@ from onprem_llm_evals.rag.ask import (
 )
 from onprem_llm_evals.rag.index import read_index
 from onprem_llm_evals.rag.retrieval_eval import GOLD, SCOPES, load_valid_bank, passages, table
-from onprem_llm_evals.rag.strategies import Strategy
+from onprem_llm_evals.rag.strategies import Retriever, Strategy
 from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, read_run, write_run
-from onprem_llm_evals.trace import Tracer
+from onprem_llm_evals.trace import Span, Tracer
 
 COMMAND = "rag eval-generation"
 DEFAULT_K = 5
@@ -101,7 +101,6 @@ async def evaluate(
     rerank_client: httpx.AsyncClient | None = None,
     reranker_manifest: Path = rerank.DEFAULT_MANIFEST,
     rerank_cache: Path | None = None,
-    on_question: Callable[[int, int], None] | None = None,
 ) -> int:
     if settings.scope not in SCOPES:
         raise ValueError(f"unknown scope {settings.scope!r}; known: {list(SCOPES)}")
@@ -124,50 +123,26 @@ async def evaluate(
         settings.strategy, index, settings.collection, qdrant_client, tracer,
         rerank_client, reranker_manifest, rerank_cache,
     )
+    request = ChatRequest(
+        model=settings.model, messages=[], max_tokens=settings.max_tokens,
+        temperature=settings.temperature, stream=True,
+    )
     results, roots = [], []
-    request = None
     for number, entry in enumerate(entries, start=1):
         attributes = {"id": entry["id"], "corpus": entry["corpus"], "language": entry["language"]}
         with tracer.span("rag.question", attributes=attributes) as root:
-            with tracer.span("rag.embed_query", root, {"model": embedding.model}) as embed_span:
-                query = await embed.embed(embed_client, embedding.model, embedding.query_prefix + entry["question"])
-                embed_span.attributes["tokens"] = query.tokens
-            rankings = await retriever.rank(
-                entry["question"], entry["corpus"], query.vector, settings.depth, [settings.scope], tracer, root
-            )
-            hits = rankings[settings.scope][: settings.k]
-            request = ChatRequest(
-                model=settings.model,
-                messages=prompt.messages(entry["question"], sources(hits)),
-                max_tokens=settings.max_tokens,
-                temperature=settings.temperature,
-                stream=True,
-            )
-            result = await call(llm_client, request, tracer, parent=root)
-        given = ranked_passages(hits)
-        outcome = request_result(result)
-        del outcome["trace_id"]
-        results.append({
-            **{key: entry[key] for key in ("id", "corpus", "language", "type", "names_api", "variant_of", "question")},
-            "answers": entry["answers"],
-            "trace_id": root.trace_id,
-            "query_tokens": query.tokens,
-            "passages": given,
-            "gold_in_passages": gold_in_passages(entry["answers"], given),
-            "answer": result.content,
-            "cited": prompt.cited_numbers(result.content) if result.error is None else [],
-            **outcome,
-        })
+            results.append(await _answer(entry, settings, request, embedding, retriever, root, tracer,
+                                         llm_client, embed_client))
         roots.append(root.span_id)
         if number % SAMPLE_EVERY == 0 or number == len(entries):
             samples.append({"question": number, **_host()})
             print(f"answered {number}/{len(entries)}", file=sys.stderr)
-        if on_question:
-            on_question(number, len(entries))
     trace = tracer.to_jsonl_records()
     by_span = {span["span_id"]: span for span in trace}
     for question, root_id in zip(results, roots):
         question["durations"] = stages.durations(trace, by_span[root_id])
+        if settings.strategy.reranker:
+            question["rerank"] = stages.rerank_pairs(trace, by_span[root_id])
 
     record = {
         "schema_version": SCHEMA_VERSION,
@@ -187,9 +162,10 @@ async def evaluate(
                 **retrieval_workload(settings.strategy, settings.depth, embedding),
                 "k": settings.k,
                 "scope": {"name": settings.scope, "definition": SCOPES[settings.scope]},
+                **({"rerank_cache": "on" if retriever.cache else "off"} if settings.strategy.reranker else {}),
             },
             "prompt": prompt.describe(),
-            "request": request.parameters() if request else None,
+            "request": request.parameters(),
             "concurrency": 1,
             "scoring": {"gold_in_passages": GOLD_IN_PASSAGES, "gold": GOLD, "checks": CHECKS,
                         "simplified_only_characters": len(language.SIMPLIFIED_ONLY)},
@@ -200,21 +176,75 @@ async def evaluate(
             **({"rerank_cache": retriever.cache.describe()} if retriever.cache else {}),
         },
     }
-    for line in report(record):
-        print(line)
     run_id, run_dir = new_run_dir(runs_dir, tracer)
     record = {"run_id": run_id, **record}
     write_run(run_dir, record, tracer)
+    for line in report(record):
+        print(line)
     print(f"run_id={run_id} dir={run_dir}")
     return 1 if any(q["error"] for q in results) else 0
 
 
+# A failure of the embedding server, Qdrant, or the reranker on one question
+# becomes that question's error, as a failed generation request already does,
+# so one transient error does not lose the rest of the run.
+RETRIEVAL_ERRORS = (embed.EmbeddingError, qdrant.QdrantError, rerank.RerankError, httpx.HTTPError, KeyError, ValueError)
+
+
+async def _answer(
+    entry: dict[str, Any],
+    settings: GenerationSettings,
+    request: ChatRequest,
+    embedding: embed.EmbeddingSettings,
+    retriever: Retriever,
+    root: Span,
+    tracer: Tracer,
+    llm_client: httpx.AsyncClient,
+    embed_client: httpx.AsyncClient,
+) -> dict[str, Any]:
+    """One question's record entry: retrieve, generate, and what came back."""
+    question = {
+        **{key: entry[key] for key in ("id", "corpus", "language", "type", "names_api", "variant_of", "question")},
+        "answers": entry["answers"],
+        "trace_id": root.trace_id,
+    }
+    try:
+        with tracer.span("rag.embed_query", root, {"model": embedding.model}) as embed_span:
+            query = await embed.embed(embed_client, embedding.model, embedding.query_prefix + entry["question"])
+            embed_span.attributes["tokens"] = query.tokens
+        rankings = await retriever.rank(
+            entry["question"], entry["corpus"], query.vector, settings.depth, [settings.scope], tracer, root
+        )
+    except RETRIEVAL_ERRORS as error:
+        failure = f"retrieval: {type(error).__name__}: {error}"
+        print(f"{entry['id']}: {failure}", file=sys.stderr)
+        return {**question, "query_tokens": None, "passages": [], "gold_in_passages": dict.fromkeys(GOLD, False),
+                "answer": "", "cited": [], "error": failure, "finish_reason": None,
+                "prompt_tokens": None, "completion_tokens": None, "chunks": None}
+    hits = rankings[settings.scope][: settings.k]
+    asked = replace(request, messages=prompt.messages(entry["question"], sources(hits)))
+    result = await call(llm_client, asked, tracer, parent=root)
+    given = ranked_passages(hits)
+    outcome = request_result(result)
+    del outcome["trace_id"]
+    return {
+        **question,
+        "query_tokens": query.tokens,
+        "passages": given,
+        "gold_in_passages": gold_in_passages(entry["answers"], given),
+        "answer": result.content,
+        "cited": prompt.cited_numbers(result.content) if result.error is None else [],
+        **outcome,
+    }
+
+
 def checks(question: dict[str, Any]) -> dict[str, bool | None]:
-    """The deterministic checks of one recorded answer; zh-TW-only checks are None on English."""
+    """The deterministic checks of one recorded answer. The zh-TW-only checks
+    are None on English questions and on empty answers, which have no language."""
     answer, k = question["answer"], len(question["passages"])
     cited = [n for n in question["cited"] if 1 <= n <= k]
     direct = [s for s in question["answers"] if s["grade"] == "direct"]
-    chinese = question["language"] == "zh-TW"
+    chinese = question["language"] == "zh-TW" and bool(answer.strip())
     return {
         "answered": question["error"] is None and bool(answer.strip()) and question["finish_reason"] != "length",
         "abstained": prompt.abstention(answer) is not None,
@@ -310,6 +340,13 @@ def report(record: dict[str, Any]) -> list[str]:
         "-- stage durations per question, from the trace; share is of the summed total",
         *table(stage_rows(results)),
     ]
+    reranked = [q["rerank"] for q in results if q.get("rerank")]
+    cached = sum(r["pairs"] - r["scored"] for r in reranked)
+    if cached:
+        lines.append(
+            f"note: {cached} of {sum(r['pairs'] for r in reranked)} rerank pairs came from the cache; "
+            "rerank time covers only the pairs scored on the server, so it is not the reranker's latency"
+        )
     return lines
 
 

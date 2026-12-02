@@ -290,6 +290,7 @@ async def ask(
                 "k": settings.k,
                 "corpus": settings.corpus,
                 **retrieval_workload(settings.strategy, settings.depth, embedding),
+                **({"rerank_cache": "on" if retriever.cache else "off"} if settings.strategy.reranker else {}),
             },
             "prompt": prompt.describe(),
             "request": request.parameters(),

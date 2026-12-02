@@ -59,10 +59,11 @@ Question: {question}"""
 TEMPLATE = "\n\n---\n\n".join((SYSTEM["en"], SYSTEM["zh-TW"], SOURCE, USER))
 TEMPLATE_SHA256 = hashlib.sha256(TEMPLATE.encode()).hexdigest()
 
-# A run of `[1]`, `[1][2]` or `[1, 2]` not attached to a preceding identifier,
-# so `items[0]` in prose is not a citation. ASCII only: Chinese answers put
-# citations right after a character, as in `保留[4]`.
-CITATIONS = re.compile(r"(?<![A-Za-z0-9_\])])((?:\[\d+(?:\s*[,，]\s*\d+)*\])+)")
+# A run of `[1]`, `[1][2]` or `[1, 2]` not attached to a preceding name or
+# bracket, so `items[0]`, `deep[0][1]` and `fn()[0]` in prose are not
+# citations. A digit may precede one: `the default is 5[1]` cites [1].
+# ASCII only: Chinese answers put citations right after a character, as in `保留[4]`.
+CITATIONS = re.compile(r"(?<![A-Za-z_\])])((?:\[\d+(?:\s*[,，]\s*\d+)*\])+)")
 CODE = re.compile(r"```.*?(?:```|\Z)|`[^`\n]*`", re.S)
 
 

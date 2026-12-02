@@ -50,6 +50,7 @@
 | 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
+| 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）；以 LLM judge 為答案評分與四類歸因表未實作 |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 未開始 |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
@@ -355,12 +356,14 @@ vLLM 的 API server 收到 SIGINT 後會一併結束 EngineCore 子程序；SGLa
 
 ### RAG 基線
 
-最簡單的 RAG pipeline，作為比較切塊方式與檢索策略的對照組。流程是：把四份公開文件解析成純文字，切成 chunk（基線是固定長度），用 `BAAI/bge-m3` 轉成向量寫入 Qdrant；提問時把問題轉成向量，以精確搜尋取 top-k，組成編號的 prompt 交給 LLM，回答以編號引用來源。每個階段都是可替換的模組，設定都寫進 run record。
+最簡單的 RAG pipeline，作為比較切塊方式與檢索策略的對照組。流程是：把四份公開文件解析成純文字，切成 chunk（基線是固定長度），用 `BAAI/bge-m3` 轉成向量寫入 Qdrant；提問時把問題轉成向量，以檢索策略取 top-k，組成編號的 prompt 交給 LLM，回答以編號引用來源。每個階段都是可替換的模組，設定都寫進 run record。
+
+預設 pipeline 是 ticket #7 量到最好的組合：`rag-paragraph` 索引（段落切塊），`hybrid`（dense 與 BM25 以 RRF 合併）加重排序，第一階段每個排名取 200 個段落，重排序前 50 名。`rag ask` 與 `rag eval-generation` 預設用它；`rag eval-retrieval` 保留原本的預設（`rag-baseline`、`dense`、深度 20），所以舊的檢索評測照樣可以重跑比較。
 
 ```
 rag fetch    語料 → .corpora/<語料>/（固定 commit）
 rag index    解析 → 切塊 → embedding（:8001）→ 寫入 Qdrant（:6333）
-rag ask      問題 → embedding → Qdrant 精確搜尋 top-k → prompt → LLM（:8000）→ 回答與引用
+rag ask      問題 → embedding → 檢索策略（預設 hybrid + 重排序，:8002）→ top-k → prompt → LLM（:8000）→ 回答與引用
 ```
 
 #### 啟動 embedding server 與 Qdrant
@@ -537,25 +540,29 @@ uv run rag ask "How do I split an array into groups of a given size?"
 uv run rag ask "如何限制容器可以使用的 CPU 與記憶體？" --corpus kubernetes -k 8
 ```
 
-`rag ask` 印出檢索到的段落（編號、分數、`doc_id [start:end]`、標題階層與全文），接著串流印出回答，最後列出每個編號是否被引用，以及三個階段的耗時。`--corpus` 只從一份語料檢索，不指定時從全部語料檢索；結果只列出 chunk 各自的語料，不跨語料平均。
+`rag ask` 印出檢索到的段落（編號、分數、`doc_id [start:end]`、標題階層與全文），接著串流印出回答，最後列出每個編號是否被引用，以及各階段的耗時。`--corpus` 只從一份語料檢索，不指定時從全部語料檢索；結果只列出 chunk 各自的語料，不跨語料平均。
 
 | 旗標 | 預設值 |
 | --- | --- |
+| `--collection` | `rag-paragraph` |
 | `--corpus` | 不限 |
 | `-k` | 5 |
+| `--strategy` | `hybrid` |
+| `--rerank`／`--no-rerank` | 重排序開啟 |
+| `--depth` | 200（第一階段每個排名取的段落數，`hybrid` 的兩個排名各取這麼多再合併） |
 | `--base-url` | `http://127.0.0.1:8000/v1` |
 | `--model` | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
 | `--server-manifest` | `.server/manifest.json` |
 
-其餘的 `--collection`、`--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
+檢索與 `rag eval-retrieval` 共用同一個 `Retriever`，策略旗標（`--rerank-top`、`--rrf-k`、`--bm25-k1`、`--bm25-b`、`--reranker-base-url`、`--reranker-model`、`--reranker-manifest`、`--rerank-cache`、`--no-rerank-cache`）的意思見「檢索策略」。重排序開啟時需要重排序伺服器（port 8002）；`--strategy dense --no-rerank` 是原本的行為（Qdrant 精確搜尋）。其餘的 `--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
 
-搜尋是精確搜尋（`"params": {"exact": true}`），以 cosine 相似度掃過全部向量，不經過 HNSW 索引。問題原樣送去 embedding：bge-m3 的模型卡說明 dense 檢索的問題與段落都不需要加指令前綴。
+Dense 的搜尋是精確搜尋（`"params": {"exact": true}`），以 cosine 相似度掃過全部向量，不經過 HNSW 索引。問題原樣送去 embedding：bge-m3 的模型卡說明 dense 檢索的問題與段落都不需要加指令前綴。
 
-Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板。System message 要求只根據編號的來源回答、在每個論點後以 `[1]`、`[2][3]` 引用、來源沒有答案時直說、以問題的語言回答。User message 依序列出 `[n] <語料>: <路徑> > <標題階層>` 與段落文字，最後是問題。回答中的 `[n]`、`[n][m]`、`[n, m]` 都算引用，但程式碼區塊、行內程式碼與緊接在英數字後的方括號（例如 `deep[0]`）不算；引用了不存在的編號時另外列出。
+Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板，system message 依問題的語言二選一：問題含任何中日韓文字時用繁體中文寫的那一則，否則用英文那一則。兩則都要求只根據編號的來源回答、在每個論點後以 `[1]`、`[2][3]` 引用；英文那一則要求以英文回答，中文那一則要求以台灣使用的繁體中文回答、不要用簡體中文。來源沒有答案時，兩則都要求只回一句固定的話，英文是 `The sources do not contain the answer.`，中文是 `資料來源中沒有答案。`，程式以完全相同的字串判斷模型是否放棄回答。只用一則英文 system message、在其中寫出中文規則時，Qwen2.5-7B 連英文問題也以中文回答，所以分成兩則。User message 依序列出 `[n] <語料>: <路徑> > <標題階層>` 與段落文字，最後是問題。回答中的 `[n]`、`[n][m]`、`[n, m]` 都算引用，但程式碼區塊、行內程式碼，以及緊接在英文字母、底線、`]` 或 `)` 之後的方括號（例如 `deep[0]`、`a[0][1]`、`fn()[0]`）不算；緊接在數字之後的算（`預設是 5[1]`）。引用了不存在的編號時另外列出。兩則 system message、來源與 user message 的模板合起來計算 SHA-256，寫進 run record。
 
-開始前，`rag ask` 確認三件事，不符合時結束碼為 2：embedding server 提供的模型與建立索引時相同，兩邊 manifest 的模型 revision 相同，Qdrant 的 point 數等於 `index.json` 記錄的數目。
+開始前，`rag ask` 確認三件事，不符合時結束碼為 2：embedding server 提供的模型與建立索引時相同，兩邊 manifest 的模型 revision 相同，Qdrant 的 point 數等於 `index.json` 記錄的數目。使用 BM25 時另外確認從 Qdrant 讀回的 point 數相同；重排序時確認重排序伺服器提供該模型。
 
 #### 驗證搜尋
 
@@ -591,17 +598,19 @@ Trace 的根是 `rag.index`，每份語料一個 `rag.corpus`，底下是 `rag.p
 | --- | --- |
 | `environment.server` | LLM endpoint 的事實與 manifest，與 `chat` 相同 |
 | `environment.embedding_server`、`environment.vector_db` | 同上；`vector_db` 另有 collection 的 point 數 |
+| `environment.reranker_server` | 重排序時：重排序伺服器的事實與 manifest |
 | `workload.question` | 問題 |
 | `workload.index` | `index.json` 中會影響結果的部分：建立索引的 `index_run_id`、語料與 commit、解析器、切塊設定、embedding 設定、distance 與維度、文件數、chunk 數與 point 數（`counts`，不含建立索引的耗時），以及建立索引時的 embedding server manifest |
-| `workload.retrieval` | `k`、`corpus`、distance、搜尋參數（`exact: true`）、問題的前綴 |
-| `workload.prompt` | 模板全文與 SHA-256 |
+| `workload.retrieval` | `k`、`corpus`、`depth`、distance、搜尋參數（`exact: true`）、問題的前綴、策略與它全部的設定（`strategy`，與 `eval-retrieval` 相同）；重排序時另有 `rerank_cache`（`on` 或 `off`），因為快取命中會改變記錄的耗時 |
+| `workload.prompt` | 模板全文與 SHA-256、兩句放棄回答的句子（`abstention`）、選擇 system message 的規則 |
 | `workload.request` | LLM 請求的參數，與 `chat` 相同 |
-| `results.retrieved[]` | 每個來源的編號、point ID、分數、語料、`doc_id`、`start`、`end`、標題階層與 token 數 |
+| `results.retrieved[]` | 每個來源的名次（`rank`，即 prompt 中的編號）、point ID、分數、語料、`doc_id`、`start`、`end`、標題階層與 token 數；重排序時另有 `first_stage_rank` 與 `first_stage_score` |
 | `results.answer`、`results.cited`、`results.cited_unknown` | 回答、引用的編號、引用了但不存在的編號 |
-| `results.durations` | `embed_query_ms`、`retrieve_ms`、`generate_ms`、`total_ms` |
+| `results.durations` | 各階段的毫秒數，從 trace 讀出，定義見「生成評測」的階段耗時 |
 | `results.requests[]` | LLM 請求的結果，與 `chat` 相同 |
+| `results.rerank_cache` | 使用重排序快取時：路徑與命中、未命中的數目 |
 
-Trace 的根是 `rag.ask`，底下依序是 `rag.embed_query`（屬性有問題的 token 數）、`rag.retrieve`（`k`、`corpus`、`exact`、取回的數目）與 `chat.completions`（與 `chat` 的 span 樹相同）。
+Trace 的根是 `rag.ask`，底下依序是 `rag.embed_query`（屬性有問題的 token 數）、`rag.retrieve`（範圍、語料、深度、策略、取回的數目，其下依策略有 `rag.dense`、`rag.bm25` 與 `rag.fuse`）、重排序時的 `rag.rerank`，以及 `chat.completions`（與 `chat` 的 span 樹相同）。BM25 讀 point 的 `rag.read_points` 是另一棵樹。
 
 ### 檢索評測
 
@@ -678,6 +687,25 @@ rag eval-paired         逐題比較同一題庫的兩次執行，附符號檢�
 
 題型與 `names_api` 的欄位只計英文題；Lodash 的文件沒有表格，所以沒有 `table-row` 題。翻譯題與原題的答案相同，計入同一列會把那題算兩次，所以評測的主要數字只計英文原題（n 為 35、35、35、15，合計 120），翻譯題另以配對表與原題比較。
 
+#### 關鍵事實（參考答案）
+
+`questions/facts.jsonl`（納入版控）是生成評測的參考答案，每題英文原題一行：`id` 與 1 到 3 個 `facts`。每個事實是一句簡短的英文，陳述正確的回答必須說到的一件事，並記錄支持它的 `direct` 答案段落（`support`：`doc_id`、`start`、`end`，以及一段 `quote`，必須是那段答案文字中的一段）。繁體中文題使用它所翻譯的原題的事實，不另外翻譯。
+
+| 欄位 | 內容 |
+| --- | --- |
+| `id` | 英文原題的 ID |
+| `facts[].fact` | 一句英文：一個論點（不以「和」連接兩件事），只包含問題問到的內容（換個說法的正確簡答不會因為少了細節而不符），保留問題所問的 API、選項名稱與值 |
+| `facts[].support[]` | 支持這個事實的 `direct` 段落與其中的引文 |
+
+寫法：事實只根據 `direct` 段落寫，不憑記憶；段落沒寫的事即使正確也不列。2026-12-02 寫好 120 題、154 個事實之後，由另一批審閱者逐題檢查每個事實是否被引文支持、是否是正確回答必要的、是否只有一個論點、換個說法的正確回答是否仍然符合，以及是否漏了必要的事實。120 題中 111 題不變，9 題修改（最後 153 個事實）：4 題的事實綁定文件的用字或某一種寫法（例如 `_.extend` 是 `_.assignIn` 的別名、`<React.Fragment key>` 與 `import { Fragment }`），3 題含有問題沒問的細節或例子，1 題漏了同樣正確的另一種做法（`<fieldset disabled>` 與 `readOnly`），1 題以 `failureThreshold * periodSeconds` 的公式要求只有一段段落寫出的說法。
+
+| 語料 | 題數 | 事實數 | 1 個事實 | 2 個 | 3 個 |
+| --- | --- | --- | --- | --- | --- |
+| `lodash` | 35 | 40 | 30 | 5 | 0 |
+| `react` | 35 | 47 | 23 | 12 | 0 |
+| `react-hook-form` | 35 | 46 | 24 | 11 | 0 |
+| `kubernetes` | 15 | 20 | 11 | 3 | 1 |
+
 題庫引用四份語料的短句，來源與授權與語料相同：`lodash/lodash`（MIT）、`reactjs/react.dev`（CC BY 4.0）、`react-hook-form/documentation`（MIT）、`kubernetes/website`（CC BY 4.0），repo 與 commit 見 `corpora.toml`。
 
 #### 寫入與驗證題庫
@@ -689,7 +717,7 @@ uv run rag questions check
 
 寫題目時，答案只寫 `doc_id` 與 `quote`，不手打位置。`resolve` 在文件的 canonical text 中找引文，填上 `start` 與 `end`；引文不存在或出現不只一次時印出錯誤，該段保持未解析，引文要加長到唯一為止。已有位置的段落不動。`resolve` 也把每題英文題的答案複製到它的翻譯題。
 
-`check` 離線驗證整份題庫，有任何問題時結束碼為 1：ID 不重複、欄位齊全且值合法、文件存在於索引且屬於題目的語料、每段的 `quote` 等於 canonical text 的 `[start:end]`、同一題沒有重複的段落、`variant_of` 指向一題英文原題且兩題的語料、題型、`names_api` 與答案都相同。引文對不上時，訊息說明引文是否仍出現在該文件的其他位置（例如解析器改變使文字位移），可以據此重新定位。
+`check` 離線驗證整份題庫與關鍵事實，有任何問題時結束碼為 1。題庫：ID 不重複、欄位齊全且值合法、文件存在於索引且屬於題目的語料、每段的 `quote` 等於 canonical text 的 `[start:end]`、同一題沒有重複的段落、`variant_of` 指向一題英文原題且兩題的語料、題型、`names_api` 與答案都相同。引文對不上時，訊息說明引文是否仍出現在該文件的其他位置（例如解析器改變使文字位移），可以據此重新定位。關鍵事實（`--facts`，預設是題庫旁的 `facts.jsonl`，不存在時印出一行說明、不檢查）：每題英文原題有 1 到 3 個事實、其他題目沒有、每個事實不是空的、每個 `support` 指向該題的一段答案且等級是 `direct`、`quote` 在那段答案的文字中。
 
 兩個指令都讀 `.rag/<collection>/documents/`，`--collection`（預設 `rag-baseline`）、`--rag-dir`、`--bank` 可以覆寫。
 
@@ -797,7 +825,7 @@ uv run rag eval-paired <run_a> <run_b> -k 10 --budget 3000
 
 題目內容放在 `results`，不放在 `workload`，所以補上 `pooled` 段落前後的兩次執行，`runs diff` 只顯示題庫的 SHA-256 不同（題庫在 repo 中，所以 git commit 也不同）。
 
-Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 ID 與語料），底下是 `rag.embed_query` 與兩個 `rag.retrieve`（範圍、語料、深度、`exact`、取回的數目）。
+Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 ID 與語料），底下是 `rag.embed_query` 與兩個 `rag.retrieve`（範圍、語料、深度、策略、取回的數目）；`rag.retrieve` 底下依策略有 `rag.dense`（Qdrant 搜尋）、`rag.bm25` 與 `rag.fuse`（RRF 合併）。
 
 #### 2026-12-01 的基線結果
 
@@ -991,6 +1019,119 @@ Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 I
 
 這些 p 值沒有校正多重比較。完整的矩陣（每份語料、兩種範圍、兩種答案集合）記在 PR #22 的說明中；同一批執行可用 `uv run rag eval-compare` 與 `uv run rag eval-paired` 重算。
 
+### 生成評測
+
+以預設 pipeline 回答題庫的每一題，把之後評分（以關鍵事實與 LLM judge）所需的一切寫進 run record，並從 trace 分出每個階段的耗時。這是品質評測與耗時歸因，不是效能評測：一次只問一題，不量吞吐量。
+
+```
+rag eval-generation         每題：embedding → 檢索策略 → 一種範圍的 top-k → prompt → LLM（:8000）→ run record
+rag eval-generation-report  確定性檢查、檢索命中表與階段耗時表（離線）
+rag eval-answers            列出某一格的題目、回答、段落與 trace（離線）
+```
+
+#### 執行
+
+```bash
+uv run rag eval-generation --no-rerank-cache
+uv run rag eval-generation --scope all -k 8
+```
+
+需要 LLM server、embedding server、重排序伺服器（預設策略）與 Qdrant。開始前的檢查與 `eval-retrieval` 相同（題庫以 `check` 的規則驗證，embedding 模型、revision 與 point 數要與索引相符），另外檢查 LLM server 的 manifest。之後依題庫順序一次一題：問題原樣 embedding，以策略在一種範圍檢索，取前 k 個段落組成 prompt（system message 依問題的語言選擇，見「提問」），以串流送出生成請求。
+
+| 旗標 | 預設值 |
+| --- | --- |
+| `--collection` | `rag-paragraph` |
+| `--strategy`、`--rerank`／`--no-rerank` | `hybrid`，重排序開啟 |
+| `--depth` | 200 |
+| `-k` | 5，交給模型的段落數 |
+| `--scope` | `corpus`（只從題目的語料檢索）；`all` 不限語料 |
+| `--max-tokens` | 512 |
+| `--temperature` | 0.0 |
+| `--bank` | `questions/retrieval.jsonl` |
+
+其餘旗標與 `rag ask` 相同。`--no-rerank-cache` 讓每一對都送給重排序伺服器；量耗時的執行要用它，因為快取命中的時間不是重排序的時間。
+
+#### 紀錄
+
+`rag eval-generation` 的 `run.json`：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `environment` | `client`、`server`（LLM）、`embedding_server`、`vector_db`，重排序時另有 `reranker_server`，與 `rag ask` 相同 |
+| `workload.questions`、`workload.index` | 與 `eval-retrieval` 相同 |
+| `workload.retrieval` | `depth`、distance、搜尋參數、問題的前綴、策略與設定、`k`、範圍（`scope`：名稱與意思）；重排序時另有 `rerank_cache`（`on` 或 `off`）。檢索結果不受快取影響，但 `rerank_ms` 受影響，所以與 `eval-retrieval` 不同，這裡把它當成 workload 的設定，`runs diff` 會顯示 |
+| `workload.prompt` | 與 `rag ask` 相同 |
+| `workload.request` | 生成請求的參數（模型、`max_tokens`、`temperature`、串流） |
+| `workload.concurrency` | 1：一次一題 |
+| `workload.scoring` | 「段落含有答案」的定義、答案集合的定義、每項確定性檢查的定義、簡體字表的字數 |
+| `observations.memory` | 開始時、每 25 題與結束時的可用記憶體百分比與 swap 用量；是觀察值，`runs diff` 不比對 |
+| `results.questions[]` | 每題的 ID、語料、語言、題型、`names_api`、`variant_of`、問題與答案段落，以及下表的欄位 |
+| `results.rerank_cache` | 使用重排序快取時：路徑與命中、未命中的數目 |
+
+每題的欄位：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `trace_id` | 這一題的 trace：每題是一棵獨立的樹，根是 `rag.question` |
+| `query_tokens` | 問題的 token 數 |
+| `passages[]` | 交給模型的 k 個段落，依 prompt 中的編號（`rank`）：point ID、分數、`doc_id`、`start`、`end`、token 數，重排序時另有第一階段的名次與分數 |
+| `gold_in_passages` | 這 k 個段落是否含有答案段落，以嚴格命中的標準（`score.py`）判斷：`direct` 只看 `direct` 段落，`all` 看全部段落 |
+| `answer`、`cited` | 完整的回答、引用的編號（規則與 `rag ask` 相同） |
+| `finish_reason`、`prompt_tokens`、`completion_tokens`、`chunks`、`error` | 生成請求的結果 |
+| `durations` | 各階段的毫秒數，見下面的階段耗時 |
+| `rerank` | 重排序時：這一題要評分的段落數（`pairs`）與實際送給伺服器的數目（`scored`），其餘來自快取 |
+
+embedding、Qdrant 或重排序伺服器在某一題失敗時（HTTP 錯誤、逾時），那一題的 `error` 記為 `retrieval: <例外類型>: <訊息>`，`passages` 是空的，不送生成請求，其餘的題目照常執行，最後照樣寫出 run record，結束碼為 1；生成請求失敗時也一樣只記在那一題。
+
+段落的文字不寫進紀錄：以 `doc_id`、`start`、`end` 從 `.rag/rag-paragraph/documents/` 取得，與 `eval-misses` 相同；`workload.index.index_run_id` 指出是哪一個索引。
+
+#### 確定性檢查
+
+`eval-generation-report` 與 `eval-answers` 從紀錄計算以下檢查，不用任何模型：
+
+| 檢查 | 通過的條件 |
+| --- | --- |
+| `answered` | 請求成功、回答不是空的，且沒有因為 `max_tokens` 而停止（`finish_reason` 不是 `length`） |
+| `abstained` | 回答含有兩句放棄回答的句子之一 |
+| `citations_in_range` | 每個引用的編號都在 1 到 k 之間（沒有引用時算通過） |
+| `cites_direct_gold` | 被引用的段落（只算 1 到 k 的編號）以嚴格命中的標準含有一段 `direct` 答案 |
+| `chinese` | 只對繁體中文題：程式碼以外至少有一個中日韓文字，且中日韓文字數不少於拉丁字母組成的詞數（沒有反引號的 API 名稱算一個詞） |
+| `no_simplified` | 只對繁體中文題：程式碼以外沒有用到簡體字表中的字 |
+
+`chinese` 與 `no_simplified` 不計回答是空的題目（請求失敗），所以那兩欄的適用題數可能少於繁體中文題數。
+
+簡體字表在 `src/onprem_llm_evals/rag/language.py`，是手寫的 228 個常用簡體字與其繁體字（例如 这／這、组／組），只收台灣書寫時一律寫成繁體的字；台灣也會單獨使用的字（后、里、并、么、着、干、只、台）不收。表遠不完整，所以 `no_simplified` 不通過的題數是用了簡體字的回答數的下限，通過不代表回答一定是繁體字。表只看字形，不看用語：以繁體字寫的中國大陸用語（例如「組件」而不是「元件」）不會被抓到。
+
+#### 階段耗時
+
+每題的 trace 是一棵樹：`rag.question` 底下是 `rag.embed_query`、`rag.retrieve`（其下 `rag.dense`、`rag.bm25`、`rag.fuse`）、`rag.rerank` 與 `chat.completions`（其下 `http.response_headers` 與 `http.response_body`，後者每個 SSE 事件是一個 `chunk` event）。`durations` 從這棵樹讀出：
+
+| 欄位 | 定義 |
+| --- | --- |
+| `embed_ms` | `rag.embed_query` |
+| `retrieve_ms` | `rag.retrieve`，第一階段檢索的全部 |
+| `dense_ms`、`bm25_ms`、`fuse_ms` | Qdrant 搜尋、BM25 排名、RRF 合併；策略沒有的階段不記 |
+| `rerank_ms` | `rag.rerank`：送出重排序請求到收到分數；讀寫快取不在其中，所以全部命中快取時接近 0 |
+| `generate_ms` | `chat.completions`：送出生成請求到讀完回應 |
+| `prefill_ms` | 送出生成請求到第一個含文字的 chunk 到達（即 TTFT，含 prompt 的 prefill；請求新開連線時也含連線時間） |
+| `decode_ms` | 第一個到最後一個含文字的 chunk |
+| `total_ms` | `rag.question` |
+
+階段耗時表的每一列是一個階段，或一個階段扣掉其中已列出的部分：`retrieve, rest`（第一階段扣掉搜尋、BM25 與合併）、`generate, rest`（生成扣掉 prefill 與 decode，主要是最後一個 chunk 之後的 usage 與 `[DONE]`）、`other`（總時間扣掉 embedding、檢索、重排序與生成，即組 prompt 等）。所以每題各列相加等於總時間。每列印出題數、平均、中位數、p90（nearest-rank）與佔比；佔比是這一列在所有題目上的總和除以所有題目總時間的總和。
+
+#### 報告與列出題目
+
+```bash
+uv run rag eval-generation-report <run_id>
+uv run rag eval-answers <run_id> --language zh-TW --check no_simplified=false
+uv run rag eval-answers <run_id> --hit yes --check cites_direct_gold=false --corpus react
+uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
+```
+
+`eval-generation-report` 先印出策略、k、範圍與模板雜湊，再印出三張表：確定性檢查（每份語料的每種語言、語料內合計、每種語言跨語料，以及全部；每格是通過數／適用題數）；交給模型的 k 個段落是否含有 `direct` 答案（`hit`）與回答的情況：命中時放棄回答的題數與引用了答案段落的題數，沒命中時放棄回答的題數與沒有放棄、照常回答的題數，最後一欄是以全部段落計算的命中數；以及階段耗時表。有任何重排序的段落來自快取時，表下另印一行說明，因為那時的重排序耗時不是伺服器的延遲。
+
+`eval-answers` 列出某一格的題目，條件可以組合：`--corpus`、`--language`、`--hit yes|no`（以 `--gold`，預設 `direct`）、可重複的 `--check 名稱=true|false`。每題印出 ID、`trace_id`、命中情況、`finish_reason`、token 數、各項檢查、k 個段落（標出被引用的）、各階段耗時與完整的回答；`--trace` 另外從 `trace.jsonl` 印出這一題的 span 樹與每個 span 的耗時。
+
 ### GCP G2
 
 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
@@ -1138,5 +1279,7 @@ uv run pytest
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 
 RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。`tests/test_rag_bm25.py` 以三份文件的小語料檢查 tokenizer（camelCase、snake_case、中文兩字一組）與手算的 BM25 分數、同分時的順序與各範圍各自的統計量；`tests/test_rag_strategies.py` 檢查 reciprocal rank fusion 與重排序後的順序；`tests/test_rag_pipeline.py` 另以假的重排序伺服器跑過 `bm25`、`hybrid` 與 `hybrid+rerank`，檢查 BM25 的排名與直接計算的相同、`hybrid` 等於兩個排名的融合、重排序只重排前 N 名且每題只送一次請求、第二次執行全部從快取讀出、兩種策略的 `runs diff` 只有策略設定不同，以及執行中途題庫被改寫時 run record 仍記錄評分用的那份題庫。
+
+`tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
