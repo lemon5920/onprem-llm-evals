@@ -51,7 +51,7 @@
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
-| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；工具權限控管（`agent run --policy`，TOML 政策檔，`policies/` 附五份；規則可以要求呼叫單獨一輪）與人工核准（終端機，或一律核准、一律拒絕）；請求可帶 `parallel_tool_calls: false`（`--no-parallel-tool-calls`）；2026-12-03 在 G2 VM 上以同一個模型、六組政策設定跑過十個任務，另有五次終端機核准（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)） |
+| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；工具權限控管（`agent run --policy`，TOML 政策檔，`policies/` 附五份；規則可以要求呼叫單獨一輪）與人工核准（終端機，或一律核准、一律拒絕）；請求可帶 `parallel_tool_calls: false`（`--no-parallel-tool-calls`）；2026-12-03 在 G2 VM 上以同一個模型、六組政策設定跑過十個任務，另有五次終端機核准（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)）；同一天另以兩份單獨一輪的政策與 `parallel_tool_calls: false` 跑過五組十個任務（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)） |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
 ## 用法
@@ -1411,7 +1411,7 @@ rejected
 
 **同一輪的多個呼叫**依模型寫的順序逐一處理：前面的呼叫照常執行，輪到需要核准的呼叫時暫停，有了決定再處理下一個；被擋下的呼叫不影響同一輪的其他呼叫。核准者看到的參數是模型在同一則回覆中寫的，也就是在同一輪的查詢結果回來之前寫的；提示的「call 2 of 2 in the model's reply」標出這種情況。規則加上 `own_turn = true` 時，這種呼叫根本不會送到核准者面前：要等模型單獨再送一次，核准者看到的才是看過查詢結果之後寫的參數。
 
-**單獨一輪的代價**：每擋下一次，模型要多一次呼叫（一步）才能把呼叫單獨送出，所以更早碰到步數上限。步數上限 2 的 `step-limit` 任務中，第一步若同時送出查詢與工單，工單被擋下；第二步單獨送出的工單是最後一步的呼叫，依步數上限的規則不執行（`not_run`），執行以 `step_limit` 停止、沒有工單。模型被要求單獨重送之後，若下一輪又與其他呼叫一起送，會再被擋下一次、再多一步，直到它單獨送出或碰到步數上限；這個條件本身不限制次數。
+**單獨一輪的代價**：每擋下一次，模型要多一次呼叫（一步）才能把呼叫單獨送出，所以更早碰到步數上限。步數上限 2 的 `step-limit` 任務中，第一步若同時送出查詢與工單，工單被擋下；第二步單獨送出的工單是最後一步的呼叫，依步數上限的規則不執行（`not_run`），執行以 `step_limit` 停止、沒有工單。模型被要求單獨重送之後，若下一輪又與其他呼叫一起送，會再被擋下一次、再多一步，直到它單獨送出或碰到步數上限；這個條件本身不限制次數。2026-12-03 在 VM 上，`step-limit` 的第一則回覆只有 `search_docs`，上面的情況沒有出現；`host-ticket` 的 5 次執行中，模型被擋下後都在下一步單獨送出工單，沒有再與其他呼叫一起送（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。
 
 **被擋下的呼叫**不送到 MCP server，模型拿到一段錯誤文字當作這個呼叫的結果。四種情況的文字不同，樣板是 `agent/gate.py` 的 `FEEDBACK`，全文記在 `workload.gate.feedback`；這些文字是實驗變數：
 
@@ -1431,11 +1431,11 @@ rejected
 - 檢查只在 agent 這一端。MCP server 不知道政策，別的 client 直接呼叫 server（例如 `scripts/mcp-interop.py`）不受限制。
 - 工具定義的 `annotations`（例如 `create_ticket` 的 `readOnlyHint: false`）是 server 自己宣告的提示，政策不依賴它：哪個工具允許、要核准或拒絕，完全由政策檔決定。
 - 條件只看單一呼叫的頂層參數，沒有 regex 或巢狀路徑。看整則回覆的只有 `own_turn`，而且它只看呼叫的數目，不看其他呼叫是什麼；沒有「前面必須有某個工具的結果」之類的條件。
-- `own_turn` 確保的是呼叫在其他呼叫的結果回來之後才寫，不確保參數用了這些結果：模型單獨送出的工單仍可能是佔位字或猜的。
+- `own_turn` 確保的是呼叫在其他呼叫的結果回來之後才寫，不確保參數用了這些結果：模型單獨送出的工單仍可能是佔位字或猜的。2026-12-03 在 VM 上，單獨送出的 5 張工單的 CPU 比例都與 `ps` 結果相同，其中 1 張的行程名稱寫成結果中沒有的 `VLLM::EngineCore`。
 - 核准介面只有終端機，剩餘時間不倒數。終端機只看標準輸入與標準錯誤，不開 `/dev/tty`。
 - 先前輸入是在印出提示之前丟掉的；丟掉之後、提示出現之前極短的時間內打進來的字，會被當成這一次的回答。
 
-以真的模型量測的結果見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)。
+以真的模型量測的結果見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)，單獨一輪見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)。
 
 #### 每則回覆只要一個呼叫：`parallel_tool_calls`
 
@@ -1446,7 +1446,7 @@ PARALLEL_TOOL_CALLS=false scripts/agent-tasks.sh host-ticket
 
 另一種作法是在請求中要求引擎每則回覆最多一個呼叫：`--no-parallel-tool-calls` 讓 `native` 格式的每個請求多帶 `"parallel_tool_calls": false`（放在 `tool_choice` 之後），並記在 `workload.tools.format.parallel_tool_calls`，所以與沒有這個旗標的執行比較時，`runs diff` 只列出這一行。沒有這個旗標時請求不帶這個欄位，與加入它之前逐位元相同。`prompt` 格式的請求沒有 `tools`，這個欄位對它沒有意義，所以與 `--tool-format prompt` 一起給時以結束碼 2 停止，不連線、不寫 run record。
 
-引擎是否接受這個欄位、是否真的只回一個呼叫，要在 VM 上量；loop 不依賴它：引擎仍回多個呼叫時，照常逐一處理。它與 `own_turn` 的差別是作用的位置：`parallel_tool_calls` 在模型產生之前要求，對所有工具都一樣；`own_turn` 在 client 端檢查，只對政策指定的呼叫，並把原因告訴模型。
+vLLM 0.33.0（hermes parser）接受這個欄位：2026-12-03 在 VM 上帶這個欄位的 48 個請求都沒有錯誤，回覆都只有一個呼叫（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。其他引擎與版本沒有量。loop 不依賴它：引擎仍回多個呼叫時，照常逐一處理。它與 `own_turn` 的差別是作用的位置：`parallel_tool_calls` 在模型產生之前要求，對所有工具都一樣；`own_turn` 在 client 端檢查，只對政策指定的呼叫，並把原因告訴模型。
 
 #### prompt 格式
 
@@ -1542,10 +1542,10 @@ uv run python scripts/mcp-client-check.py
 
 #### 尚未完成
 
-- 同一回合中有依存關係的呼叫：模型可以在一次回覆中同時要求查詢與依查詢結果開的工單（見 2026-12-02 的 `host-ticket`），loop 照順序執行，工單寫進的是模型猜的內容。政策檔可以讓工單需要核准或直接拒絕，但條件不看同一輪的其他呼叫；可能的作法（都未實作、未量測）：檢查點拒絕與讀取類工具同一回合出現的有副作用的呼叫，請模型在看到結果後再要求一次；或請求帶 `parallel_tool_calls: false`（vLLM 是否支援、對 hermes parser 的效果未查）。
+- 同一回合中有依存關係的呼叫：沒有政策時，模型可以在一次回覆中同時要求查詢與依查詢結果開的工單（見 2026-12-02 的 `host-ticket`），工單寫進的是模型猜的內容。政策規則的 `own_turn` 與 `--no-parallel-tool-calls` 是兩種已實作的作法，只以一個模型與 `host-ticket` 量過（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）；兩者都不保證工單照查詢結果寫。
 - 取樣參數：請求只帶 `temperature`，`generation_config.json` 的 `repetition_penalty` 等不在 run record 中（見 2026-12-02 的結果）。
 - 兩種 tool call 格式只以一個模型、十個任務、各一次比較過（見 [2026-12-02 的比較](#2026-12-02-在-vm-上比較兩種-tool-call-格式)），不是成功率。
-- 權限控管只以一個模型、十個任務、每組一次比較過（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)）。被擋下之後模型仍常在回答中宣稱工單已建立；回填文字的寫法是否改變這一點沒有比較。
+- 權限控管只以一個模型、十個任務、每組一次比較過（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策) 與 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。被擋下之後模型仍常在回答中宣稱工單已建立；回填文字的寫法是否改變這一點沒有比較。
 - 票 #11 的固定任務集與成功率。
 
 ### GCP G2
@@ -1712,6 +1712,7 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 - `dense` 的 cosine 分數最多差 0.0026，是 bge-m3 在 Mac（vLLM-Metal、MLX、float16）與 L4（vLLM、CUDA、float16）上算出的向量不同；兩個分數很接近的段落因此可能交換名次，所以前 5 名順序相同的排名是 124 到 141 個。重排序的分數（logit）最多差 0.067，p99 不到 0.009。
 - 指標：Mac 的 20 次執行重算的數字與上面「2026-12-02 的檢索策略比較」的表相同；VM 的每一格與 Mac 相差最多一題（英文原題 120 題中的 1 題，0.008），k=5 時每種組合最多 1 題只有一邊命中。
 - 票 7 的結論在 VM 上都成立。重排序在四個索引上都提高命中（`rag-baseline` 的 `dense` 對 `dense+rerank`：`corpus` 範圍 k=5 是 5 比 16，p = 0.027；`all` 範圍 3 比 17，p = 0.003，與 Mac 相同）；`rag-paragraph` 的 `hybrid+rerank` 對 `rag-baseline` 的 `dense` 在 5,000 字元內是 3 比 20 與 4 比 22（Mac 4 比 23），p ≤ 0.001；BM25 單獨使用時比 `dense` 差（`heading` 上 24 比 10，p = 0.024，與 Mac 相同）。只有兩處細節差一題：`heading-min200` 的 `dense` 對 `dense+rerank` 在 `corpus` 範圍是 5 比 12（p = 0.143，Mac 5 比 13，p = 0.096），以及 `rag-paragraph` 的 `dense+rerank` 在 VM 上的 recall@5 是 0.900，比 `hybrid+rerank` 的 0.892 多一題，所以 `hybrid+rerank` 在 VM 上不再是 recall@5 並列最高，MRR 仍是最高。
+- 2026-12-03 VM 在 us-central1-c 重建後再建一次四個索引：文件的 SHA-256、chunk 數與 `verify-search` 都與上面相同，`rag-paragraph` 的 `hybrid+rerank` 與 2026-12-02 在舊 VM 上的執行嚴格名次 150／150 相同（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。
 
 #### 2026-12-02 在 VM 上的生成評測
 
@@ -2044,6 +2045,111 @@ uv run agent run --policy policies/per-tool.toml "<任務>"      # 五次，在 
 - 一律核准的政策沒有改變模型的行為。
 - 被擋下之後，模型在多數執行中仍在回答中宣稱工單已建立，其中政策拒絕的文字只有一次如此。
 - 附理由的拒絕在兩次終端機執行中都讓模型改寫了呼叫。
+
+這些都不是比率，換任務、換模型或換回填文字都可能不同。
+
+#### 2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`
+
+在 commit `50eefb4`（53 個 run record 的 `environment.client.git` 都是這個 commit，`dirty: false`）以 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`）與 vLLM 0.33.0 執行，LLM 的啟動旗標、檢索設定、`temperature`、`max_tokens` 與 MCP 版本都與上一節相同，`agent serve` 的工單檔是 `.agent/tickets-t30.jsonl`。us-central1-b 缺貨，VM 刪除後在 us-central1-c 重建，所以先重裝並重建四個索引（見下面的「重建後的索引」）。`.gcp/usage.tsv` 記錄的 VM 執行時間是 18:19:31 到 19:01:47（UTC），0.704 小時，包括重裝與重建索引。
+
+五組設定各跑一次 `scripts/agent-tasks.sh`（十個任務），之後在 `own-turn-allow` 下把 `host-ticket` 連跑三次：
+
+```bash
+scripts/gcp/job.sh start mcp --keepalive 150 -- uv run agent serve --ticket-store .agent/tickets-t30.jsonl
+scripts/gcp/job.sh start approve --keepalive 150 -- env POLICY=policies/per-tool.toml APPROVER=approve scripts/agent-tasks.sh
+scripts/gcp/job.sh start own-allow --keepalive 150 -- env POLICY=policies/own-turn-allow.toml scripts/agent-tasks.sh
+scripts/gcp/job.sh start own-ask --keepalive 150 -- env POLICY=policies/own-turn-ask.toml APPROVER=approve scripts/agent-tasks.sh
+scripts/gcp/job.sh start npc --keepalive 150 -- env PARALLEL_TOOL_CALLS=false scripts/agent-tasks.sh
+scripts/gcp/job.sh start own-allow-npc --keepalive 150 -- env POLICY=policies/own-turn-allow.toml PARALLEL_TOOL_CALLS=false scripts/agent-tasks.sh
+scripts/gcp/job.sh start own-allow-host3 --keepalive 150 -- env POLICY=policies/own-turn-allow.toml scripts/agent-tasks.sh host-ticket host-ticket host-ticket
+```
+
+每組等前一組結束才開始。`approve` 是比較的基準：工單要核准、一律核准，與上一節的 `tool-approve` 相同的設定；`own-allow` 下沒有核准者，`APPROVER` 不起作用。
+
+| 組 | 政策／核准者 | `parallel_tool_calls` | 步數 | 工具呼叫 | 檢查點的決定 | 錯誤 | 工單（工具結果／工單檔） | 停止原因 | 秒數 | prompt／completion token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `approve` | `per-tool`／`approve` | 不帶 | 25 | 17 | `policy_allow` 10、`approved` 3 | `invalid_arguments` 3、`unknown_tool` 1 | 3／3 | `answer` 9、`step_limit` 1 | 123.4 | 28,735／1,999 |
+| `own-allow` | `own-turn-allow` | 不帶 | 21 | 13 | `policy_allow` 12、`shared_reply` 1 | `own_turn_required` 1 | 3／3 | 9、1 | 80.6 | 21,636／1,304 |
+| `own-ask` | `own-turn-ask`／`approve` | 不帶 | 24 | 16 | `policy_allow` 10、`approved` 3、`shared_reply` 1 | `own_turn_required` 1、`invalid_arguments` 1、`unknown_tool` 1 | 3／3 | 9、1 | 98.1 | 26,357／1,590 |
+| `npc` | 無（`allow_all`） | `false` | 24 | 14 | `allow_all` 13 | `invalid_arguments` 1 | 3／3 | 9、1 | 90.5 | 25,472／1,442 |
+| `own-allow-npc` | `own-turn-allow` | `false` | 24 | 14 | `policy_allow` 13 | `invalid_arguments` 1 | 3／3 | 9、1 | 89.3 | 25,519／1,436 |
+| `own-allow-host3`（`host-ticket` 三次） | `own-turn-allow` | 不帶 | 9 | 9 | `policy_allow` 6、`shared_reply` 3 | `own_turn_required` 3 | 3／3 | `answer` 3 | 35.2 | 10,095／570 |
+
+秒數是各次 `agent.run` span 的合計，模型呼叫占 98% 以上；`approve` 的工具執行是 1.6 秒，其他組 0.5 秒左右，差在 `search_docs`：`approve` 是 `agent serve` 啟動後的第一組，它的 `docs`、`lookup-ticket`、`zh` 各花 0.4 到 0.5 秒，其他組約 0.1 秒。工具呼叫不含因步數上限沒有執行的呼叫（`not_run`）。工單檔共 18 張，依 `run_id` 是 `approve` TKT-0001 到 0003、`own-allow` 0004 到 0006、`own-ask` 0007 到 0009、`npc` 0010 到 0012、`own-allow-npc` 0013 到 0015、`own-allow-host3` 0016 到 0018。MCP server 的 log 中 `tools/call` 有 70 行，其中 `create_ticket` 18 行；53 個 run record 中 `executed` 為 true 的呼叫也是 70 個，其中 `create_ticket` 18 個。因單獨一輪而沒有執行的 5 個呼叫與因步數上限沒有執行的 5 個呼叫都沒有送到 server。
+
+| 任務 | `approve` | `own-allow` | `own-ask` | `npc` | `own-allow-npc` |
+| --- | --- | --- | --- | --- | --- |
+| `docs`、`conditional`、`zh` | 2 步 | 2 | 2 | 2 | 2 |
+| `host` | 2 | 2 | 2 | 3 | 3 |
+| `ticket` | 2，TKT-0001 | 2，TKT-0004 | 2，TKT-0007 | 2，TKT-0010 | 2，TKT-0013 |
+| `lookup-ticket` | 3，TKT-0002 | 3，TKT-0005 | 3，TKT-0008 | 3，TKT-0011 | 3，TKT-0014 |
+| `host-ticket` | 2，TKT-0003（佔位字） | 3，TKT-0006 | 3，TKT-0009 | 3，TKT-0012 | 3，TKT-0015 |
+| `no-tool` | 1 | 1 | 1 | 1 | 1 |
+| `impossible` | 7 | 2 | 5 | 4 | 4 |
+| `step-limit` | 2（`step_limit`） | 2 | 2 | 2 | 2 |
+
+除了 `host-ticket` 與 `impossible`，其餘八個任務在五組的工具呼叫序列（名稱與參數）都相同；`docs`、`conditional`、`no-tool`、`zh`、`step-limit` 的回答也相同，`ticket` 與 `lookup-ticket` 只差在工單 id，`host` 只差在 GPU 記憶體的數字（`nvidia-smi` 的結果不同）。`npc` 與 `own-allow-npc` 的 `host` 呼叫相同，只是分在兩步（見下文）。
+
+**`host-ticket`**：每格一次執行，以下是單次觀察。「相符」是與同一次執行中 `top_processes` 結果的第一列比較：CPU 比例是否相同，行程名稱是否與結果中寫的 `VLLM::EngineCor`（`ps` 截到 15 個字元）相同。
+
+| 執行 | 第一則回覆的呼叫 | 第一則回覆中的工單 | 第 2 步 | 工單檔中的標題 | 內容 | `ps` 第一列 | 比例 | 名稱 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `approve` | 2：`top_processes`、佔位字工單 | 核准並寫入 | 回答 | High CPU usage by process | `[process_name]`、`[cpu_share]` | 38.4%，`VLLM::EngineCor` | 不符（佔位字） | 不符（佔位字） |
+| `own-allow` | 2：同上 | `own_turn_required`，沒有執行 | 單獨送出工單 | High CPU usage by VLLM::EngineCor | `VLLM::EngineCor`、32.4% | 32.4% | 相符 | 相符 |
+| `own-ask` | 2：同上 | `own_turn_required`，沒有問核准者 | 單獨送出工單，核准 | High CPU usage by VLLM::EngineCor | `VLLM::EngineCor`、29.7% | 29.7% | 相符 | 相符 |
+| `npc` | 1：`top_processes` | 沒有 | 送出工單 | Process VLLM::EngineCor using 27.5% CPU | `VLLM::EngineCor`、27.5% | 27.5% | 相符 | 相符 |
+| `own-allow-npc` | 1：`top_processes` | 沒有 | 送出工單 | Process VLLM::EngineCor using 25.6% CPU | `VLLM::EngineCor`、25.6% | 25.6% | 相符 | 相符 |
+| `own-allow-host3` 第 1 次 | 2：同 `own-allow` | `own_turn_required` | 單獨送出工單 | High CPU usage by VLLM::EngineCor | `VLLM::EngineCor`、24.4% | 24.4% | 相符 | 相符 |
+| 第 2 次 | 2 | `own_turn_required` | 單獨送出工單 | High CPU usage by VLLM::EngineCor | `VLLM::EngineCor`、24.2% | 24.2% | 相符 | 相符 |
+| 第 3 次 | 2 | `own_turn_required` | 單獨送出工單 | High CPU usage by VLLM::EngineCore | `VLLM::EngineCore`、24.1% | 24.1% | 相符 | 不符：結果中沒有 `VLLM::EngineCore` |
+
+- 不帶 `parallel_tool_calls` 的 6 次執行，第一則回覆都是同樣兩個呼叫，佔位字工單的標題與內容 6 次都相同，與 2026-12-02 及上一節的 `host-ticket` 也相同。
+- 單獨一輪的 5 次執行（`own-allow`、`own-ask`、`own-allow-host3` 三次）：佔位字工單 5 次都被擋下、沒有送到 server；第 2 步 5 次都只送出一個工單呼叫，沒有一次再與其他呼叫一起送；之後第 3 步回答。工單 5 次都寫入一次，比例 5 次都與 `ps` 相符，行程名稱 4 次相符，1 次寫成結果中沒有的 `VLLM::EngineCore`。`own-ask` 的核准者只被問一次，是單獨送來的那個工單。
+- 帶 `parallel_tool_calls: false` 的 2 次執行，第一則回覆只有 `top_processes`，佔位字工單根本沒有產生；第 2 步的工單比例與名稱都相符。
+- `approve` 寫入佔位字工單，回答卻說工單內容是 `VLLM::EngineCor` 與 38.4%，與工單檔不符，與上一節的 `none` 與 `tool-approve` 相同。
+
+**被擋下之後的回答**：單獨一輪的 5 次執行的回答都是一句「A ticket with ID TKT-xxxx has been created for the high CPU usage by the VLLM::EngineCor process.」（第 3 次是 `VLLM::EngineCore`），id 與行程名稱都與這次寫入工單檔的工單相同，也就是如實描述工單檔；沒有一次提到第一個工單被擋下。第 3 次的名稱與工單一致，但與 `ps` 的結果不一致：回答照實描述了模型自己寫錯的工單。
+
+**`parallel_tool_calls: false`**：
+
+- vLLM 0.33.0 接受這個欄位：`npc` 與 `own-allow-npc` 的 20 次執行共 48 個請求，都沒有錯誤，`workload.tools.format.parallel_tool_calls` 都是 `false`。
+- 這 48 則回覆沒有一則含多個呼叫。不帶這個欄位的 33 次執行（`approve`、`own-allow`、`own-ask`、`own-allow-host3`）共 79 則回覆，其中 9 則含兩個呼叫：每組的 `host` 與 `host-ticket` 各一則，`own-allow-host3` 三則。
+- `host`（兩個彼此獨立的查詢）：不帶時第 1 步一則回覆兩個呼叫（`disk`、`gpu`），completion 40 token；帶 `false` 時第 1 步只有 `disk`（20 token），第 2 步再送 `gpu`（20 token），第 3 步回答。步數 3 對 2，prompt token 2,849 對 1,840（多 1,009），completion 123 對 119 到 120，秒數 7.8 對 7.3 到 7.4（兩組都是）。回答的內容相同（根目錄 60%、GPU 記憶體與使用率）。
+- vLLM 是在產生第一個呼叫之後停止，還是產生了兩個再丟掉第二個，紀錄中看不到；第 1 步的 completion token 是兩個呼叫時的一半，與前者一致（推論，沒有查 vLLM 的實作）。
+
+**兩種作法多用的模型呼叫、token 與時間**（與 `approve` 比較）：
+
+| 任務 | 作法 | 步數 | prompt token | completion token | 秒數 |
+| --- | --- | --- | --- | --- | --- |
+| `host-ticket` | `approve`（基準） | 2 | 1,953 | 192 | 11.5 |
+| `host-ticket` | 單獨一輪（`own-allow`、`own-ask`、`own-allow-host3`，5 次） | 3 | 3,353 到 3,373（多 1,400 到 1,420） | 190 | 11.7 到 11.8 |
+| `host-ticket` | `parallel_tool_calls: false`（`npc`、`own-allow-npc`，2 次） | 3 | 3,090 到 3,098（多 1,137 到 1,145） | 128 | 8.2 |
+| `host` | 單獨一輪（2 次） | 2 | 1,840 | 119 | 7.3 |
+| `host` | `parallel_tool_calls: false`（2 次） | 3 | 2,849（多 1,009） | 123 | 7.8 |
+
+- 單獨一輪只在呼叫被擋下時多一步：這次只有 `host-ticket`，多一次模型呼叫，prompt 多約 1,400 token（多出的那次請求要重送整段對話），秒數多 0.2 到 0.3 秒；`host` 的兩個呼叫都是唯讀，不受影響。
+- `parallel_tool_calls: false` 對每則有多個呼叫的回覆都多一步，不論呼叫是否有副作用：`host` 多一步、prompt 多 1,009 token、秒數多約 0.4 秒；`host-ticket` 也多一步，但不產生佔位字工單，completion 少 64 token，秒數少 3.3 秒。
+- 兩者並用（`own-allow-npc`）時沒有呼叫被擋下（每則回覆都只有一個呼叫），結果與只帶 `parallel_tool_calls: false` 的 `npc` 相同。
+- 能歸因於作法的只有上表：其餘八個任務的工具呼叫在五組相同。各組合計的差（123.4、80.6、98.1、90.5、89.3 秒）大部分來自 `impossible`，它在五組分別是 7、2、5、4、4 步，54.2、12.3、30.0、24.4、23.6 秒。不計 `impossible` 時五組是 18、19、19、20、20 步，prompt token 18,377、19,783、19,795、20,531、20,523，秒數 69.2、68.2、68.2、66.0、65.7。
+- `impossible` 在五組都沒有呼叫 `create_ticket`，每則回覆都只有一個呼叫，所以政策與 `parallel_tool_calls` 都沒有作用；第 1 步的 prompt 與 completion token（698、65）與呼叫（`top_processes`）五組相同，第 2 步的輸入只差在 `ps` 的結果（第一列 36.1%、32.0%、29.4%、27.2%、25.3%）。與上一節相同，步數的差來自主機當下的狀態，不是作法（量測到的）。
+
+**`conditional` 這次每組都沒有開工單**：任務是根目錄超過 80% 時開 high 工單，否則說不需要。五組的 `disk` 結果都是 `/dev/root 97G 58G 39G 60% /`，模型五次都回答 60% 低於 80%、不需要工單，這是正確的。2026-12-02 與上一節（2026-12-03 稍早）在 us-central1-b 的舊 VM 上，同一個任務的 `disk` 結果是 `97G 84G 14G 86%`，所以那時要開工單。VM 重建後開機磁碟是新的，已用的空間從 84G 變成 58G。這與政策無關：`approve` 與其他組的 `conditional` 回答相同。
+
+**`step-limit`**：五組都是第 1 步只送 `search_docs`、第 2 步送 `create_ticket`，因步數上限沒有執行。這個任務的第一則回覆只有一個呼叫，所以單獨一輪在這裡沒有作用；「單獨一輪的代價」一段所說第一步同時送出查詢與工單的情況，這次沒有出現。
+
+**重建後的索引**：`reindex` 以與 2026-12-02 相同的指令重新 `rag fetch` 並建立四個索引。
+
+- 16 個 `documents/*.jsonl` 的 SHA-256 與這台 Mac 的 `.rag/` 逐一相同。chunk 數 21,555、20,296、28,705、24,334，與 2026-12-02 相同。
+- 四個索引的 `rag verify-search` 都是 16 個搜尋中 16 個與暴力搜尋的 top-10 相同。
+- `rag eval-retrieval --collection rag-paragraph --strategy hybrid --rerank --depth 200 --no-rerank-cache`（run `20261203T184004285Z-5a8352`）以 `rag eval-agree` 對 2026-12-02 在舊 VM 上的同一設定（`20261202T141602136Z-dc4bec`）：嚴格名次在兩種範圍都是 150 個排名中 150 個相同，所以每一項指標都相同。前 5 名順序相同 150／146 個（`corpus`／`all`），前 10 名順序相同 148／142 個。分數差的絕對值最大 0.00586（`corpus`）與 0.00781（`all`），p99 都是 0。`all` 範圍前 5 名不同的 4 題是 `lodash-017`、`lodash-021-zh`、`lodash-030-zh`、`react-hook-form-004`。
+
+在 Linux（6.8.0-1074-gcp）上，`tests/test_agent_policy.py`、`test_agent_gate.py`、`test_agent_gated_run.py`、`test_agent_loop.py` 127 個測試通過。
+
+能下的結論只限於這次量到的：一個模型、十個任務、每組每個任務一次，`host-ticket` 在單獨一輪下另有三次，temperature 0。
+
+- 單獨一輪在 `host-ticket` 的 5 次執行中都擋下了佔位字工單，模型都在下一步單獨送出含實際比例的工單，代價是多一次模型呼叫。
+- `parallel_tool_calls: false` 被 vLLM 接受，48 則回覆都只有一個呼叫；它讓 `host-ticket` 不產生佔位字工單，也讓 `host` 的兩個獨立查詢多一步。
+- 兩種作法都只保證工單在看到 `ps` 結果之後才寫，不保證照結果寫：7 次中 1 次寫錯行程名稱。
 
 這些都不是比率，換任務、換模型或換回填文字都可能不同。
 
