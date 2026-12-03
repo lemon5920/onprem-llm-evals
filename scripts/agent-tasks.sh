@@ -8,7 +8,9 @@
 # TOOL_FORMAT the tool-call format (`native`, the default, or `prompt`).
 # POLICY gives `agent run --policy` a policy file, APPROVER the approver
 # (`terminal`, `approve`, or `deny`), and APPROVAL_TIMEOUT the seconds to wait
-# for a person; unset, they are not passed (no policy: every call runs). A task
+# for a person; unset, they are not passed (no policy: every call runs).
+# PARALLEL_TOOL_CALLS=false passes `--no-parallel-tool-calls` (native format
+# only); unset or empty, the requests carry no parallel_tool_calls field. A task
 # that stops at its step limit exits 1; the script goes on to the next task
 # and exits 1 at the end if any task did not exit 0.
 set -uo pipefail
@@ -18,6 +20,7 @@ TOOL_FORMAT="${TOOL_FORMAT:-native}"
 POLICY="${POLICY:-}"
 APPROVER="${APPROVER:-}"
 APPROVAL_TIMEOUT="${APPROVAL_TIMEOUT:-}"
+PARALLEL_TOOL_CALLS="${PARALLEL_TOOL_CALLS:-}"
 ORDER=(docs host conditional ticket lookup-ticket host-ticket no-tool zh impossible step-limit)
 
 LOOKUP_TICKET="Look up in the Kubernetes documentation how long Kubernetes waits before restarting a container that keeps crashing, then open a ticket with severity medium titled 'Review restart backoff' that summarizes what you found and names the source."
@@ -41,6 +44,11 @@ task() {
   esac
 }
 
+if [[ -n "$PARALLEL_TOOL_CALLS" && "$PARALLEL_TOOL_CALLS" != false ]]; then
+  echo "error: PARALLEL_TOOL_CALLS is false or unset, not $PARALLEL_TOOL_CALLS" >&2
+  exit 2
+fi
+
 if [[ $# -gt 0 ]]; then tasks=("$@"); else tasks=("${ORDER[@]}"); fi
 for name in "${tasks[@]}"; do
   if ! task "$name"; then
@@ -57,6 +65,7 @@ for name in "${tasks[@]}"; do
   [[ -z "$POLICY" ]] || args+=(--policy "$POLICY")
   [[ -z "$APPROVER" ]] || args+=(--approver "$APPROVER")
   [[ -z "$APPROVAL_TIMEOUT" ]] || args+=(--approval-timeout "$APPROVAL_TIMEOUT")
+  [[ -z "$PARALLEL_TOOL_CALLS" ]] || args+=(--no-parallel-tool-calls)
   echo "=== task $name"
   uv run agent run "${args[@]}" "$TEXT"
   code=$?

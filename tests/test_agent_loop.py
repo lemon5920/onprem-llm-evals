@@ -295,3 +295,47 @@ def test_printed_steps_and_the_answer_cannot_control_the_terminal(tmp_path, caps
     assert '-> host_status {"check": "disk", "note": "\\u009b8m\\u202e"}' in out
     assert "-> no_such\\u009b2J {}" in out
     assert "Done.\\u001b[2J\nSecond line\\u2028." in out
+
+
+def two_reads():
+    return [
+        completion(None, [tool_call("host_status", {"check": "disk"}, "a"), tool_call("host_status", {"check": "memory"}, "b")]),
+        completion("Fine."),
+    ]
+
+
+def test_by_default_the_request_carries_no_parallel_tool_calls_field(tmp_path):
+    _, record, _, chat, _ = agent_run(tmp_path, two_reads())
+    for sent in chat.requests:
+        # The same fields as before the option existed.
+        assert sorted(sent) == ["max_tokens", "messages", "model", "stream", "temperature", "tool_choice", "tools"]
+    assert "parallel_tool_calls" not in record["workload"]["tools"]["format"]
+
+
+def test_no_parallel_tool_calls_is_sent_with_every_request_and_recorded_with_the_format(tmp_path, capsys):
+    _, default, _, _, _ = agent_run(tmp_path / "a", two_reads())
+    code, record, _, chat, routes = agent_run(tmp_path / "b", two_reads(), "--no-parallel-tool-calls")
+    assert code == 0 and len(chat.requests) == 2
+    for sent in chat.requests:
+        assert sent["parallel_tool_calls"] is False and sent["tool_choice"] == "auto"
+        assert sorted(sent) == ["max_tokens", "messages", "model", "parallel_tool_calls", "stream", "temperature",
+                                "tool_choice", "tools"]
+    assert 'requests carry "parallel_tool_calls": false' in capsys.readouterr().out
+    assert record["workload"]["tools"]["format"]["parallel_tool_calls"] is False
+    assert record["workload"]["request"] == default["workload"]["request"]
+    # An engine that still answers with two calls: both run, as without the option.
+    assert [m["params"]["arguments"]["check"] for m in routes.mcp_messages if m.get("method") == "tools/call"] == ["disk", "memory"]
+    assert record["results"]["tool_calls"] == 2
+    for r in (default, record):
+        r["environment"]["mcp_server"]["meta"]["onprem-llm-evals/settings"]["create_ticket"]["path"] = "tickets.jsonl"
+    assert [path for path, _, _ in runs.differences(default, record)] == ["workload.tools.format.parallel_tool_calls"]
+
+
+def test_no_parallel_tool_calls_with_the_prompt_format_is_refused_before_anything_starts(tmp_path, capsys):
+    chat = FakeChat([])
+    routes = Routes(chat, dispatcher(tmp_path))
+    code = cli.main(["run", "t", "--mcp-url", MCP_URL, "--base-url", LLM_URL, "--runs-dir", str(tmp_path / "runs"),
+                     "--server-manifest", str(tmp_path / "none.json"), "--tool-format", "prompt", "--no-parallel-tool-calls"],
+                    transport=routes)
+    assert code == 2 and "--no-parallel-tool-calls needs --tool-format native" in capsys.readouterr().err
+    assert chat.requests == [] and routes.mcp_messages == [] and not (tmp_path / "runs").exists()

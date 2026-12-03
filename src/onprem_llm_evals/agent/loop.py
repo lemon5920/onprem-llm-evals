@@ -81,13 +81,27 @@ class ToolCallFormat(Protocol):
 
 
 class NativeFormat:
-    """The engine's own tool calling: `tools` in the request, `tool_calls` in the response."""
+    """The engine's own tool calling: `tools` in the request, `tool_calls` in the response.
+
+    With `parallel_tool_calls=False` the request also carries
+    `"parallel_tool_calls": false`, asking the engine for at most one call per
+    reply; without it the field is not sent. Whether the engine honors it is
+    the engine's; the loop handles any number of calls either way.
+    """
+
+    def __init__(self, parallel_tool_calls: bool | None = None) -> None:
+        if parallel_tool_calls not in (None, False):
+            raise ValueError("parallel_tool_calls is either left out (None) or false")
+        self.parallel_tool_calls = parallel_tool_calls
 
     def system_prompt(self, base: str, tools: list[dict[str, Any]]) -> str:
         return base
 
     def request_options(self) -> dict[str, Any]:
-        return {"tool_choice": "auto"}
+        options: dict[str, Any] = {"tool_choice": "auto"}
+        if self.parallel_tool_calls is not None:
+            options["parallel_tool_calls"] = self.parallel_tool_calls
+        return options
 
     def request_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -120,13 +134,16 @@ class NativeFormat:
         return [{"role": "tool", "tool_call_id": call.id, "content": content} for call, content in results]
 
     def describe(self) -> dict[str, Any]:
-        return {
+        described: dict[str, Any] = {
             "name": "native",
             "request": "OpenAI `tools` field, one function per MCP tool, `parameters` = the tool's inputSchema",
             "tool_choice": "auto",
             "response": "the assistant message's `tool_calls`",
             "results": "one `tool` message per call, with its tool_call_id",
         }
+        if self.parallel_tool_calls is not None:
+            described["parallel_tool_calls"] = self.parallel_tool_calls
+        return described
 
 
 @dataclass(frozen=True)

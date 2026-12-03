@@ -71,6 +71,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--tool-format", choices=sorted(TOOL_FORMATS), default="native",
                      help="native: the request's tools field and the engine's tool calls; "
                           "prompt: tools in the system message, calls parsed from the text")
+    run.add_argument("--no-parallel-tool-calls", action="store_true",
+                     help="send \"parallel_tool_calls\": false with each request, asking for at most one tool call "
+                          "per reply; native format only (default: the field is not sent)")
     run.add_argument("--tool-timeout", type=float, default=loop.DEFAULT_TOOL_TIMEOUT_S, help="seconds per tool call")
     run.add_argument("--policy", type=Path, metavar="FILE",
                      help="a tool policy (TOML); without one every tool call runs")
@@ -167,9 +170,20 @@ def build_gate(args: argparse.Namespace) -> gate.ToolGate:
     return gate.PolicyGate(rules, APPROVERS[args.approver or "terminal"](), timeout)
 
 
+def build_format(args: argparse.Namespace) -> loop.ToolCallFormat:
+    """The tool-call format the flags ask for; raises ValueError for a combination that cannot be sent."""
+    if args.tool_format == "native":
+        return loop.NativeFormat(parallel_tool_calls=False if args.no_parallel_tool_calls else None)
+    if args.no_parallel_tool_calls:
+        raise ValueError("--no-parallel-tool-calls needs --tool-format native: "
+                         "the prompt format sends no tools field for it to apply to")
+    return TOOL_FORMATS[args.tool_format]()
+
+
 async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None = None) -> int:
     try:
         tool_gate = build_gate(args)
+        tool_format = build_format(args)
     except (policy.PolicyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -210,11 +224,13 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
                     return 2
             print(f"MCP server {identity.server_info.get('name')} {identity.server_info.get('version')} "
                   f"(protocol {identity.protocol_version}); tools: {', '.join(t['name'] for t in definitions)}")
+            if args.no_parallel_tool_calls:
+                print('requests carry "parallel_tool_calls": false')
             if isinstance(tool_gate, gate.PolicyGate):
                 print(f"policy {args.policy} (sha256 {tool_gate.policy.sha256[:12]}), approver {tool_gate.approver.name}, "
                       f"approval timeout {tool_gate.timeout_s:g} s")
             agent = loop.Agent(settings, llm, mcp, definitions, tracer, run_id,
-                               tool_format=TOOL_FORMATS[args.tool_format](), gate=tool_gate)
+                               tool_format=tool_format, gate=tool_gate)
             outcome = await agent.run(args.task, root)
             root.attributes["agent.stop_reason"] = outcome.stop_reason
 
