@@ -9,7 +9,7 @@ import pytest
 from agent_fakes import LLM_URL, MCP_URL, MODEL, FakeChat, FakeDocs, FakeHost, Routes, agent_run, completion, dispatcher, tool_call
 
 from onprem_llm_evals import runs
-from onprem_llm_evals.agent import cli, gate, loop
+from onprem_llm_evals.agent import cli, gate, loop, tools
 from onprem_llm_evals.mcp.client import McpClient
 from onprem_llm_evals.trace import Tracer
 
@@ -274,3 +274,24 @@ def test_a_gate_given_to_the_agent_can_refuse_a_call_before_it_runs(tmp_path):
 def test_the_step_limit_must_allow_one_model_call(steps):
     with pytest.raises(ValueError):
         loop.AgentSettings(model=MODEL, max_steps=steps)
+
+
+def test_printed_steps_and_the_answer_cannot_control_the_terminal(tmp_path, capsys):
+    # JSON strings may carry C1 controls and bidirectional overrides raw, so the text the model wrote is escaped,
+    # and so is a tool's output.
+    raw = '{"check": "disk", "note": "\u009b8m\u202e"}'
+    script = [
+        completion(None, [
+            tool_call("host_status", {"check": "disk"}, "a"),
+            tool_call("host_status", raw, "b"),
+            tool_call("no_such\u009b2J", "{}", "c"),
+        ]),
+        completion("Done.\x1b[2J\nSecond line\u2028."),
+    ]
+    agent_run(tmp_path, script, host=FakeHost({"df": tools.CommandResult(0, "out\x1b]0;title\x07\n", "")}))
+    out = capsys.readouterr().out
+    assert not any(c in out for c in "\x1b\x07\u009b\u202e\u2028")
+    assert "\\u001b]0;title\\u0007" in out  # the result is JSON, which escapes C0 controls
+    assert '-> host_status {"check": "disk", "note": "\\u009b8m\\u202e"}' in out
+    assert "-> no_such\\u009b2J {}" in out
+    assert "Done.\\u001b[2J\nSecond line\\u2028." in out

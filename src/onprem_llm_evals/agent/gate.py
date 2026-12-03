@@ -334,24 +334,30 @@ class TerminalInput:
         return line.decode(errors="replace").rstrip("\r")
 
 
-def shown(value: Any) -> str:
-    """JSON text that shows `value` on a terminal and cannot move the cursor or fake a line.
-
-    `json.dumps` escapes U+0000-U+001F; this also escapes DEL, C1 controls (such
-    as the one-byte CSI), format characters (such as bidirectional overrides),
-    line and paragraph separators, and unassigned or private code points. The
-    result is still JSON, and parses back to `value`.
-    """
-    text = json.dumps(value, ensure_ascii=False, indent=2)
-    return "".join(_escape(c) if unicodedata.category(c) in UNSAFE else c for c in text)
-
-
 UNSAFE = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
 
 
+def visible(text: str, keep: str = "") -> str:
+    """`text` with every character that could control a terminal written as a `\\uXXXX` escape.
+
+    That is control characters (C0, DEL, and C1, such as the one-byte CSI),
+    format characters (such as bidirectional overrides), line and paragraph
+    separators, and surrogate, private, or unassigned code points. Characters
+    in `keep` (for example a newline) are left as they are.
+    """
+    return "".join(c if c in keep or unicodedata.category(c) not in UNSAFE else _escape(c) for c in text)
+
+
+def shown(value: Any) -> str:
+    """`value` as indented JSON that cannot move the cursor, change the terminal, or fake a line.
+
+    `json.dumps` already escapes U+0000-U+001F inside strings; `visible` escapes
+    the rest. The result is still JSON and parses back to `value`.
+    """
+    return visible(json.dumps(value, ensure_ascii=False, indent=2), keep="\n")
+
+
 def _escape(char: str) -> str:
-    if char == "\n":  # the indentation's own newlines; newlines inside strings are already \n
-        return char
     code = ord(char)
     if code <= 0xFFFF:
         return f"\\u{code:04x}"

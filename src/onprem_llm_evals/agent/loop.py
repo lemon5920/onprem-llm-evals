@@ -192,13 +192,14 @@ def result_text(result: dict[str, Any]) -> str:
 
 
 def _label(call: ToolCall) -> str:
-    """How a printed step names a call: its tool, or that it could not be read."""
-    return call.name if call.problem is None else "(malformed call)"
+    """How a printed step names a call and its arguments, with nothing in them that could control the terminal."""
+    name = gates.visible(call.name) if call.problem is None else "(malformed call)"
+    return f"{name} {gates.visible(call.arguments)}"
 
 
 def _one_line(text: str, limit: int) -> str:
     flat = " ".join(text.split())
-    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+    return gates.visible(flat if len(flat) <= limit else flat[: limit - 3] + "...")
 
 
 class Agent:
@@ -257,7 +258,7 @@ class Agent:
                     {"id": c.id, "name": c.name, "arguments": c.arguments, "outcome": "not_run"} for c in calls
                 ]
                 for c in calls:
-                    self.emit(f"  -> {_label(c)} {c.arguments} (not run)")
+                    self.emit(f"  -> {_label(c)} (not run)")
                 self.emit(f"stop: step limit of {self.settings.max_steps} reached with {len(calls)} tool call(s) not run")
                 outcome.stop_reason = "step_limit"
                 return outcome
@@ -282,7 +283,7 @@ class Agent:
             "agent.step": place.step, "tool.name": tool_call.name, "tool.call_id": tool_call.id,
             "tool.arguments": tool_call.arguments[:SPAN_ARGUMENT_CHARS],
         }
-        self.emit(f"  -> {_label(tool_call)} {tool_call.arguments}")
+        self.emit(f"  -> {_label(tool_call)}")
         with self.tracer.span("agent.tool_call", root, attributes) as span:
             done = await self._execute(tool_call, place, span)
             span.attributes.update({

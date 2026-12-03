@@ -220,7 +220,7 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
 
     if outcome.answer is not None:
         print("Answer:")
-        print(outcome.answer)
+        print(gate.visible(outcome.answer, keep="\n\t"))
     errors = {kind: outcome.errors[kind] for kind in loop.ERROR_KINDS}
     tokens = outcome.tokens()
     outcomes = outcome.gate_outcomes()
