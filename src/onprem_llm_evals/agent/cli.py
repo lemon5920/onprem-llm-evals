@@ -2,6 +2,7 @@
 
     agent serve        the MCP server on 127.0.0.1 (search_docs, host_status, create_ticket)
     agent run "TASK"   the agent loop against a chat server and the MCP server
+    agent compare      two sets of agent runs side by side, task by task
 
 Each `agent run` is one run: `runs/<run_id>/run.json` and `trace.jsonl`.
 """
@@ -17,7 +18,7 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.agent import compare, loop, tools
+from onprem_llm_evals.agent import compare, gate, loop, policy, tools
 from onprem_llm_evals.agent.prompt_format import PromptFormat
 from onprem_llm_evals.agent.docs import RetrievalDocsSearch, RetrievalSettings, UnavailableDocsSearch
 from onprem_llm_evals.mcp.client import McpClient, McpTransportError
@@ -29,6 +30,11 @@ from onprem_llm_evals.run_record import DEFAULT_RUNS_DIR, SCHEMA_VERSION, descri
 from onprem_llm_evals.trace import Tracer
 
 TOOL_FORMATS = {"native": loop.NativeFormat, "prompt": PromptFormat}
+APPROVERS = {
+    "terminal": lambda: gate.TerminalApprover(gate.TerminalInput.standard()),
+    "approve": lambda: gate.ScriptedApprover(approve=True),
+    "deny": lambda: gate.ScriptedApprover(approve=False),
+}
 
 DEFAULT_PORT = 8003
 DEFAULT_MCP_URL = f"http://127.0.0.1:{DEFAULT_PORT}{ENDPOINT}"
@@ -66,6 +72,13 @@ def build_parser() -> argparse.ArgumentParser:
                      help="native: the request's tools field and the engine's tool calls; "
                           "prompt: tools in the system message, calls parsed from the text")
     run.add_argument("--tool-timeout", type=float, default=loop.DEFAULT_TOOL_TIMEOUT_S, help="seconds per tool call")
+    run.add_argument("--policy", type=Path, metavar="FILE",
+                     help="a tool policy (TOML); without one every tool call runs")
+    run.add_argument("--approver", choices=sorted(APPROVERS),
+                     help="who answers when the policy asks: terminal (a person; the default), "
+                          "approve or deny (every call, for unattended runs); needs --policy")
+    run.add_argument("--approval-timeout", type=float, metavar="SECONDS",
+                     help=f"seconds to wait for a person's answer (default {gate.DEFAULT_APPROVAL_TIMEOUT_S:g}); needs --policy")
     run.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     run.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
 
@@ -143,7 +156,23 @@ def serve(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None =
     return 0
 
 
+def build_gate(args: argparse.Namespace) -> gate.ToolGate:
+    """The gate the flags ask for; raises PolicyError or ValueError for flags or a file that cannot be used."""
+    if args.policy is None:
+        if args.approver is not None or args.approval_timeout is not None:
+            raise ValueError("--approver and --approval-timeout need --policy")
+        return gate.AllowAll()
+    rules = policy.load(args.policy)
+    timeout = gate.DEFAULT_APPROVAL_TIMEOUT_S if args.approval_timeout is None else args.approval_timeout
+    return gate.PolicyGate(rules, APPROVERS[args.approver or "terminal"](), timeout)
+
+
 async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None = None) -> int:
+    try:
+        tool_gate = build_gate(args)
+    except (policy.PolicyError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     settings = loop.AgentSettings(
         model=args.model, max_tokens=args.max_tokens, temperature=args.temperature,
         max_steps=args.max_steps, tool_timeout_s=args.tool_timeout,
@@ -172,9 +201,20 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
                 print(f"error: MCP server at {args.mcp_url}: {error}", file=sys.stderr)
                 run_dir.rmdir()
                 return 2
+            if isinstance(tool_gate, gate.PolicyGate):
+                try:
+                    tool_gate.policy.check_tools(definitions)
+                except policy.PolicyError as error:
+                    print(f"error: {error}", file=sys.stderr)
+                    run_dir.rmdir()
+                    return 2
             print(f"MCP server {identity.server_info.get('name')} {identity.server_info.get('version')} "
                   f"(protocol {identity.protocol_version}); tools: {', '.join(t['name'] for t in definitions)}")
-            agent = loop.Agent(settings, llm, mcp, definitions, tracer, run_id, tool_format=TOOL_FORMATS[args.tool_format]())
+            if isinstance(tool_gate, gate.PolicyGate):
+                print(f"policy {args.policy} (sha256 {tool_gate.policy.sha256[:12]}), approver {tool_gate.approver.name}, "
+                      f"approval timeout {tool_gate.timeout_s:g} s")
+            agent = loop.Agent(settings, llm, mcp, definitions, tracer, run_id,
+                               tool_format=TOOL_FORMATS[args.tool_format](), gate=tool_gate)
             outcome = await agent.run(args.task, root)
             root.attributes["agent.stop_reason"] = outcome.stop_reason
 
@@ -183,8 +223,11 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
         print(outcome.answer)
     errors = {kind: outcome.errors[kind] for kind in loop.ERROR_KINDS}
     tokens = outcome.tokens()
+    outcomes = outcome.gate_outcomes()
     print(f"stop: {outcome.stop_reason} after {len(outcome.steps)} step(s); tool calls {outcome.tool_calls()}, "
           f"errors {sum(errors.values())}; tokens prompt {tokens['prompt']} completion {tokens['completion']}")
+    if isinstance(tool_gate, gate.PolicyGate):
+        print("gate: " + ", ".join(f"{name} {n}" for name, n in outcomes.items() if n and name != "allow_all"))
 
     record = {
         "schema_version": SCHEMA_VERSION,
@@ -218,7 +261,9 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
             "answer": outcome.answer,
             "tool_calls": outcome.tool_calls(),
             "errors": errors,
+            "gate_outcomes": outcomes,
             "tokens": tokens,
+            "time_ms": loop.time_ms(tracer, root),
             "steps": outcome.steps,
             "messages": outcome.messages,
             "requests": [chat.request_result(result) for result in outcome.results],

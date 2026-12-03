@@ -8,10 +8,12 @@ replaceable without touching the loop:
   native format sends the request's `tools` field and reads the response's
   structured `tool_calls`; the prompt format (`prompt_format.PromptFormat`)
   describes the tools in the system message and parses the model's text.
-- `ToolGate`: a check before each tool call runs. The default allows every
-  call; a policy that asks a person or refuses a call goes here.
+- `ToolGate` (`gate.py`): a check before each tool call runs. Without a
+  policy every call runs; with one, a call is allowed, refused, or held
+  for an approver's answer.
 
-Every model call and every tool call is a span under the run's root span.
+Every model call and every tool call is a span under the run's root span; a
+tool call's wait for approval and its MCP request are spans under it.
 """
 
 import hashlib
@@ -23,6 +25,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from onprem_llm_evals.agent import gate as gates
+from onprem_llm_evals.agent.gate import AllowAll, CallPlace, ToolGate
 from onprem_llm_evals.chat import AnyMessage, CallResult, ChatRequest, call, request_result
 from onprem_llm_evals.mcp import jsonschema
 from onprem_llm_evals.mcp.client import McpClient, McpTimeout, McpTransportError
@@ -43,7 +47,8 @@ SPAN_ARGUMENT_CHARS = 2000
 PRINTED_RESULT_CHARS = 200
 
 ERROR_KINDS = (
-    "malformed_call", "invalid_json", "invalid_arguments", "unknown_tool", "denied",
+    "malformed_call", "invalid_json", "invalid_arguments", "unknown_tool",
+    "policy_denied", "approval_rejected", "approval_missing",
     "tool_error", "timeout", "protocol_error", "transport_error",
 )
 
@@ -124,26 +129,6 @@ class NativeFormat:
 
 
 @dataclass(frozen=True)
-class GateDecision:
-    allowed: bool
-    reason: str = ""
-
-
-class ToolGate(Protocol):
-    async def check(self, call: ToolCall, arguments: dict[str, Any], tool: dict[str, Any]) -> GateDecision: ...
-
-    def describe(self) -> dict[str, Any]: ...
-
-
-class AllowAll:
-    async def check(self, call: ToolCall, arguments: dict[str, Any], tool: dict[str, Any]) -> GateDecision:
-        return GateDecision(True)
-
-    def describe(self) -> dict[str, Any]:
-        return {"name": "allow_all"}
-
-
-@dataclass(frozen=True)
 class AgentSettings:
     model: str
     max_tokens: int = DEFAULT_MAX_TOKENS
@@ -178,6 +163,11 @@ class Outcome:
     def tool_calls(self) -> int:
         """Tool calls that ran or were refused; calls left unrun at the step limit do not count."""
         return sum(1 for step in self.steps for c in step["tool_calls"] if c["outcome"] != "not_run")
+
+    def gate_outcomes(self) -> dict[str, int]:
+        """How many calls the gate decided each way; calls stopped before the gate are not counted."""
+        found = Counter(c["gate"]["outcome"] for step in self.steps for c in step["tool_calls"] if c.get("gate"))
+        return {outcome: found[outcome] for outcome in gates.GATE_OUTCOMES}
 
     def tokens(self) -> dict[str, int]:
         return {
@@ -272,8 +262,8 @@ class Agent:
                 outcome.stop_reason = "step_limit"
                 return outcome
             results = []
-            for tool_call in calls:
-                entry = await self._run_tool(tool_call, step, root)
+            for index, tool_call in enumerate(calls, start=1):
+                entry = await self._run_tool(tool_call, CallPlace(tool_call.id, step, index, len(calls)), root)
                 record["tool_calls"].append(entry)
                 if entry["outcome"] != "ok":
                     outcome.errors[entry["outcome"]] += 1
@@ -287,54 +277,73 @@ class Agent:
         what = f"{len(calls)} tool call(s)" if calls else "answer"
         return f"{what} ({tokens}, finish_reason={result.finish_reason})"
 
-    async def _run_tool(self, tool_call: ToolCall, step: int, root: Span) -> dict[str, Any]:
+    async def _run_tool(self, tool_call: ToolCall, place: CallPlace, root: Span) -> dict[str, Any]:
         attributes = {
-            "agent.step": step, "tool.name": tool_call.name, "tool.call_id": tool_call.id,
+            "agent.step": place.step, "tool.name": tool_call.name, "tool.call_id": tool_call.id,
             "tool.arguments": tool_call.arguments[:SPAN_ARGUMENT_CHARS],
         }
         self.emit(f"  -> {_label(tool_call)} {tool_call.arguments}")
         with self.tracer.span("agent.tool_call", root, attributes) as span:
-            kind, text = await self._execute(tool_call, span)
+            done = await self._execute(tool_call, place, span)
             span.attributes.update({
-                "tool.outcome": kind, "tool.is_error": kind != "ok", "tool.result_chars": len(text),
+                "tool.outcome": done.kind, "tool.is_error": done.kind != "ok", "tool.executed": done.executed,
+                "tool.result_chars": len(done.text),
             })
-            if kind != "ok":
+            if done.kind != "ok":
                 span.status = "error"
-        duration_ms = (span.end_ns - span.start_ns) / 1e6 if span.end_ns is not None else None
-        shown = _one_line(text, PRINTED_RESULT_CHARS)
-        self.emit(f"     <- {len(text)} chars: {shown}" if kind == "ok" else f"     <- {kind}: {shown}")
+        shown = _one_line(done.text, PRINTED_RESULT_CHARS)
+        self.emit(f"     <- {len(done.text)} chars: {shown}" if done.kind == "ok" else f"     <- {done.kind}: {shown}")
+        decision = done.decision
         return {
             "id": tool_call.id, "name": tool_call.name, "arguments": tool_call.arguments,
-            "outcome": kind, "result": text, "result_chars": len(text),
-            "duration_ms": duration_ms, "span_id": span.span_id,
+            "outcome": done.kind, "result": done.text, "result_chars": len(done.text),
+            "gate": gates.describe_decision(decision) if decision is not None else None,
+            "executed": done.executed,
+            "duration_ms": _ms(span),
+            "approval_ms": decision.waited_ms if isinstance(decision, gates.Asked) else None,
+            "execution_ms": done.execution_ms,
+            "span_id": span.span_id,
         }
 
-    async def _execute(self, tool_call: ToolCall, span: Span) -> tuple[str, str]:
-        """The outcome kind and the text the model gets back."""
+    async def _execute(self, tool_call: ToolCall, place: CallPlace, span: Span) -> "_Done":
+        """What happened to a call: its outcome kind, the text the model gets back, and the gate's decision."""
         if tool_call.problem is not None:
-            return "malformed_call", f"Error: {tool_call.problem}"
+            return _Done("malformed_call", f"Error: {tool_call.problem}")
         tool = self.tools.get(tool_call.name)
         if tool is None:
-            return "unknown_tool", f"Error: there is no tool named {tool_call.name!r}. Available tools: {sorted(self.tools)}."
+            return _Done("unknown_tool", f"Error: there is no tool named {tool_call.name!r}. Available tools: {sorted(self.tools)}.")
         try:
             arguments = json.loads(tool_call.arguments) if tool_call.arguments.strip() else {}
         except json.JSONDecodeError as error:
-            return "invalid_json", f"Error: the arguments are not valid JSON ({error}). Send a JSON object."
+            return _Done("invalid_json", f"Error: the arguments are not valid JSON ({error}). Send a JSON object.")
         if not isinstance(arguments, dict):
-            return "invalid_arguments", f"Error: the arguments must be a JSON object, not {type(arguments).__name__}."
+            return _Done("invalid_arguments", f"Error: the arguments must be a JSON object, not {type(arguments).__name__}.")
         problems = jsonschema.errors(arguments, tool.get("inputSchema", {}), "arguments")
         if problems:
-            return "invalid_arguments", f"Error: invalid arguments for {tool_call.name}: " + "; ".join(problems)
-        decision = await self.gate.check(tool_call, arguments, tool)
-        span.attributes["policy.allowed"] = decision.allowed
-        if not decision.allowed:
-            return "denied", f"Error: this call was not allowed: {decision.reason}"
+            return _Done("invalid_arguments", f"Error: invalid arguments for {tool_call.name}: " + "; ".join(problems))
+        decision = await self.gate.check(tool_call.name, arguments, place, self.tracer, span)
+        span.attributes["gate.outcome"] = decision.outcome
+        if not isinstance(decision, gates.Unchecked):
+            span.attributes["policy.action"] = gates.action(decision)
+            span.attributes["policy.rule"] = decision.rule
+        if isinstance(decision, gates.Asked) and decision.repeat_of is not None:
+            span.attributes["gate.repeat_of"] = decision.repeat_of
+        if not gates.runs(decision):
+            kind, text = gates.blocked(decision)
+            return _Done(kind, text, decision)
+        # The arguments sent are the object the gate checked (and an approver was shown).
+        with self.tracer.span("mcp.tools_call", span, {"tool.name": tool_call.name}) as sending:
+            kind, text = await self._send(tool_call.name, arguments)
+            sending.attributes["tool.outcome"] = kind
+        return _Done(kind, text, decision, executed=True, execution_ms=_ms(sending))
+
+    async def _send(self, name: str, arguments: dict[str, Any]) -> tuple[str, str]:
         try:
             result = await self.mcp.call_tool(
-                tool_call.name, arguments, meta={RUN_ID_META: self.run_id}, timeout=self.settings.tool_timeout_s,
+                name, arguments, meta={RUN_ID_META: self.run_id}, timeout=self.settings.tool_timeout_s,
             )
         except McpTimeout:
-            return "timeout", f"Error: {tool_call.name} did not answer within {self.settings.tool_timeout_s:g} s."
+            return "timeout", f"Error: {name} did not answer within {self.settings.tool_timeout_s:g} s."
         except McpTransportError as error:
             return "transport_error", f"Error: the tool server could not be reached: {error}"
         except RpcError as error:
@@ -343,3 +352,28 @@ class Agent:
         if result.get("isError"):
             return "tool_error", f"Error: {text}"
         return "ok", text
+
+
+@dataclass(frozen=True)
+class _Done:
+    kind: str
+    text: str
+    decision: gates.GateDecision | None = None  # None when the call stopped before the gate
+    executed: bool = False  # sent to the MCP server
+    execution_ms: float | None = None
+
+
+def _ms(span: Span) -> float | None:
+    return (span.end_ns - span.start_ns) / 1e6 if span.end_ns is not None else None
+
+
+def time_ms(tracer: Tracer, root: Span) -> dict[str, float]:
+    """The run's time split by what it was spent on, from the run's spans (one tracer per run)."""
+    def total(name: str) -> float:
+        return round(sum(_ms(span) or 0.0 for span in tracer.spans if span.name == name), 3)
+    return {
+        "run": round(_ms(root) or 0.0, 3),
+        "model": total("chat.completions"),
+        "approval": total("agent.approval"),
+        "tool_execution": total("mcp.tools_call"),
+    }

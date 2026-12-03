@@ -9,7 +9,7 @@ import pytest
 from agent_fakes import LLM_URL, MCP_URL, MODEL, FakeChat, FakeDocs, FakeHost, Routes, agent_run, completion, dispatcher, tool_call
 
 from onprem_llm_evals import runs
-from onprem_llm_evals.agent import cli, loop
+from onprem_llm_evals.agent import cli, gate, loop
 from onprem_llm_evals.mcp.client import McpClient
 from onprem_llm_evals.trace import Tracer
 
@@ -116,13 +116,17 @@ def test_bad_arguments_and_unknown_tools_go_back_to_the_model_as_errors_and_are_
     assert replies["u"].startswith("Error: there is no tool named 'delete_everything'")
     assert [m["method"] for m in routes.mcp_messages].count("tools/call") == 0, "nothing invalid reached the server"
     assert record["results"]["errors"] == {
-        "malformed_call": 0, "invalid_json": 1, "invalid_arguments": 2, "unknown_tool": 1, "denied": 0,
-        "tool_error": 0, "timeout": 0, "protocol_error": 0, "transport_error": 0,
+        "malformed_call": 0, "invalid_json": 1, "invalid_arguments": 2, "unknown_tool": 1,
+        "policy_denied": 0, "approval_rejected": 0, "approval_missing": 0, "tool_error": 0, "timeout": 0, "protocol_error": 0, "transport_error": 0,
     }
     assert "     <- invalid_json: Error: the arguments are not valid JSON" in out
     spans = [s for s in trace if s["name"] == "agent.tool_call"]
     assert [s["attributes"]["tool.outcome"] for s in spans] == ["invalid_json", "invalid_arguments", "invalid_arguments", "unknown_tool"]
     assert all(s["status"] == "error" and s["attributes"]["tool.is_error"] for s in spans)
+    # Calls stopped before the gate were neither checked nor sent.
+    assert all("gate.outcome" not in s["attributes"] and s["attributes"]["tool.executed"] is False for s in spans)
+    assert all(c["gate"] is None and c["executed"] is False for c in record["results"]["steps"][0]["tool_calls"])
+    assert sum(record["results"]["gate_outcomes"].values()) == 0
 
 
 def test_tool_errors_timeouts_and_refusals_are_results_the_model_sees(tmp_path):
@@ -185,8 +189,11 @@ def test_every_model_and_tool_call_is_a_span_in_one_trace(tmp_path):
     (tool,) = [span for span in trace if span["name"] == "agent.tool_call"]
     assert tool["attributes"] | {"tool.result_chars": 0} == {
         "agent.step": 1, "tool.name": "host_status", "tool.call_id": "k", "tool.arguments": '{"check": "kernel"}',
-        "policy.allowed": True, "tool.outcome": "ok", "tool.is_error": False, "tool.result_chars": 0,
+        "gate.outcome": "allow_all", "tool.outcome": "ok", "tool.is_error": False, "tool.executed": True,
+        "tool.result_chars": 0,
     }
+    (sending,) = [span for span in trace if span["parent_id"] == tool["span_id"]]
+    assert sending["name"] == "mcp.tools_call" and sending["attributes"] == {"tool.name": "host_status", "tool.outcome": "ok"}
     assert tool["attributes"]["tool.result_chars"] > 0 and tool["end_ns"] > tool["start_ns"]
     assert record["results"]["steps"][0]["tool_calls"][0]["span_id"] == tool["span_id"]
 
@@ -231,15 +238,13 @@ def test_an_unreachable_mcp_server_fails_before_any_model_call(tmp_path, capsys)
     assert list((tmp_path / "runs").iterdir()) == []
 
 
-def test_a_gate_can_refuse_a_call_before_it_runs(tmp_path):
-    class NoTickets:
-        async def check(self, call, arguments, tool):
-            if tool["annotations"].get("readOnlyHint"):
-                return loop.GateDecision(True)
-            return loop.GateDecision(False, "create_ticket needs approval")
+def test_a_gate_given_to_the_agent_can_refuse_a_call_before_it_runs(tmp_path):
+    class NoWrites:
+        async def check(self, tool, arguments, place, tracer, span):
+            return gate.PolicyAllowed("reads") if tool != "create_ticket" else gate.PolicyDenied("writes")
 
         def describe(self):
-            return {"name": "no_tickets"}
+            return {"name": "no_writes"}
 
     chat = FakeChat([
         completion(None, [tool_call("create_ticket", {"title": "t", "body": "b", "severity": "low"}, "x")]),
@@ -254,13 +259,14 @@ def test_a_gate_can_refuse_a_call_before_it_runs(tmp_path):
             await mcp.connect()
             definitions = await mcp.list_tools()
             agent = loop.Agent(loop.AgentSettings(model=MODEL), llm, mcp, definitions, tracer, "run-x",
-                               gate=NoTickets(), emit=lambda line: None)
+                               gate=NoWrites(), emit=lambda line: None)
             with tracer.span("agent.run") as root:
                 return await agent.run("open a ticket", root)
 
     outcome = asyncio.run(scenario())
-    assert outcome.errors == {"denied": 1} and outcome.stop_reason == "answer"
-    assert outcome.messages[3]["content"] == "Error: this call was not allowed: create_ticket needs approval"
+    assert outcome.errors == {"policy_denied": 1} and outcome.stop_reason == "answer"
+    assert outcome.messages[3]["content"] == gate.FEEDBACK["policy_denied"].format(rule="writes")
+    assert [m.get("method") for m in routes.mcp_messages].count("tools/call") == 0
     assert not (tmp_path / "tickets.jsonl").exists()
 
 

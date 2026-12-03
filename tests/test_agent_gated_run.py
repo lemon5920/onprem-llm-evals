@@ -1,0 +1,291 @@
+"""`agent run --policy`: what runs, what waits for approval, what is refused, and what
+the fake MCP server, the ticket file, the trace, and the run record show for each."""
+
+import io
+import json
+import os
+import pty
+import shutil
+import threading
+from pathlib import Path
+
+import pytest
+from agent_fakes import LLM_URL, MCP_URL, FakeChat, Routes, agent_run, completion, dispatcher, tool_call
+
+from onprem_llm_evals import runs
+from onprem_llm_evals.agent import cli, gate
+
+POLICIES = Path(__file__).resolve().parent.parent / "policies"
+PER_TOOL = str(POLICIES / "per-tool.toml")
+TICKET = {"title": "Disk", "body": "The disk is 86% full.", "severity": "high"}
+
+
+def lookup_then_ticket(ticket=TICKET):
+    """One reply with a read and a ticket, the way 2026-12-02's host-ticket run did it, then an answer."""
+    return [
+        completion(None, [tool_call("host_status", {"check": "disk"}, "read"), tool_call("create_ticket", ticket, "write")]),
+        completion("Done."),
+    ]
+
+
+def sent(routes):
+    return [m["params"] for m in routes.mcp_messages if m.get("method") == "tools/call"]
+
+
+def stored(tmp_path):
+    path = tmp_path / "tickets.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def replies(chat, step=1):
+    return {m["tool_call_id"]: m["content"] for m in chat.requests[step]["messages"] if m["role"] == "tool"}
+
+
+def spans_named(trace, name):
+    return [span for span in trace if span["name"] == name]
+
+
+def test_reads_run_and_an_approved_ticket_is_written(tmp_path, capsys):
+    code, record, trace, chat, routes = agent_run(
+        tmp_path, lookup_then_ticket(), "--policy", PER_TOOL, "--approver", "approve")
+    assert code == 0
+    assert [p["name"] for p in sent(routes)] == ["host_status", "create_ticket"]
+    (ticket,) = stored(tmp_path)
+    assert {k: ticket[k] for k in TICKET} == TICKET
+    read, write = record["results"]["steps"][0]["tool_calls"]
+    assert read["gate"] == {"outcome": "policy_allow", "action": "allow", "rule": "read-only"}
+    assert write["gate"]["outcome"] == "approved" and write["gate"]["approval"]["approver"] == "approve"
+    assert (read["executed"], write["executed"], write["outcome"]) == (True, True, "ok")
+    out = capsys.readouterr().out
+    assert f"policy {PER_TOOL} (sha256 " in out and "approver approve, approval timeout 60 s" in out
+    assert "gate: policy_allow 1, approved 1" in out
+
+
+def test_a_rejected_call_is_not_sent_and_the_model_is_told(tmp_path):
+    code, record, trace, chat, routes = agent_run(
+        tmp_path, lookup_then_ticket(), "--policy", PER_TOOL, "--approver", "deny")
+    assert code == 0
+    assert [p["name"] for p in sent(routes)] == ["host_status"], "the ticket never reached the server"
+    assert stored(tmp_path) == []
+    assert replies(chat)["write"] == gate.FEEDBACK["approval_rejected"]
+    results = record["results"]
+    assert results["errors"]["approval_rejected"] == 1 and results["tool_calls"] == 2
+    assert results["gate_outcomes"] == {
+        "allow_all": 0, "policy_allow": 1, "policy_deny": 0, "approved": 0, "rejected": 1,
+        "timeout": 0, "input_closed": 0, "no_terminal": 0,
+    }
+    write = results["steps"][0]["tool_calls"][1]
+    assert write["gate"] == {"outcome": "rejected", "action": "ask", "rule": "tickets", "approval": {
+        "approver": "deny", "decision": "rejected", "reason": None, "waited_ms": write["approval_ms"], "repeat_of": None}}
+    assert (write["outcome"], write["executed"], write["execution_ms"]) == ("approval_rejected", False, None)
+
+    (span,) = [s for s in spans_named(trace, "agent.tool_call") if s["attributes"]["tool.name"] == "create_ticket"]
+    assert span["status"] == "error"
+    assert {k: span["attributes"][k] for k in ("gate.outcome", "policy.action", "policy.rule", "tool.executed", "tool.outcome")} == {
+        "gate.outcome": "rejected", "policy.action": "ask", "policy.rule": "tickets", "tool.executed": False,
+        "tool.outcome": "approval_rejected",
+    }
+    (waiting,) = [s for s in trace if s["parent_id"] == span["span_id"]]
+    assert waiting["name"] == "agent.approval"
+    assert waiting["attributes"]["approval.approver"] == "deny" and waiting["attributes"]["approval.decision"] == "rejected"
+
+
+def test_a_policy_denial_is_not_sent_and_says_the_same_call_will_be_refused(tmp_path):
+    script = [completion(None, [tool_call("create_ticket", TICKET, "w")]), completion("I may not open tickets.")]
+    code, record, trace, chat, routes = agent_run(tmp_path, script, "--policy", str(POLICIES / "no-tickets.toml"))
+    assert code == 0 and sent(routes) == [] and stored(tmp_path) == []
+    assert replies(chat)["w"] == gate.FEEDBACK["policy_denied"].format(rule="no-tickets")
+    (entry,) = record["results"]["steps"][0]["tool_calls"]
+    assert entry["gate"] == {"outcome": "policy_deny", "action": "deny", "rule": "no-tickets"}
+    assert entry["outcome"] == "policy_denied" and entry["approval_ms"] is None
+    (span,) = spans_named(trace, "agent.tool_call")
+    assert [s for s in trace if s["parent_id"] == span["span_id"]] == []  # nobody asked, nothing sent
+
+
+def test_without_a_terminal_the_default_approver_does_not_wait_and_does_not_allow(tmp_path, capsys):
+    # pytest's standard input is not a terminal.
+    code, record, _, chat, routes = agent_run(
+        tmp_path, lookup_then_ticket(), "--policy", PER_TOOL, "--approval-timeout", "600")
+    assert code == 0 and [p["name"] for p in sent(routes)] == ["host_status"] and stored(tmp_path) == []
+    assert replies(chat)["write"] == gate.FEEDBACK["approval_missing"]
+    write = record["results"]["steps"][0]["tool_calls"][1]
+    assert write["gate"]["outcome"] == "no_terminal" and write["gate"]["approval"]["approver"] == "terminal"
+    assert write["approval_ms"] < 1000 and record["results"]["errors"]["approval_missing"] == 1
+    assert "there is no terminal to ask: not approved" in capsys.readouterr().err
+
+
+def test_per_severity_allows_a_low_ticket_and_asks_for_a_high_one(tmp_path):
+    low = {**TICKET, "severity": "low"}
+    script = [completion(None, [tool_call("create_ticket", low, "l"), tool_call("create_ticket", TICKET, "h")]), completion("ok")]
+    _, record, _, _, routes = agent_run(tmp_path, script, "--policy", str(POLICIES / "per-severity.toml"), "--approver", "deny")
+    assert [p["arguments"]["severity"] for p in sent(routes)] == ["low"]
+    assert [t["severity"] for t in stored(tmp_path)] == ["low"]
+    gates = [c["gate"] for c in record["results"]["steps"][0]["tool_calls"]]
+    assert [(g["outcome"], g["rule"]) for g in gates] == [("policy_allow", "tickets-low"), ("rejected", "tickets-other")]
+
+
+def test_resending_a_rejected_call_is_rejected_again_without_asking(tmp_path):
+    script = [
+        completion(None, [tool_call("create_ticket", TICKET, "a")]),
+        completion(None, [tool_call("create_ticket", TICKET, "b")]),
+        completion("Gave up."),
+    ]
+    _, record, trace, chat, routes = agent_run(tmp_path, script, "--policy", PER_TOOL, "--approver", "deny")
+    first, second = [step["tool_calls"][0] for step in record["results"]["steps"][:2]]
+    assert first["gate"]["approval"]["repeat_of"] is None and second["gate"]["approval"]["repeat_of"] == "a"
+    assert second["gate"]["approval"]["waited_ms"] is None and second["approval_ms"] is None
+    assert len(spans_named(trace, "agent.approval")) == 1
+    (repeat,) = [s for s in spans_named(trace, "agent.tool_call") if s["attributes"]["tool.call_id"] == "b"]
+    assert repeat["attributes"]["gate.repeat_of"] == "a"
+    assert sent(routes) == [] and stored(tmp_path) == []
+
+
+def test_the_record_holds_the_policy_and_its_time_split(tmp_path):
+    _, record, trace, _, _ = agent_run(tmp_path, lookup_then_ticket(), "--policy", PER_TOOL, "--approver", "approve",
+                                       "--approval-timeout", "30")
+    described = record["workload"]["gate"]
+    assert described["name"] == "policy" and described["approver"] == "approve" and described["approval_timeout_s"] == 30
+    text = Path(PER_TOOL).read_text()
+    assert described["policy"]["text"] == text and described["policy"]["path"] == PER_TOOL
+    assert described["policy"]["sha256"] == __import__("hashlib").sha256(text.encode()).hexdigest()
+    assert described["feedback"] == gate.FEEDBACK
+
+    times = record["results"]["time_ms"]
+    model = sum((s["end_ns"] - s["start_ns"]) / 1e6 for s in spans_named(trace, "chat.completions"))
+    assert times["model"] == pytest.approx(model, abs=0.01)
+    assert times["run"] >= times["model"] + times["approval"] + times["tool_execution"]
+    for entry in record["results"]["steps"][0]["tool_calls"]:
+        assert entry["duration_ms"] >= (entry["approval_ms"] or 0) + entry["execution_ms"]
+    assert times["tool_execution"] == pytest.approx(sum(
+        e["execution_ms"] for e in record["results"]["steps"][0]["tool_calls"]), abs=0.01)
+
+
+def test_runs_diff_is_identical_for_the_same_settings_and_shows_only_the_gate_when_the_policy_changes(tmp_path):
+    copy = tmp_path / "policy.toml"
+    shutil.copy(PER_TOOL, copy)
+    args = ("--policy", str(copy), "--approver", "deny")
+    _, first, _, _, _ = agent_run(tmp_path / "a", lookup_then_ticket(), *args)
+    _, second, _, _, _ = agent_run(tmp_path / "b", [completion("no tools")], *args)
+    shutil.copy(POLICIES / "no-tickets.toml", copy)
+    _, third, _, _, _ = agent_run(tmp_path / "c", lookup_then_ticket(), *args)
+    for record in (first, second, third):  # each test run has its own ticket file
+        record["environment"]["mcp_server"]["meta"]["onprem-llm-evals/settings"]["create_ticket"]["path"] = "tickets.jsonl"
+    assert runs.differences(first, second) == []
+    changed = [path for path, _, _ in runs.differences(first, third)]
+    assert changed and all(path.startswith("workload.gate.policy.") for path in changed)
+    assert "workload.gate.policy.sha256" in changed and "workload.gate.policy.text" in changed
+
+
+def refused_run(tmp_path, *extra):
+    """`agent run` that should stop before any model call: its exit code and the chat and MCP traffic."""
+    chat = FakeChat([])
+    routes = Routes(chat, dispatcher(tmp_path))
+    code = cli.main(["run", "t", "--mcp-url", MCP_URL, "--base-url", LLM_URL, "--runs-dir", str(tmp_path / "runs"),
+                     "--server-manifest", str(tmp_path / "none.json"), *extra], transport=routes)
+    return code, chat, routes
+
+
+@pytest.mark.parametrize(("extra", "message"), [
+    (("--approver", "deny"), "--approver and --approval-timeout need --policy"),
+    (("--approval-timeout", "5"), "--approver and --approval-timeout need --policy"),
+    (("--policy", "missing.toml"), "missing.toml: cannot read the policy file"),
+    (("--policy", PER_TOOL, "--approval-timeout", "0"), "the approval timeout must be positive"),
+])
+def test_flags_that_cannot_be_used_stop_before_anything_starts(tmp_path, capsys, extra, message):
+    code, chat, routes = refused_run(tmp_path, *extra)
+    assert code == 2 and message in capsys.readouterr().err
+    assert chat.requests == [] and routes.mcp_messages == [] and not (tmp_path / "runs").exists()
+
+
+def test_a_bad_policy_file_names_the_rule_and_field(tmp_path, capsys):
+    bad = tmp_path / "bad.toml"
+    bad.write_text('default = "deny"\n[[rule]]\nid = "r"\ntools = ["create_ticket"]\naction = "alow"\n')
+    code, chat, _ = refused_run(tmp_path, "--policy", str(bad))
+    assert code == 2 and chat.requests == []
+    assert f"{bad}: rule 1 (id 'r'): field 'action': unknown action 'alow'" in capsys.readouterr().err
+
+
+def test_a_policy_that_names_what_the_server_does_not_have_stops_before_the_model_is_called(tmp_path, capsys):
+    bad = tmp_path / "bad.toml"
+    bad.write_text('default = "allow"\n[[rule]]\nid = "no-tickets"\ntools = ["create_tiket"]\naction = "deny"\n')
+    code, chat, routes = refused_run(tmp_path, "--policy", str(bad))
+    assert code == 2 and chat.requests == []
+    assert [m["method"] for m in routes.mcp_messages] == ["server/discover", "tools/list"]
+    assert "rule 1 (id 'no-tickets'): field 'tools': the MCP server has no tool 'create_tiket'" in capsys.readouterr().err
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
+class Typist:
+    """Types on the pty's master side once the approver has shown its prompt."""
+
+    def __init__(self, master, answers):
+        self.master = master
+        self.answers = list(answers)
+
+    def prompted(self):
+        answer = self.answers.pop(0)
+        if answer is not None:
+            threading.Timer(0.05, lambda: os.write(self.master, answer.encode())).start()
+
+
+class PromptWatch(io.StringIO):
+    def __init__(self, typist):
+        super().__init__()
+        self.typist = typist
+
+    def write(self, text):
+        written = super().write(text)
+        if text.endswith("\n> ") and "approval needed" in text:
+            self.typist.prompted()
+        return written
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    """`--approver terminal` reading a pty; returns the screen and sets the answers typed at each prompt."""
+    master, slave = pty.openpty()
+    typist = Typist(master, [])
+    screen = PromptWatch(typist)
+    monkeypatch.setitem(cli.APPROVERS, "terminal", lambda: gate.TerminalApprover(gate.TerminalInput(slave), screen))
+
+    def answer(*lines):
+        typist.answers = list(lines)
+        return screen
+    yield answer
+    os.close(master)
+    os.close(slave)
+
+
+def test_a_person_sees_the_arguments_that_are_then_sent_and_approves(tmp_path, terminal):
+    screen = terminal("y\n")
+    ticket = {**TICKET, "body": "Line one\nline two \x1b[2J"}
+    _, record, _, _, routes = agent_run(tmp_path, lookup_then_ticket(ticket), "--policy", PER_TOOL)
+    shown = [line.removeprefix(gate.MARGIN) for line in screen.getvalue().split("\n") if line.startswith(gate.MARGIN)]
+    (_, sent_ticket) = sent(routes)
+    assert json.loads("\n".join(shown)) == sent_ticket["arguments"] == ticket
+    assert "step 1, call 2 of 2 in the model's reply" in screen.getvalue()
+    write = record["results"]["steps"][0]["tool_calls"][1]
+    assert write["gate"]["approval"] | {"waited_ms": 0} == {
+        "approver": "terminal", "decision": "approved", "reason": None, "waited_ms": 0, "repeat_of": None}
+    assert write["approval_ms"] > 0 and write["executed"]
+
+
+def test_a_person_rejects_with_a_reason_and_the_model_gets_it(tmp_path, terminal):
+    terminal("n the body was written before the disk check came back\n")
+    _, record, trace, chat, routes = agent_run(tmp_path, lookup_then_ticket(), "--policy", PER_TOOL)
+    assert [p["name"] for p in sent(routes)] == ["host_status"] and stored(tmp_path) == []
+    reason = "the body was written before the disk check came back"
+    assert replies(chat)["write"] == gate.FEEDBACK["approval_rejected_with_reason"].format(reason=reason)
+    (waiting,) = spans_named(trace, "agent.approval")
+    assert waiting["attributes"]["approval.reason"] == reason
+    assert record["results"]["steps"][0]["tool_calls"][1]["gate"]["approval"]["reason"] == reason
+
+
+def test_a_person_who_does_not_answer_in_time_does_not_approve(tmp_path, terminal):
+    screen = terminal(None)
+    _, record, _, chat, routes = agent_run(tmp_path, lookup_then_ticket(), "--policy", PER_TOOL, "--approval-timeout", "0.3")
+    assert [p["name"] for p in sent(routes)] == ["host_status"]
+    assert replies(chat)["write"] == gate.FEEDBACK["approval_missing"]
+    write = record["results"]["steps"][0]["tool_calls"][1]
+    assert write["gate"]["outcome"] == "timeout" and write["approval_ms"] >= 300
+    assert "no answer within 0.3 s: not approved" in screen.getvalue()
