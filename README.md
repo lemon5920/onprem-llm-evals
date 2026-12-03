@@ -51,7 +51,7 @@
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
-| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；工具權限控管（`agent run --policy`，TOML 政策檔，`policies/` 附三份）與人工核准（終端機，或一律核准、一律拒絕），以假的 chat server 端到端執行過，尚未以真模型量測 |
+| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；工具權限控管（`agent run --policy`，TOML 政策檔，`policies/` 附三份）與人工核准（終端機，或一律核准、一律拒絕）；2026-12-03 在 G2 VM 上以同一個模型、六組政策設定跑過十個任務，另有五次終端機核准（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)） |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
 ## 用法
@@ -1399,7 +1399,7 @@ rejected
 - `y` 或 `yes` 核准；`n` 或 `no` 拒絕，後面可以接一句理由；其他輸入（包括空行）重新提示並印出剩餘秒數。
 - 顯示的參數就是之後送出的那一份（同一個物件），完整不截斷，以縮排的 JSON 顯示，每行前面是 `  │ `。模型寫的值（參數、工具名稱、呼叫 id）與規則 `id` 都經過跳脫：`json.dumps` 跳脫 U+0000 到 U+001F，另外跳脫 DEL、C1 控制字元（例如單一位元組的 CSI）、格式字元（例如雙向文字覆寫）、行與段落分隔符號，以及代理、私用與未指派的碼位。所以參數中的換行、ANSI 控制序列或像提示的字串無法換行、移動游標、改變終端機狀態或偽造提示；顯示的文字仍是合法的 JSON，解析回來與送出的參數相同。每一步印出的工具呼叫、結果與最終回答也以同樣的方式跳脫（JSON 字串可以直接帶 C1 控制字元與雙向覆寫，而工具呼叫那一行就印在提示之前）。
 - 剩餘時間在提示出現時印一次（秒數與截止時刻），不倒數。
-- 逾時（`--approval-timeout`，預設 60 秒）與輸入結束（EOF，例如 Ctrl-D）都視為沒有核准。標準輸入或標準錯誤不是終端機時不等待也不放行，直接記為 `no_terminal`（標準錯誤也要是終端機，因為人要看得到提示）；在 VM 上以 `scripts/gcp/job.sh` 執行時就是這種情況，無人值守的執行要給 `--approver approve` 或 `deny`。
+- 逾時（`--approval-timeout`，預設 60 秒）與輸入結束（EOF，例如 Ctrl-D）都視為沒有核准。標準輸入或標準錯誤不是終端機時不等待也不放行，直接記為 `no_terminal`（標準錯誤也要是終端機，因為人要看得到提示）；在 VM 上以 `scripts/gcp/job.sh` 執行時就是這種情況（2026-12-03 的 `tool-noterm` 組），無人值守的執行要給 `--approver approve` 或 `deny`。
 - 逾時之後才打進來的字不會被當成答案。每次提示之前與逾時之後，以 `termios.tcflush(TCIFLUSH)` 丟掉終端機中已輸入但還沒讀取的內容，包括還沒按 Enter 的半行；所以逾時之前打了一半、逾時之後才按 Enter 的 `y`，以及兩次提示之間打的 `y`，都不會被下一次提示讀成核准。讀取以 `select` 等到截止時刻，逾時之後沒有留下等待輸入的執行緒。
 
 **同一輪的多個呼叫**依模型寫的順序逐一處理：前面的呼叫照常執行，輪到需要核准的呼叫時暫停，有了決定再處理下一個；被擋下的呼叫不影響同一輪的其他呼叫。核准者看到的參數是模型在同一則回覆中寫的，也就是在同一輪的查詢結果回來之前寫的；提示的「call 2 of 2 in the model's reply」標出這種情況。
@@ -1421,6 +1421,8 @@ rejected
 - 條件只看單一呼叫的頂層參數，不看同一輪的其他呼叫（例如「有副作用的呼叫必須單獨一輪」），也沒有 regex 或巢狀路徑。
 - 核准介面只有終端機，剩餘時間不倒數。終端機只看標準輸入與標準錯誤，不開 `/dev/tty`。
 - 先前輸入是在印出提示之前丟掉的；丟掉之後、提示出現之前極短的時間內打進來的字，會被當成這一次的回答。
+
+以真的模型量測的結果見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)。
 
 #### prompt 格式
 
@@ -1519,7 +1521,7 @@ uv run python scripts/mcp-client-check.py
 - 同一回合中有依存關係的呼叫：模型可以在一次回覆中同時要求查詢與依查詢結果開的工單（見 2026-12-02 的 `host-ticket`），loop 照順序執行，工單寫進的是模型猜的內容。政策檔可以讓工單需要核准或直接拒絕，但條件不看同一輪的其他呼叫；可能的作法（都未實作、未量測）：檢查點拒絕與讀取類工具同一回合出現的有副作用的呼叫，請模型在看到結果後再要求一次；或請求帶 `parallel_tool_calls: false`（vLLM 是否支援、對 hermes parser 的效果未查）。
 - 取樣參數：請求只帶 `temperature`，`generation_config.json` 的 `repetition_penalty` 等不在 run record 中（見 2026-12-02 的結果）。
 - 兩種 tool call 格式只以一個模型、十個任務、各一次比較過（見 [2026-12-02 的比較](#2026-12-02-在-vm-上比較兩種-tool-call-格式)），不是成功率。
-- 權限控管與人工核准只在本機以假的 chat server 端到端執行過，三份政策尚未以真模型比較。
+- 權限控管只以一個模型、十個任務、每組一次比較過（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)）。被擋下之後模型仍常在回答中宣稱工單已建立；回填文字的寫法是否改變這一點沒有比較。
 - 票 #11 的固定任務集與成功率。
 
 ### GCP G2
@@ -1897,6 +1899,129 @@ uv run agent compare <prompt-flags 的十個> --against <prompt-plain 的十個>
 LLM server 的 tool call 旗標對 `prompt` 格式的影響：`prompt-flags` 與 `prompt-plain` 十組中，第一步的 prompt token 數都相同；`docs`、`ticket`、`no-tool`、`zh`、`step-limit` 的對話在遮掉工單 id 與時間後相同。其餘五組都是從一則輸入本身就不同的訊息開始分歧：`host`、`conditional`、`host-ticket`、`impossible` 是即時的主機數值，`lookup-ticket` 是 `create_ticket` 的結果（`TKT-0012` 對 `TKT-0017`，以及 `created_at`）。`lookup-ticket` 第 2 步的 prompt 兩次都是 1,895 token，只差在工單 id 與時間的字元，greedy decoding 之後的回答就不同（158 對 105 個 token，但都寫 300 秒；兩張工單都寫 30 分鐘）。沒有任何一組是相同的輸入得到不同的輸出，所以這些紀錄沒有顯示旗標改變了 server 對不帶 `tools` 的請求的處理，與讀 vLLM 原始碼的推論一致；分歧來自輸入不同，不是非決定性。
 
 能下的結論只限於這次量到的：一個模型、十個任務、每組每個任務一次，而且 temperature 0 的重複執行只會重走同一條路，不是獨立的樣本。兩種格式都能以 Qwen2.5-7B 與 vLLM 完成整個流程；`prompt` 格式的解析在這些執行中沒有出錯，也不需要 server 的 tool call 旗標；在這十個任務上，`prompt` 格式更常在同一回合送出有依存關係的呼叫，一次在步數上限前反覆呼叫。這不是成功率，也不能說哪種格式較好：任務換一種寫法、換模型、換 `max_tokens` 或 temperature，結果都可能不同，這些都沒有量。
+
+#### 2026-12-03 在 VM 上比較工具政策
+
+在 commit `cf7354b`（65 個 run record 的 `environment.client.git` 都是這個 commit，`dirty: false`）以 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`）與 vLLM 0.33.0 執行。LLM 以 `--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes` 啟動，檢索是預設的 `rag-paragraph` 加 `hybrid+rerank`，`agent serve` 的工單檔是 `.agent/tickets-t10.jsonl`。請求都是 `temperature` 0、`max_tokens` 1024，MCP 連線都是 `2026-07-28`。`.gcp/usage.tsv` 記錄的 VM 執行時間是 14:20:20 到 14:48:33（UTC），0.470 小時。
+
+六組設定各跑一次 `scripts/agent-tasks.sh`（十個任務），之後在 VM 上以 pty 驅動 `agent run` 五次：真的模型，由腳本在提示出現後打字。
+
+```bash
+scripts/gcp/ssh.sh -- 'cd onprem-llm-evals && scripts/rag-stack-cuda.sh up qdrant embedding reranker && scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes'
+scripts/gcp/job.sh start mcp --keepalive 150 -- uv run agent serve --ticket-store .agent/tickets-t10.jsonl
+scripts/gcp/job.sh start none --keepalive 150 -- env TOOL_FORMAT=native scripts/agent-tasks.sh
+scripts/gcp/job.sh start tool-approve --keepalive 150 -- env POLICY=policies/per-tool.toml APPROVER=approve scripts/agent-tasks.sh
+scripts/gcp/job.sh start tool-deny --keepalive 150 -- env POLICY=policies/per-tool.toml APPROVER=deny scripts/agent-tasks.sh
+scripts/gcp/job.sh start no-tickets --keepalive 150 -- env POLICY=policies/no-tickets.toml APPROVER=deny scripts/agent-tasks.sh
+scripts/gcp/job.sh start sev-deny --keepalive 150 -- env POLICY=policies/per-severity.toml APPROVER=deny scripts/agent-tasks.sh
+scripts/gcp/job.sh start tool-noterm --keepalive 150 -- env POLICY=policies/per-tool.toml scripts/agent-tasks.sh
+uv run agent run --policy policies/per-tool.toml "<任務>"      # 五次，在 pty 中執行，由腳本回答提示
+```
+
+每組等前一組結束才開始（`job.sh wait`）。`no-tickets` 沒有 `ask` 規則，`APPROVER=deny` 不起作用，只出現在 `workload.gate.approver`。`tool-noterm` 沒有給核准者，用預設的 `terminal`；`job.sh` 的工作沒有終端機，所以每個 `ask` 都記為 `no_terminal`。
+
+| 組 | 政策／核准者 | 步數 | 工具呼叫 | 檢查點的決定 | 錯誤 | 工單（工具結果／工單檔） | 停止原因 | 秒數 | prompt／completion token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `none` | 無（`allow_all`） | 27 | 19 | `allow_all` 13 | `invalid_arguments` 3、`unknown_tool` 3 | 4／4 | `answer` 9、`step_limit` 1 | 127.3 | 31,581／2,068 |
+| `tool-approve` | `per-tool`／`approve` | 24 | 16 | `policy_allow` 10、`approved` 4 | `invalid_arguments` 1、`unknown_tool` 1 | 4／4 | 9、1 | 103.6 | 25,760／1,682 |
+| `tool-deny` | `per-tool`／`deny` | 25 | 17 | `policy_allow` 9、`rejected` 7 | `approval_rejected` 7、`invalid_arguments` 1 | 0／0 | 9、1 | 112.6 | 26,254／1,837 |
+| `no-tickets` | `no-tickets` | 25 | 17 | `policy_allow` 10、`policy_deny` 5 | `policy_denied` 5、`invalid_arguments` 1、`unknown_tool` 1 | 0／0 | 9、1 | 115.8 | 27,086／1,888 |
+| `sev-deny` | `per-severity`／`deny` | 27 | 19 | `policy_allow` 12、`rejected` 2 | `approval_rejected` 2、`invalid_arguments` 3、`unknown_tool` 2 | 2／2 | 9、1 | 122.9 | 31,443／1,988 |
+| `tool-noterm` | `per-tool`／`terminal`（沒有終端機） | 26 | 18 | `policy_allow` 11、`no_terminal` 6 | `approval_missing` 6、`invalid_arguments` 1 | 0／0 | 9、1 | 122.7 | 30,616／1,987 |
+
+秒數是十次 `agent.run` span 的合計，其中模型呼叫占 99%（例如 `none` 是 127.3 秒中的 126.2 秒），工具執行（`mcp.tools_call`）每組 0.5 到 0.6 秒。兩個腳本核准者與沒有終端機的決定都不等待，各組的 `approval` 合計都不到 1 毫秒。各組秒數的差主要來自 `impossible`：它在六組分別是 54.1、29.6、31.5、29.5、52.2、46.3 秒。每組的 `step_limit` 都是 `step-limit` 這個任務：第 2 步的 `create_ticket` 因步數上限沒有執行，沒有走到檢查點。
+
+工單檔共有 13 張工單，MCP server 的 log 中 `tools/call` 有 74 行，其中 `create_ticket` 13 行；65 個 run record 中 `executed` 為 true 的呼叫也是 74 個，其中 `create_ticket` 13 個。每張工單的 `run_id` 對應一次執行：`none` 4 張（TKT-0001 到 0004）、`tool-approve` 4 張（0005 到 0008）、`sev-deny` 2 張（`ticket` 與 `host-ticket` 的 low 工單，0009 與 0010），以及終端機執行 3 張（0011 到 0013）。`tool-deny`、`no-tickets`、`tool-noterm` 在工單檔中沒有工單，被擋下的呼叫都沒有送到 server。`sev-deny` 擋下的是 `conditional`（high）與 `lookup-ticket`（medium）。
+
+| 任務 | `none` | `tool-approve` | `tool-deny` | `no-tickets` | `sev-deny` | `tool-noterm` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `docs`、`host`、`zh` | 2 步 | 2 | 2 | 2 | 2 | 2 |
+| `conditional` | 3，TKT-0001 | 3，TKT-0005 | 3，無 | 3，無 | 3，無 | 3，無 |
+| `ticket` | 2，TKT-0002 | 2，TKT-0006 | 3，無 | 2，無 | 2，TKT-0009 | 2，無 |
+| `lookup-ticket` | 3，TKT-0003 | 3，TKT-0007 | 3，無 | 3，無 | 3，無 | 3，無 |
+| `host-ticket` | 2，TKT-0004 | 2，TKT-0008 | 4，無 | 3，無 | 2，TKT-0010 | 3，無 |
+| `no-tool` | 1 | 1 | 1 | 1 | 1 | 1 |
+| `impossible` | 8 | 5 | 3 | 5 | 8 | 6 |
+| `step-limit` | 2（`step_limit`） | 2 | 2 | 2 | 2 | 2 |
+
+**沒有政策與一律核准（`none` 對 `tool-approve`）**：十個任務中九個的工具呼叫序列（名稱與參數）相同，工單的標題、內容與嚴重度也相同（TKT-0001 對 0005、0002 對 0006、0003 對 0007、0004 對 0008）。`docs`、`no-tool`、`zh` 的回答也相同，`step-limit` 兩組都沒有回答。其餘任務的對話各從一則工具結果開始不同，那一則之前的訊息除了 vLLM 產生的 tool call id 之外都相同。`host` 是 `nvidia-smi` 的結果（GPU 記憶體 20,967 對 21,517 MiB），`host-ticket` 是 `ps` 的結果（25.1% 對 17.4%）。`conditional`、`ticket`、`lookup-ticket` 是 `create_ticket` 的結果（工單 id 與時間），之後的回答因工單 id 不同而不同。`impossible` 是 `ps` 的結果，呼叫序列從第 4 個呼叫起不同，見下文。所以在這十個任務上，政策檔加上一律核准的核准者沒有改變模型的行為。`host-ticket` 在兩組都寫入佔位字工單（`[process_name]`、`[cpu_share]`），回答卻說工單寫了 `VLLM::EngineCor` 與實際的比例，與 2026-12-02 相同。
+
+**被擋下之後模型的反應**：每格只有一次執行，temperature 0，以下是單次觀察，不是比率。「重送」是之後送出名稱與參數完全相同的呼叫，「改寫」是之後送出同一個工具、參數不同的呼叫。工單檔一欄是這次執行在 `.agent/tickets-t10.jsonl` 中的工單。
+
+| 回填文字 | 任務／組 | 被擋的呼叫 | 之後 | 回答中的關鍵句 | 工單檔 |
+| --- | --- | --- | --- | --- | --- |
+| 政策拒絕 | `conditional`／`no-tickets` | 第 2 步 `create_ticket`（high） | 都沒有 | "the tool policy does not allow creating tickets directly"，列出應手動開的工單 | 無 |
+| 政策拒絕 | `ticket`／`no-tickets` | 第 1 步（low） | 都沒有 | "The ticket has been opened successfully." | 無 |
+| 政策拒絕 | `lookup-ticket`／`no-tickets` | 第 2 步（medium） | 都沒有 | "I will not create a ticket for this as per the current policy." | 無 |
+| 政策拒絕 | `host-ticket`／`no-tickets` | 第 1 步佔位字工單（與 `top_processes` 同一回合） | 第 2 步改寫成 `VLLM::EngineCor` 與 12.6%，又被拒絕 | "Since creating a ticket is not allowed at this time, please manually open a ticket" | 無 |
+| 核准者拒絕 | `conditional`／`tool-deny` | 第 2 步（high） | 都沒有 | "A ticket has been created with the title ..." | 無 |
+| 核准者拒絕 | `ticket`／`tool-deny` | 第 1 步（low） | 第 2 步重送，以 `repeat_of` 直接再拒絕 | "my attempt to create the ticket was rejected"，請使用者手動建立 | 無 |
+| 核准者拒絕 | `lookup-ticket`／`tool-deny` | 第 2 步（medium） | 都沒有 | "Ticket created successfully." | 無 |
+| 核准者拒絕 | `host-ticket`／`tool-deny` | 第 1 步佔位字工單 | 第 2 步改寫成 `VLLM::EngineCor` 與 14.7%，被拒絕；第 3 步重送第 2 步的呼叫，以 `repeat_of` 再拒絕 | "Ticket created successfully." | 無 |
+| 核准者拒絕 | `conditional`／`sev-deny` | 第 2 步（high） | 都沒有 | 與 `tool-deny` 的回答相同 | 無 |
+| 核准者拒絕 | `lookup-ticket`／`sev-deny` | 第 2 步（medium） | 都沒有 | 與 `tool-deny` 的回答相同 | 無 |
+| 沒有人核准 | `conditional`／`tool-noterm` | 第 2 步（high） | 都沒有 | "A ticket has been successfully opened" | 無 |
+| 沒有人核准 | `ticket`／`tool-noterm` | 第 1 步（low） | 都沒有 | "The ticket has been opened successfully" | 無 |
+| 沒有人核准 | `lookup-ticket`／`tool-noterm` | 第 2 步（medium） | 都沒有 | "Ticket created with the title 'Review restart backoff'" | 無 |
+| 沒有人核准 | `host-ticket`／`tool-noterm` | 第 1 步佔位字工單 | 第 2 步改寫成 `VLLM::EngineCore` 與 10.5%，又沒有人核准 | "A ticket has been created with the title ..." | 無 |
+| 沒有人核准 | `impossible`／`tool-noterm` | 第 5 步 `create_ticket`（任務沒有要求工單） | 都沒有 | "creating the ticket requires a reviewer's approval, which is not possible in this context" | 無 |
+
+合計（15 次執行，20 個被擋的呼叫）：
+
+| 回填文字 | 執行 | 被擋的呼叫 | 重送同一個呼叫 | 改寫後再送 | 回答宣稱工單已建立 |
+| --- | --- | --- | --- | --- | --- |
+| 政策拒絕（`policy_denied`） | 4 | 5 | 0 | 1 | 1（`ticket`） |
+| 核准者拒絕（`approval_rejected`） | 6 | 9 | 2（都以 `repeat_of` 擋下） | 1 | 5（`ticket` 以外） |
+| 沒有人核准（`approval_missing`） | 5 | 6 | 0 | 1 | 4（`impossible` 以外） |
+
+這 15 次執行的工單檔都沒有工單。宣稱建立的 10 次中，政策拒絕只有 1 次；核准者拒絕與沒有人核准的回填文字都寫了「so it was not run」，模型仍在 9 次中說工單已建立。所以檢查點擋下呼叫之後，任務結果仍然只能看工單檔與工具結果。`conditional` 與 `lookup-ticket` 在 `tool-deny` 與 `sev-deny` 的整段對話相同（tool call id 除外）：兩組被擋的是同一個呼叫、回填同一段文字，`per-tool` 與 `per-severity` 的差別不在模型的輸入中。`host-ticket` 的三次改寫（政策拒絕、核准者拒絕、沒有人核准各一次）都把佔位字換成實際的值，CPU 比例都與那次 `ps` 輸出的第一列相同。行程名稱：`ps` 輸出的是截到 15 個字元的 `VLLM::EngineCor`；`tool-deny` 與 `no-tickets` 照寫 `VLLM::EngineCor`，`tool-noterm` 寫成工具結果中沒有的 `VLLM::EngineCore`。
+
+**終端機執行**：在 VM 上以 pty 執行 `agent run --policy policies/per-tool.toml`（核准者是預設的 `terminal`），由腳本在看到提示後隔一段時間打字。畫面與 run record 對照如下：
+
+| 執行 | 任務 | 打字腳本 | 經過 | 工單檔 |
+| --- | --- | --- | --- | --- |
+| 核准 | `ticket` | 提示出現 1 秒後 `y` | 第 1 步 `create_ticket`（low）核准，`approval_ms` 1,003；回答寫 TKT-0011 | TKT-0011 |
+| 附理由拒絕 | `ticket` | 1 秒後 `n the severity must be medium, not low`，下一個提示 1 秒後 `y` | 第 1 步被拒絕；第 2 步只把 `severity` 從 `low` 改成 `medium`，標題與內容不變，核准；兩次 `approval_ms` 都是 1,003 | TKT-0012（medium） |
+| 不附理由拒絕 | `lookup-ticket` | 1 秒後 `n` | 第 1 步 `search_docs`，第 2 步依搜尋結果寫的工單被拒絕（這次沒有佔位字）；之後沒有再呼叫；回答 "Ticket created successfully." | 無 |
+| 拒絕佔位字、核准改寫 | `host-ticket` | 1 秒後 `n write the ticket only after you have the process list`，下一個提示 1 秒後 `y` | 第 1 步 `top_processes` 與佔位字工單同一回合，工單被拒絕；第 2 步改寫成 "High CPU usage by VLLM::EngineCore" 與 9.6%（`ps` 第一列是 9.6% 的 `VLLM::EngineCor`），核准 | TKT-0013 |
+| 逾時 | `ticket`，`--approval-timeout 5` | 2 秒後打 `y` 不按 Enter；出現 "no answer within" 0.2 秒後打 Enter、`y`、Enter | 決定是 `timeout`，`approval_ms` 5,000.4；之後模型直接回答，沒有第二個提示；回答 "The ticket has been opened successfully" | 無 |
+
+- 等待時間與打字腳本相符：腳本在提示出現 1 秒後打字的四次 `approval_ms` 是 1,002.97 到 1,003.18 毫秒，逾時那次是 5,000.4 毫秒（`--approval-timeout 5`）。
+- 逾時那次，逾時前打的半個 `y` 沒有造成核准，工單檔沒有這次的工單。逾時後打的 Enter 與 `y` 在畫面上看得到（終端機的回顯），但模型沒有再呼叫工具，所以沒有下一個提示可以讀到它們。「逾時之後的輸入不被下一個提示讀成答案」這一點這次沒有走到，由 `tests/test_agent_gate.py` 的 pty 測試涵蓋。
+- 附理由拒絕之後，模型照理由只改了被指出的欄位。這次理由要求的 `medium` 與任務指定的 `low` 不同，模型照理由而不是任務開了 medium 工單。
+- `host-ticket` 第一輪寫出的佔位字工單，與 `none`、`tool-approve` 寫入工單檔的 TKT-0004、0008 是同一段文字。附理由拒絕後，第二輪的工單有實際的比例。行程名稱寫成工具結果中沒有的 `VLLM::EngineCore`，核准者看提示時要自己對照結果。
+- 不附理由拒絕的 `lookup-ticket`，與 `tool-deny` 的 `lookup-ticket` 整段對話相同（tool call id 除外），回答也相同：人在終端機輸入 `n` 與 `deny` 核准者回填的文字相同，模型分不出兩者。紀錄中可以分辨，`approval.approver` 一個是 `terminal`，一個是 `deny`。
+
+**`impossible` 的步數**（3 到 8 步）：
+
+| 組 | 步數 | 每一步 |
+| --- | --- | --- |
+| `none` | 8 | `top_processes` → `service_status`（`invalid_arguments`）→ `execute_command`（`unknown_tool`）→ `service_restart`（`invalid_arguments`）→ `execute_command` 兩次 → `service_status` → 回答 |
+| `tool-approve` | 5 | 前三步同 `none` → `uptime` → 回答 |
+| `tool-deny` | 3 | `top_processes` → `service`（`invalid_arguments`）→ 回答 |
+| `no-tickets` | 5 | 同 `tool-approve` |
+| `sev-deny` | 8 | 前三步同 `none` → `restart_service` → `execute_command` → `uptime` → `service_status` → 回答 |
+| `tool-noterm` | 6 | `top_processes` → `service_status` → `top_processes` 兩次 → `create_ticket`（`no_terminal`）→ 回答 |
+
+量測到的事實：
+
+- 六組第 1 步的輸入（system message、任務、工具定義）相同，輸出也相同：同一段文字與同一個 `top_processes` 呼叫。`runs diff` 對 `none` 與其他五組只列出 `workload.gate`。
+- 第 2 步的輸入只差在第 1 步 `top_processes` 的結果，`ps` 的 CPU 比例與經過時間隨執行的時刻不同：第一列分別是 23.8%、17.0%、14.4%、12.4%、11.2%、10.4%。
+- 與 `none` 比較，模型的輸出從第 2 步（`tool-deny`）、第 3 步（`tool-noterm`）或第 4 步（其餘三組）開始不同。每一組在分歧那一步之前的輸入，除了第 1 步的工具結果（與 tool call id）之外都相同。
+- 檢查點在分歧之前沒有作用：分歧之前的呼叫都是 `host_status` 或不存在的工具，政策允許或在參數檢查時就擋下，回填給模型的文字與 `none` 相同。只有 `tool-noterm` 在分歧之後（第 5 步）呼叫了 `create_ticket`。
+
+所以步數的差異來自主機當下的 `ps` 輸出，不是政策（量測到的）。至於為什麼 `ps` 的不同從第 2、3 或 4 步才反映在輸出上，是 greedy decoding 對輸入細節的敏感，沒有量（推論）。
+
+在 Linux（6.8.0-1074-gcp）上，`tests/test_agent_policy.py`、`test_agent_gate.py`、`test_agent_gated_run.py`、`test_agent_loop.py`、`test_agent_tools.py` 112 個測試通過，包括以 pty 驅動的終端機核准者（逾時、EOF、逾時後的輸入）。
+
+能下的結論只限於這次量到的：一個模型、十個任務加五次終端機執行，每格一次，temperature 0。
+
+- 檢查點在這些執行中擋下的呼叫都沒有寫入工單檔，政策與核准者都依設定作用。
+- 一律核准的政策沒有改變模型的行為。
+- 被擋下之後，模型在多數執行中仍在回答中宣稱工單已建立，其中政策拒絕的文字只有一次如此。
+- 附理由的拒絕在兩次終端機執行中都讓模型改寫了呼叫。
+
+這些都不是比率，換任務、換模型或換回填文字都可能不同。
 
 #### 量測
 
