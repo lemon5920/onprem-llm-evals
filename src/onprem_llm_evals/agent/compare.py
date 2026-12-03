@@ -2,12 +2,17 @@
 
 The runs form two sets: split by their tool-call format
 (`workload.tools.format.name`), or given explicitly (for example the same
-format on two servers). Runs are paired by task (the task text and the step
-limit). For each run it prints what the records hold about what happened:
-the stop reason, the steps and every tool call with its outcome, the error
+format under two policies). Runs are paired by task (the task text and the
+step limit). For each run it prints what the records hold about what
+happened: the policy and approver if there was one, the stop reason, the
+steps and every tool call with the gate's decision and its outcome, the error
 kinds, the tokens, the time, and each ticket the run opened as the
 `create_ticket` call wrote it and the tool result confirmed it. It judges
 nothing, and it never reads the final answer as evidence that a task was done.
+
+Records written before policies existed have no gate decisions; their calls
+show their outcome alone, and their error kinds (such as `denied`) are counted
+under their own names.
 """
 
 import json
@@ -16,6 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from onprem_llm_evals.agent.gate import GATE_OUTCOMES
 from onprem_llm_evals.agent.loop import ERROR_KINDS
 from onprem_llm_evals.run_record import RUN_FILE, read_run
 
@@ -69,19 +75,38 @@ def tickets(record: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
+def gate_name(record: dict[str, Any]) -> str | None:
+    """The policy file and approver a run used, or None when every call was allowed."""
+    gate = record["workload"].get("gate", {})
+    if gate.get("name") != "policy":
+        return None
+    return f"{Path(gate['policy']['path']).stem}/{gate['approver']}"
+
+
+def call_text(entry: dict[str, Any]) -> str:
+    """A tool call as `name[gate decision]:outcome`; the decision is left out when nothing was checked."""
+    gate = entry.get("gate")
+    decided = f"[{gate['outcome']}]" if gate and gate["outcome"] != "allow_all" else ""
+    return f"{entry['name'] or '?'}{decided}:{entry['outcome']}"
+
+
 def describe_run(label: str, record: dict[str, Any], width: int = 8) -> list[str]:
     results = record["results"]
     errors = {kind: n for kind, n in results["errors"].items() if n}
     steps = []
     for step in results["steps"]:
-        calls = [f"{entry['name'] or '?'}:{entry['outcome']}" for entry in step["tool_calls"]]
+        calls = [call_text(entry) for entry in step["tool_calls"]]
         steps.append(" + ".join(calls) if calls else ("answer" if step["request"].get("error") is None else "model error"))
     seconds = record.get(SECONDS)
+    waited = results.get("time_ms", {}).get("approval", 0.0) / 1000
+    policy = gate_name(record)
     lines = [
         f"  {label:<{width}} {record['run_id']}  {results['stop_reason']:<10} steps {results['steps_taken']}  "
         f"tool calls {results['tool_calls']}  errors {errors or '-'}  "
         f"tokens {results['tokens']['prompt']}/{results['tokens']['completion']}"
-        + (f"  {seconds:.1f} s" if seconds is not None else ""),
+        + (f"  {seconds:.1f} s" if seconds is not None else "")
+        + (f" (approval {waited:.1f} s)" if waited else "")
+        + (f"  policy {policy}" if policy else ""),
         f"  {'':<{width}} {' | '.join(steps)}",
     ]
     for ticket in tickets(record):
@@ -122,25 +147,30 @@ def compare(groups: dict[str, list[dict[str, Any]]]) -> tuple[int, list[str]]:
 
     lines.append("== totals")
     lines.append(f"  {'':<18}" + "".join(f"{name:>{width + 4}}" for name in order))
-    totals = {name: _totals(groups[name]) for name in order}
+    kinds = _error_kinds(groups)
+    totals = {name: _totals(groups[name], kinds) for name in order}
     for row in totals[order[0]]:
         lines.append(f"  {row:<18}" + "".join(f"{totals[name][row]:>{width + 4}}" for name in order))
     return 0, lines
 
 
 def _default_labels(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[str]:
-    """Each set's format when they differ, otherwise "first" and "second"."""
-    formats = [sorted({format_name(r) for r in records}) for records in (first, second)]
-    if all(len(f) == 1 for f in formats) and formats[0] != formats[1]:
-        return [formats[0][0], formats[1][0]]
+    """Each set's format when they differ, else each set's policy and approver when they differ,
+    otherwise "first" and "second"."""
+    for name in (format_name, lambda r: gate_name(r) or "allow_all"):
+        values = [sorted({name(r) for r in records}) for records in (first, second)]
+        if all(len(v) == 1 for v in values) and values[0] != values[1]:
+            return [values[0][0], values[1][0]]
     return ["first", "second"]
 
 
-def _totals(records: list[dict[str, Any]]) -> dict[str, int]:
+def _totals(records: list[dict[str, Any]], kinds: list[str]) -> dict[str, int]:
     stops = Counter(r["results"]["stop_reason"] for r in records)
-    errors = Counter()
+    errors: Counter[str] = Counter()
+    outcomes: Counter[str] = Counter()
     for record in records:
         errors.update(record["results"]["errors"])
+        outcomes.update(record["results"].get("gate_outcomes", {}))
     row = {
         "runs": len(records),
         "answer": stops["answer"], "step_limit": stops["step_limit"], "model_error": stops["model_error"],
@@ -150,9 +180,17 @@ def _totals(records: list[dict[str, Any]]) -> dict[str, int]:
         "prompt tokens": sum(r["results"]["tokens"]["prompt"] for r in records),
         "completion tokens": sum(r["results"]["tokens"]["completion"] for r in records),
         "seconds": round(sum(r.get(SECONDS) or 0.0 for r in records)),
+        "approval seconds": round(sum(r["results"].get("time_ms", {}).get("approval", 0.0) for r in records) / 1000),
     }
-    row.update({kind: errors[kind] for kind in ERROR_KINDS})
+    row.update({kind: errors[kind] for kind in kinds})
+    row.update({f"gate {outcome}": outcomes[outcome] for outcome in GATE_OUTCOMES if outcome != "allow_all"})
     return row
+
+
+def _error_kinds(groups: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """Today's error kinds, then any other kind an older record counted, such as `denied`."""
+    seen = {kind for records in groups.values() for r in records for kind in r["results"]["errors"]}
+    return [*ERROR_KINDS, *sorted(seen - set(ERROR_KINDS))]
 
 
 def main(runs_dir: Path, run_ids: list[str], since: str | None,

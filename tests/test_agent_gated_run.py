@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pty
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -289,3 +290,60 @@ def test_a_person_who_does_not_answer_in_time_does_not_approve(tmp_path, termina
     write = record["results"]["steps"][0]["tool_calls"][1]
     assert write["gate"]["outcome"] == "timeout" and write["approval_ms"] >= 300
     assert "no answer within 0.3 s: not approved" in screen.getvalue()
+
+
+def collect(tmp_path, *runs_dirs):
+    """Copy runs into one directory; their ids in order."""
+    ids = []
+    for runs_dir in runs_dirs:
+        for run_dir in sorted(runs_dir.iterdir()):
+            shutil.copytree(run_dir, tmp_path / "all" / run_dir.name)
+            ids.append(run_dir.name)
+    return str(tmp_path / "all"), ids
+
+
+def test_compare_sets_two_policies_side_by_side_with_each_calls_gate_decision(tmp_path, capsys):
+    agent_run(tmp_path / "a", lookup_then_ticket(), "--policy", PER_TOOL, "--approver", "deny", task="Check and file")
+    agent_run(tmp_path / "b", lookup_then_ticket(), "--policy", str(POLICIES / "no-tickets.toml"), task="Check and file")
+    capsys.readouterr()
+    runs_dir, (first, second) = collect(tmp_path, tmp_path / "a" / "runs", tmp_path / "b" / "runs")
+    assert cli.main(["compare", "--runs-dir", runs_dir, first, "--against", second]) == 0
+    out = capsys.readouterr().out
+    assert re.search(rf"  per-tool/deny +{first}  answer", out) and re.search(rf"  no-tickets/terminal {second}  answer", out)
+    assert "policy per-tool/deny" in out and "policy no-tickets/terminal" in out
+    assert "host_status[policy_allow]:ok + create_ticket[rejected]:approval_rejected | answer" in out
+    assert "host_status[policy_allow]:ok + create_ticket[policy_deny]:policy_denied | answer" in out
+    totals = {line[:20].strip(): line[20:].split() for line in out.split("== totals\n")[1].splitlines()[1:]}
+    assert totals["gate rejected"] == ["1", "0"] and totals["gate policy_deny"] == ["0", "1"]
+    assert totals["gate policy_allow"] == ["1", "1"] and totals["approval_rejected"] == ["1", "0"]
+    assert totals["tickets"] == ["0", "0"]
+
+
+def test_compare_reads_records_from_before_policies(tmp_path, capsys):
+    script = [completion(None, [tool_call("host_status", {"check": "disk"}, "d")]), completion("ok")]
+    agent_run(tmp_path / "old", script, task="Check the disk")
+    agent_run(tmp_path / "new", script, "--policy", PER_TOOL, task="Check the disk")
+    (old_dir,) = (tmp_path / "old" / "runs").iterdir()
+    path = old_dir / "run.json"
+    record = json.loads(path.read_text())
+    # What an agent run record looked like at 1412a9a.
+    results = record["results"]
+    for key in ("gate_outcomes", "time_ms"):
+        del results[key]
+    for step in results["steps"]:
+        for entry in step["tool_calls"]:
+            for key in ("gate", "executed", "approval_ms", "execution_ms"):
+                del entry[key]
+    results["errors"] = {kind: 0 for kind in (
+        "malformed_call", "invalid_json", "invalid_arguments", "unknown_tool", "denied",
+        "tool_error", "timeout", "protocol_error", "transport_error")} | {"denied": 1}
+    path.write_text(json.dumps(record))
+    capsys.readouterr()
+    runs_dir, (old, new) = collect(tmp_path, tmp_path / "old" / "runs", tmp_path / "new" / "runs")
+    assert cli.main(["compare", "--runs-dir", runs_dir, old, "--against", new]) == 0
+    out = capsys.readouterr().out
+    assert re.search(rf"  allow_all +{old}", out) and re.search(rf"  per-tool/terminal +{new}", out)
+    assert "host_status:ok | answer" in out and "host_status[policy_allow]:ok | answer" in out
+    totals = {line[:20].strip(): line[20:].split() for line in out.split("== totals\n")[1].splitlines()[1:]}
+    assert totals["denied"] == ["1", "0"] and totals["gate policy_allow"] == ["0", "1"]
+    assert totals["approval seconds"] == ["0", "0"]
