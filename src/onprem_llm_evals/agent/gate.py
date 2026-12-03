@@ -398,6 +398,7 @@ class TerminalApprover:
         if self.terminal is None:
             self._say(f"approval needed for {shown(request.tool)}, but there is no terminal to ask: not approved\n")
             return NoTerminal()
+        sys.stdout.flush()  # the printed steps before this call, when standard output is a pipe
         self.terminal.discard_pending()
         deadline = time.monotonic() + request.timeout_s
         self._say(render(request, datetime.now() + timedelta(seconds=request.timeout_s)))
