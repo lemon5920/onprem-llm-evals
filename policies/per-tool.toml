@@ -1,0 +1,13 @@
+# Per tool: the two read-only tools run, every ticket needs a person's approval,
+# and any other tool is refused.
+default = "deny"
+
+[[rule]]
+id = "read-only"
+tools = ["search_docs", "host_status"]
+action = "allow"
+
+[[rule]]
+id = "tickets"
+tools = ["create_ticket"]
+action = "ask"

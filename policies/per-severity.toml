@@ -1,0 +1,20 @@
+# Per argument: a low-severity ticket is opened without asking; a medium, high,
+# or critical ticket asks someone to act, so a person approves it first. The
+# read-only tools run, and any other tool is refused.
+default = "deny"
+
+[[rule]]
+id = "read-only"
+tools = ["search_docs", "host_status"]
+action = "allow"
+
+[[rule]]
+id = "tickets-low"
+tools = ["create_ticket"]
+action = "allow"
+when.severity = { equals = "low" }
+
+[[rule]]
+id = "tickets-other"
+tools = ["create_ticket"]
+action = "ask"

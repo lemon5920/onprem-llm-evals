@@ -1,0 +1,12 @@
+# No tickets: the read-only tools run, and create_ticket and any other tool are refused.
+default = "deny"
+
+[[rule]]
+id = "read-only"
+tools = ["search_docs", "host_status"]
+action = "allow"
+
+[[rule]]
+id = "no-tickets"
+tools = ["create_ticket"]
+action = "deny"
