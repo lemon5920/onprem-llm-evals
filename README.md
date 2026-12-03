@@ -51,7 +51,7 @@
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
-| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；工具權限控管（`agent run --policy`，TOML 政策檔，`policies/` 附三份）與人工核准（終端機，或一律核准、一律拒絕）；2026-12-03 在 G2 VM 上以同一個模型、六組政策設定跑過十個任務，另有五次終端機核准（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)） |
+| Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；工具權限控管（`agent run --policy`，TOML 政策檔，`policies/` 附五份；規則可以要求呼叫單獨一輪）與人工核准（終端機，或一律核准、一律拒絕）；請求可帶 `parallel_tool_calls: false`（`--no-parallel-tool-calls`）；2026-12-03 在 G2 VM 上以同一個模型、六組政策設定跑過十個任務，另有五次終端機核准（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)） |
 | 任務評測 | 以固定任務集計算 agent 成功率 | 未開始 |
 
 ## 用法
@@ -1318,6 +1318,7 @@ System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，�
 | `--temperature` | 0.0 |
 | `--max-steps` | 8 |
 | `--tool-format` | `native`（另一個是 `prompt`） |
+| `--no-parallel-tool-calls` | 不帶（請求沒有 `parallel_tool_calls` 欄位）；給了就在每個請求帶 `"parallel_tool_calls": false`，只用於 `native` |
 | `--tool-timeout` | 60 秒（每次工具呼叫） |
 | `--policy` | 無（全部允許）；政策檔的路徑 |
 | `--approver` | `terminal`（另有 `approve`、`deny`；要有 `--policy`） |
@@ -1330,11 +1331,12 @@ System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，�
 ```bash
 uv run agent run --policy policies/per-tool.toml "Look up the restart backoff, then open a ticket."
 POLICY=policies/per-severity.toml APPROVER=deny scripts/agent-tasks.sh
+POLICY=policies/own-turn-allow.toml scripts/agent-tasks.sh host-ticket
 ```
 
-`scripts/agent-tasks.sh` 把環境變數 `POLICY`、`APPROVER`、`APPROVAL_TIMEOUT` 傳給 `agent run` 的 `--policy`、`--approver`、`--approval-timeout`，沒有設定時不傳（全部允許，與之前相同）。
+`scripts/agent-tasks.sh` 把環境變數 `POLICY`、`APPROVER`、`APPROVAL_TIMEOUT` 傳給 `agent run` 的 `--policy`、`--approver`、`--approval-timeout`，沒有設定時不傳（全部允許，與之前相同）。`PARALLEL_TOOL_CALLS=false` 傳 `--no-parallel-tool-calls`，其他非空的值以結束碼 2 停止。
 
-每個工具呼叫在參數通過 schema 檢查之後、送到 MCP server 之前經過檢查點（`agent/gate.py`）。沒有 `--policy` 時全部允許，與加入政策之前相同（`workload.gate` 記為 `{"name": "allow_all"}`）。有政策時由政策決定動作：`allow` 直接執行、`deny` 不執行、`ask` 暫停，等核准者決定。政策判定是純函式（`policy.Policy.evaluate`：工具名稱與參數進，動作與決定它的規則 `id` 出）；核准者是另一個可替換的介面，只在動作是 `ask` 時被呼叫。
+每個工具呼叫在參數通過 schema 檢查之後、送到 MCP server 之前經過檢查點（`agent/gate.py`）。沒有 `--policy` 時全部允許，與加入政策之前相同（`workload.gate` 記為 `{"name": "allow_all"}`）。有政策時由政策決定動作：`allow` 直接執行、`deny` 不執行、`ask` 暫停，等核准者決定。政策判定是純函式（`policy.Policy.evaluate`：工具名稱、參數與模型那則回覆中的呼叫數進，動作與決定它的規則 `id` 出，或是「這個呼叫必須單獨一輪」的結果 `SharesReply`）；核准者是另一個可替換的介面，只在動作是 `ask` 時被呼叫。
 
 **政策檔**是 TOML（`agent/policy.py`）：
 
@@ -1351,19 +1353,24 @@ id = "tickets-low"
 tools = ["create_ticket"]
 action = "allow"
 when.severity = { equals = "low" }       # 選填；也可以寫 { in = ["low", "medium"] }
+own_turn = true                          # 選填，預設 false：符合這條規則的呼叫必須是模型那則回覆中唯一的呼叫
 ```
 
 - 規則由上而下比對，第一條「工具符合且 `when` 的條件全部成立」的規則決定動作；沒有規則符合時用 `default`。決定的規則 `id`（或 `default`）記在紀錄中。
 - 條件只看工具 `inputSchema` 宣告的頂層參數，比對方式只有 `equals`（等於）與 `in`（屬於清單），值是字串、數字或布林。比較依 JSON 的值：布林不等於數字，整數 `3` 等於 `3.0`，陣列與物件不等於任何值。呼叫沒有帶這個參數時條件不成立，不套用工具的預設值（`search_docs` 省略 `k` 時，`when.k = { equals = 3 }` 不成立）。
 - 讀檔是嚴格的。下列問題都以結束碼 2 停止、不連線、不寫 run record，訊息指出檔案、第幾條規則（與它的 `id`）和欄位：不是合法的 TOML、缺 `default`、未知的動作、缺少或重複的 `id`、`id` 是 `default`、未知的欄位（包括 `regex` 之類未支援的比對方式與巢狀路徑）、`tools` 不是非空的名稱陣列或名稱重複、`in` 是空陣列、值不是純量。例如 `policies/x.toml: rule 2 (id 'tickets'): field 'action': unknown action 'alow' (expected one of allow, ask, deny)`。
 - 取得 `tools/list` 之後、第一次模型呼叫之前再對照一次：規則提到 server 沒有的工具、條件提到該工具 schema 沒有的參數、或條件的值不符合該參數的 schema（例如 `severity` 寫成不在列舉中的 `hgih`），同樣以結束碼 2 停止，執行目錄刪除。理由是 deny 規則裡的一個錯字不該變成默默放行；值的檢查是同一個理由，一個打錯的列舉值會讓條件永遠不成立。
-- `policies/` 附三份，給同一組任務在不同政策下比較：
+- `own_turn = true`（**單獨一輪**）：符合這條規則的呼叫，必須是模型那則回覆中唯一的工具呼叫。同一則回覆還有其他呼叫時（不論在前或在後、是什麼工具、有沒有通過參數檢查或其他規則），這個呼叫不執行、不問核准者，結果種類是 `own_turn_required`，模型收到一段說明，請它看過其他呼叫的結果後單獨再送一次。同一則回覆的其他呼叫照常處理；兩個都要求單獨的呼叫在同一則回覆時，兩個都不執行。單獨送來時照規則的 `action` 處理（`allow`、`ask`、`deny` 都可以）。值只能是布林，其他值以結束碼 2 停止。
+- 單獨一輪是規則**符合之後**的要求，不是規則**是否符合**的條件：比對仍是第一條符合的規則決定，這條規則要求單獨而呼叫不單獨時，結果是 `own_turn_required`，不會往下落到後面的規則或 `default`。另一種讀法（不單獨就當作不符合，繼續往下比對）會讓同一個呼叫的處理取決於後面恰好有哪些規則：例如後面有一條較寬的 `allow`，佔位字工單就從它放行，而改後面的規則時很難看出會影響這裡。測試以「後面還有一條也符合的規則」固定這個語意（`tests/test_agent_policy.py`）。
+- `policies/` 附五份，給同一組任務在不同政策下比較；前三份在 2026-12-03 的量測中以 sha256 引用，不再修改：
 
 | 檔案 | `search_docs`、`host_status` | `create_ticket` | 其他工具 |
 | --- | --- | --- | --- |
 | `per-tool.toml` | allow | ask | deny |
 | `per-severity.toml` | allow | `severity` 是 `low`：allow；`medium`、`high`、`critical`：ask | deny |
 | `no-tickets.toml` | allow | deny | deny |
+| `own-turn-allow.toml` | allow | 單獨一輪；單獨時 allow（無人值守的執行） | deny |
+| `own-turn-ask.toml` | allow | 單獨一輪；單獨時 ask | deny |
 
 `severity` 的列舉是 `low`、`medium`、`high`、`critical`（`agent/tools.py` 的 `SEVERITIES`）。`per-severity` 的分界在 `low` 與 `medium` 之間：`low` 是不要求任何人採取行動的紀錄，`medium` 以上要人處理，所以要人先看過。`scripts/agent-tasks.sh` 的十個任務中，`ticket` 與 `host-ticket` 開 `low`（直接允許），`lookup-ticket` 與 `step-limit` 開 `medium`、`conditional` 在磁碟超過 80% 時開 `high`（需核准）。
 
@@ -1402,27 +1409,44 @@ rejected
 - 逾時（`--approval-timeout`，預設 60 秒）與輸入結束（EOF，例如 Ctrl-D）都視為沒有核准。標準輸入或標準錯誤不是終端機時不等待也不放行，直接記為 `no_terminal`（標準錯誤也要是終端機，因為人要看得到提示）；在 VM 上以 `scripts/gcp/job.sh` 執行時就是這種情況（2026-12-03 的 `tool-noterm` 組），無人值守的執行要給 `--approver approve` 或 `deny`。
 - 逾時之後才打進來的字不會被當成答案。每次提示之前與逾時之後，以 `termios.tcflush(TCIFLUSH)` 丟掉終端機中已輸入但還沒讀取的內容，包括還沒按 Enter 的半行；所以逾時之前打了一半、逾時之後才按 Enter 的 `y`，以及兩次提示之間打的 `y`，都不會被下一次提示讀成核准。讀取以 `select` 等到截止時刻，逾時之後沒有留下等待輸入的執行緒。
 
-**同一輪的多個呼叫**依模型寫的順序逐一處理：前面的呼叫照常執行，輪到需要核准的呼叫時暫停，有了決定再處理下一個；被擋下的呼叫不影響同一輪的其他呼叫。核准者看到的參數是模型在同一則回覆中寫的，也就是在同一輪的查詢結果回來之前寫的；提示的「call 2 of 2 in the model's reply」標出這種情況。
+**同一輪的多個呼叫**依模型寫的順序逐一處理：前面的呼叫照常執行，輪到需要核准的呼叫時暫停，有了決定再處理下一個；被擋下的呼叫不影響同一輪的其他呼叫。核准者看到的參數是模型在同一則回覆中寫的，也就是在同一輪的查詢結果回來之前寫的；提示的「call 2 of 2 in the model's reply」標出這種情況。規則加上 `own_turn = true` 時，這種呼叫根本不會送到核准者面前：要等模型單獨再送一次，核准者看到的才是看過查詢結果之後寫的參數。
 
-**被擋下的呼叫**不送到 MCP server，模型拿到一段錯誤文字當作這個呼叫的結果。三種情況的文字不同，樣板是 `agent/gate.py` 的 `FEEDBACK`，全文記在 `workload.gate.feedback`；這些文字是實驗變數：
+**單獨一輪的代價**：每擋下一次，模型要多一次呼叫（一步）才能把呼叫單獨送出，所以更早碰到步數上限。步數上限 2 的 `step-limit` 任務中，第一步若同時送出查詢與工單，工單被擋下；第二步單獨送出的工單是最後一步的呼叫，依步數上限的規則不執行（`not_run`），執行以 `step_limit` 停止、沒有工單。模型被要求單獨重送之後，若下一輪又與其他呼叫一起送，會再被擋下一次、再多一步，直到它單獨送出或碰到步數上限；這個條件本身不限制次數。
+
+**被擋下的呼叫**不送到 MCP server，模型拿到一段錯誤文字當作這個呼叫的結果。四種情況的文字不同，樣板是 `agent/gate.py` 的 `FEEDBACK`，全文記在 `workload.gate.feedback`；這些文字是實驗變數：
 
 | 結果種類（`outcome`） | 情況 | 回給模型的文字 |
 | --- | --- | --- |
 | `policy_denied` | 政策的動作是 `deny` | `Error: the tool policy does not allow this call (rule {rule}), so it was not run. The same call will be refused again.` |
 | `approval_rejected` | 核准者拒絕（人或 `deny`） | `Error: the reviewer rejected this call, so it was not run.` 有理由時接 `The reviewer's reason: {reason}`，最後是 `The same call will be rejected again without asking.` |
 | `approval_missing` | 逾時、輸入結束、沒有終端機 | `Error: this call needs a reviewer's approval and nobody approved it, so it was not run.` |
+| `own_turn_required` | 規則要求單獨一輪，同一則回覆還有其他呼叫 | `Error: this call was not run because it came in the same reply as {others} other tool call(s), and the tool policy (rule {rule}) runs it only when it is the only tool call in a reply. Read the results of the other calls first, then send this call again on its own.` |
 
-**重送被拒絕的呼叫**：同一次執行中，與被拒絕的呼叫完全相同（同一個工具、相同的參數，鍵的順序不計）的呼叫直接再拒絕，不再問，紀錄的 `repeat_of` 是第一次被拒絕的呼叫 id，沒有 `agent.approval` span。理由：同一個呼叫已經看過並拒絕，反覆提示只會增加誤按核准的機會，模型重複同一個呼叫時也不必每次都等；回給模型的文字也這樣說。只記住明確的拒絕：逾時、輸入結束與沒有終端機之後，相同的呼叫會再問一次。政策拒絕本來就每次得到同樣的結果。
+`own_turn_required` 不是拒絕：文字不說「同樣的呼叫會再被拒絕」，因為單獨再送時照規則的動作處理。`{others}` 是同一則回覆中其他呼叫的數目。加入這個樣板之後，`workload.gate.feedback` 多一個鍵 `own_turn_required`，所以這個版本之前與之後、其他設定都相同的兩次執行，`runs diff` 多列出 `workload.gate.feedback.own_turn_required` 這一行。
+
+**重送被拒絕的呼叫**：同一次執行中，與被拒絕的呼叫完全相同（同一個工具、相同的參數，鍵的順序不計）的呼叫直接再拒絕，不再問，紀錄的 `repeat_of` 是第一次被拒絕的呼叫 id，沒有 `agent.approval` span。理由：同一個呼叫已經看過並拒絕，反覆提示只會增加誤按核准的機會，模型重複同一個呼叫時也不必每次都等；回給模型的文字也這樣說。只記住明確的拒絕：逾時、輸入結束與沒有終端機之後，相同的呼叫會再問一次。政策拒絕本來就每次得到同樣的結果。因單獨一輪而沒有執行的呼叫不算拒絕，不記住：同樣的呼叫單獨送來時照規則的動作處理（`ask` 時會問核准者）。反過來，已經被拒絕過的呼叫再與其他呼叫一起送來時，先得到 `own_turn_required`（單獨一輪的檢查在前），單獨送來時才直接再拒絕。
 
 **已知限制**：
 
 - 檢查只在 agent 這一端。MCP server 不知道政策，別的 client 直接呼叫 server（例如 `scripts/mcp-interop.py`）不受限制。
 - 工具定義的 `annotations`（例如 `create_ticket` 的 `readOnlyHint: false`）是 server 自己宣告的提示，政策不依賴它：哪個工具允許、要核准或拒絕，完全由政策檔決定。
-- 條件只看單一呼叫的頂層參數，不看同一輪的其他呼叫（例如「有副作用的呼叫必須單獨一輪」），也沒有 regex 或巢狀路徑。
+- 條件只看單一呼叫的頂層參數，沒有 regex 或巢狀路徑。看整則回覆的只有 `own_turn`，而且它只看呼叫的數目，不看其他呼叫是什麼；沒有「前面必須有某個工具的結果」之類的條件。
+- `own_turn` 確保的是呼叫在其他呼叫的結果回來之後才寫，不確保參數用了這些結果：模型單獨送出的工單仍可能是佔位字或猜的。
 - 核准介面只有終端機，剩餘時間不倒數。終端機只看標準輸入與標準錯誤，不開 `/dev/tty`。
 - 先前輸入是在印出提示之前丟掉的；丟掉之後、提示出現之前極短的時間內打進來的字，會被當成這一次的回答。
 
 以真的模型量測的結果見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)。
+
+#### 每則回覆只要一個呼叫：`parallel_tool_calls`
+
+```bash
+uv run agent run --no-parallel-tool-calls "Find the process using the most CPU, then open a ticket."
+PARALLEL_TOOL_CALLS=false scripts/agent-tasks.sh host-ticket
+```
+
+另一種作法是在請求中要求引擎每則回覆最多一個呼叫：`--no-parallel-tool-calls` 讓 `native` 格式的每個請求多帶 `"parallel_tool_calls": false`（放在 `tool_choice` 之後），並記在 `workload.tools.format.parallel_tool_calls`，所以與沒有這個旗標的執行比較時，`runs diff` 只列出這一行。沒有這個旗標時請求不帶這個欄位，與加入它之前逐位元相同。`prompt` 格式的請求沒有 `tools`，這個欄位對它沒有意義，所以與 `--tool-format prompt` 一起給時以結束碼 2 停止，不連線、不寫 run record。
+
+引擎是否接受這個欄位、是否真的只回一個呼叫，要在 VM 上量；loop 不依賴它：引擎仍回多個呼叫時，照常逐一處理。它與 `own_turn` 的差別是作用的位置：`parallel_tool_calls` 在模型產生之前要求，對所有工具都一樣；`own_turn` 在 client 端檢查，只對政策指定的呼叫，並把原因告訴模型。
 
 #### prompt 格式
 
@@ -1479,14 +1503,14 @@ uv run agent compare --since <第一個 run id>      # 或列出 run id
 | `workload.task` | 任務 |
 | `workload.system_prompt` | system message 全文與 SHA-256 |
 | `workload.request` | 每次模型呼叫的參數：`model`、`max_tokens`、`temperature`、`stream`；格式自己的欄位（`native` 的 `tool_choice`）記在 `workload.tools.format` |
-| `workload.tools` | tool call 格式（`format`：`name` 是 `native` 或 `prompt`，`prompt` 另記 system message 中工具說明的全文樣板 `instructions`）、`tools/list` 回傳的工具定義（`definitions`）與它的 SHA-256（以排序鍵、無空白的 JSON 計算） |
+| `workload.tools` | tool call 格式（`format`：`name` 是 `native` 或 `prompt`，`native` 有 `--no-parallel-tool-calls` 時另記 `parallel_tool_calls: false`，`prompt` 另記 system message 中工具說明的全文樣板 `instructions`）、`tools/list` 回傳的工具定義（`definitions`）與它的 SHA-256（以排序鍵、無空白的 JSON 計算） |
 | `workload.max_steps`、`workload.tool_timeout_s` | 步數上限、每次工具呼叫的逾時 |
 | `workload.gate` | 檢查點。沒有政策時是 `{"name": "allow_all"}`；有政策時 `name` 是 `policy`，`policy` 是政策檔的 `path`（照指令給的寫法）、`sha256`、全文 `text`，與解析後的 `default` 與 `rules`；`approver`（`terminal`、`approve`、`deny`）、`approval_timeout_s`、重送被拒絕的呼叫時的作法（`repeated_rejections`）與回給模型的文字樣板（`feedback`） |
 | `results.stop_reason`、`results.steps_taken`、`results.answer` | 停止原因（`answer`、`step_limit`、`model_error`）、步數、最終回答 |
-| `results.tool_calls`、`results.errors`、`results.tokens` | 工具呼叫數（包括被擋下的）；依種類的錯誤數（`malformed_call`（只在 `prompt` 格式）、`invalid_json`、`invalid_arguments`、`unknown_tool`、`policy_denied`、`approval_rejected`、`approval_missing`、`tool_error`、`timeout`、`protocol_error`、`transport_error`；這個版本之前的紀錄有 `denied`，沒有後三種檢查點的種類）；全部模型呼叫的 prompt 與 completion token 數 |
-| `results.gate_outcomes` | 檢查點各種決定的次數：`allow_all`（沒有政策）、`policy_allow`、`policy_deny`、`approved`、`rejected`、`timeout`、`input_closed`、`no_terminal`。參數沒通過檢查而沒走到檢查點的呼叫不算 |
+| `results.tool_calls`、`results.errors`、`results.tokens` | 工具呼叫數（包括被擋下的）；依種類的錯誤數（`malformed_call`（只在 `prompt` 格式）、`invalid_json`、`invalid_arguments`、`unknown_tool`、`policy_denied`、`own_turn_required`、`approval_rejected`、`approval_missing`、`tool_error`、`timeout`、`protocol_error`、`transport_error`；加入政策之前的紀錄有 `denied`，沒有檢查點的種類；加入單獨一輪之前的紀錄沒有 `own_turn_required`）；全部模型呼叫的 prompt 與 completion token 數 |
+| `results.gate_outcomes` | 檢查點各種決定的次數：`allow_all`（沒有政策）、`policy_allow`、`policy_deny`、`shared_reply`（規則要求單獨一輪而沒有單獨，沒有執行；之前的紀錄沒有這個鍵）、`approved`、`rejected`、`timeout`、`input_closed`、`no_terminal`。參數沒通過檢查而沒走到檢查點的呼叫不算 |
 | `results.time_ms` | 這次執行的時間依用途分開，單位毫秒：`run`（`agent.run` span）、`model`（全部 `chat.completions` span 的合計）、`approval`（全部 `agent.approval` span 的合計，即等待核准者的時間）、`tool_execution`（全部 `mcp.tools_call` span 的合計，即工具實際執行的時間） |
-| `results.steps[]` | 每一步的模型呼叫結果（`trace_id`、`error`、`finish_reason`、token 數）、模型的文字，以及每個工具呼叫：id、名稱、模型寫的參數原文、結果種類（`ok` 或錯誤種類，步數上限時是 `not_run`）、回給模型的文字、字元數、`gate`、`executed`、四個時間欄位與 span id。`gate` 是檢查點的決定：`outcome`（同 `results.gate_outcomes` 的種類），有政策時加上 `action`（`allow`、`ask`、`deny`）與 `rule`（規則的 `id` 或 `default`），問過核准者時加上 `approval`（`approver`、`decision`、拒絕的 `reason`、`waited_ms`，以及重送被拒絕的呼叫時的 `repeat_of`）；參數沒通過檢查時是 null。`executed` 是呼叫有沒有送到 MCP server |
+| `results.steps[]` | 每一步的模型呼叫結果（`trace_id`、`error`、`finish_reason`、token 數）、模型的文字，以及每個工具呼叫：id、名稱、模型寫的參數原文、結果種類（`ok` 或錯誤種類，步數上限時是 `not_run`）、回給模型的文字、字元數、`gate`、`executed`、四個時間欄位與 span id。`gate` 是檢查點的決定：`outcome`（同 `results.gate_outcomes` 的種類），有政策時加上 `action`（`allow`、`ask`、`deny`；`shared_reply` 時是規則單獨時的動作，這次沒有套用）與 `rule`（規則的 `id` 或 `default`），`shared_reply` 時加上 `calls_in_reply`（那則回覆的呼叫數，包括這一個），問過核准者時加上 `approval`（`approver`、`decision`、拒絕的 `reason`、`waited_ms`，以及重送被拒絕的呼叫時的 `repeat_of`）；參數沒通過檢查時是 null。`executed` 是呼叫有沒有送到 MCP server |
 | `results.messages` | 送給模型的完整對話：system（`prompt` 格式包括工具說明）、user、每一步的 assistant message 與結果（`native` 是 `tool` message，`prompt` 是 `user` message） |
 | `results.requests[]` | 每次模型呼叫的結果，與 `chat` 相同 |
 
@@ -1494,7 +1518,7 @@ uv run agent compare --since <第一個 run id>      # 或列出 run id
 
 設定相同的兩次 `agent run`，`runs diff` 印出 `identical`；回答、步數與工具結果都在 `results`，不比對。只換政策檔（或核准者、逾時）的兩次執行，`runs diff` 只列出 `workload.gate` 底下的欄位。同一個任務以兩種格式各跑一次，`runs diff` 只列出 `workload.tools.format` 底下的欄位（`workload.system_prompt` 記的是兩種格式共用的部分）。這個 commit 之前的 `native` 執行把 `tool_choice` 記在 `workload.request`，與之後的執行比較時會多出這兩行。
 
-Trace 是一棵樹：根是 `agent.run`（屬性有 `run_id`、步數上限與停止原因），底下依序是 `mcp.connect`（屬性 `mcp.protocol_version` 與 `mcp.negotiation`）、`mcp.tools_list`，以及每一步的 `chat.completions`（屬性 `agent.step`，底下的 span 與 `chat` 相同）與每個工具呼叫的 `agent.tool_call`。`agent.tool_call` 的屬性是 `agent.step`、`tool.name`、`tool.call_id`、`tool.arguments`（模型寫的原文，最多 2,000 字元）、`gate.outcome`（呼叫有走到檢查點時，種類同 `results.gate_outcomes`）、`policy.action` 與 `policy.rule`（有政策時）、`gate.repeat_of`（重送被拒絕的呼叫時）、`tool.outcome`、`tool.is_error`、`tool.executed`（有沒有送到 MCP server）與 `tool.result_chars`，span 的長度是整個呼叫的時間；失敗或被擋下的呼叫 `status` 是 `error`。它底下有兩種子 span：`agent.approval` 是等待核准者的那一段（屬性 `approval.approver`、`approval.timeout_s`、`policy.rule`、`approval.decision`（`approved`、`rejected`、`timeout`、`input_closed`、`no_terminal`）與 `approval.reason`），`mcp.tools_call` 是送到 MCP server 的那一段（屬性 `tool.name` 與 `tool.outcome`）。這個版本之前的 trace 在 `agent.tool_call` 上記的是 `policy.allowed`，沒有子 span。
+Trace 是一棵樹：根是 `agent.run`（屬性有 `run_id`、步數上限與停止原因），底下依序是 `mcp.connect`（屬性 `mcp.protocol_version` 與 `mcp.negotiation`）、`mcp.tools_list`，以及每一步的 `chat.completions`（屬性 `agent.step`，底下的 span 與 `chat` 相同）與每個工具呼叫的 `agent.tool_call`。`agent.tool_call` 的屬性是 `agent.step`、`tool.name`、`tool.call_id`、`tool.arguments`（模型寫的原文，最多 2,000 字元）、`gate.outcome`（呼叫有走到檢查點時，種類同 `results.gate_outcomes`）、`policy.action` 與 `policy.rule`（有政策時）、`gate.calls_in_reply`（`shared_reply` 時）、`gate.repeat_of`（重送被拒絕的呼叫時）、`tool.outcome`、`tool.is_error`、`tool.executed`（有沒有送到 MCP server）與 `tool.result_chars`，span 的長度是整個呼叫的時間；失敗或被擋下的呼叫 `status` 是 `error`。它底下有兩種子 span：`agent.approval` 是等待核准者的那一段（屬性 `approval.approver`、`approval.timeout_s`、`policy.rule`、`approval.decision`（`approved`、`rejected`、`timeout`、`input_closed`、`no_terminal`）與 `approval.reason`），`mcp.tools_call` 是送到 MCP server 的那一段（屬性 `tool.name` 與 `tool.outcome`）。這個版本之前的 trace 在 `agent.tool_call` 上記的是 `policy.allowed`，沒有子 span。
 
 #### 互通性檢查
 
@@ -2096,6 +2120,6 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 `tests/test_torch_memory_fraction.py` 以假的 `torch` 套件在子行程中檢查 `scripts/torch-memory-fraction/sitecustomize.py`：設定 `TORCH_CUDA_MEMORY_FRACTION` 時，份額在 CUDA 初始化時才設定，而不是在匯入時；沒設定時不匯入 Torch；值不在 0 到 1 之間或無法匯入 Torch 時行程結束，不會在沒有上限的情況下啟動。`tests/test_run_record.py` 另檢查 `infinity-cuda` 的 manifest 記錄 backend `cuda` 與這個變數。
 
-Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、印出的每一步與回答跳脫控制字元、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_agent_prompt_format.py` 以同一個假 chat endpoint 跑 `--tool-format prompt`：直接回答（請求沒有 `tools` 與 `tool_choice`，system message 列出三個工具）、一個呼叫、一則回覆中多個呼叫、呼叫前後的文字、標籤內不合法的 JSON、不存在的工具、因 `max_tokens` 沒有關上的標籤、步數上限、兩種格式的 `runs diff` 只有格式不同，以及 `parse_calls` 對各種寫法的讀法；也以兩種格式的紀錄檢查 `agent compare` 的配對、工單內容與合計，以及以 `--against` 比較同一種格式的兩組。`tests/test_agent_policy.py` 檢查政策檔：第一條符合的規則生效、預設動作、`equals` 與 `in` 條件、多個條件同時成立、沒有帶的參數、布林與數字不相等，讀檔的每一種拒絕（訊息指出規則與欄位），對照 `tools/list` 的拒絕（不存在的工具、參數與列舉值），以及附的三份政策。`tests/test_agent_gate.py` 檢查檢查點的決定與三段回給模型的文字、只在 `ask` 時呼叫核准者並把要送出的參數交給它、重送被拒絕的呼叫、兩種腳本核准者，並以標準函式庫的 `pty` 驅動終端機核准者：核准、附理由的拒絕、其他輸入重新提示、逾時、EOF、不是終端機、逾時之後與兩次提示之間打的字不被當成答案，以及含換行、ANSI 控制序列、C1 控制字元與雙向覆寫的參數在提示中以跳脫的 JSON 顯示、解析回來與原本相同。`tests/test_agent_gated_run.py` 以假的 chat endpoint 跑 `agent run --policy`：唯讀查詢直接執行、核准的工單寫入、被拒絕與政策拒絕的呼叫沒有送到假的 MCP server 也沒有寫入工單檔、沒有終端機時不等待、依嚴重度分級、重送被拒絕的呼叫、經 pty 的人工核准與拒絕與逾時（顯示的參數等於 server 收到的參數）、trace 的屬性與子 span、run record 的欄位與時間的拆分、`runs diff` 的 `identical` 與只換政策檔時只有 `workload.gate` 不同、旗標與政策檔的錯誤以結束碼 2 停止，以及 `agent compare` 讀新的紀錄與這個版本之前的紀錄。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
+Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、印出的每一步與回答跳脫控制字元、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_agent_prompt_format.py` 以同一個假 chat endpoint 跑 `--tool-format prompt`：直接回答（請求沒有 `tools` 與 `tool_choice`，system message 列出三個工具）、一個呼叫、一則回覆中多個呼叫、呼叫前後的文字、標籤內不合法的 JSON、不存在的工具、因 `max_tokens` 沒有關上的標籤、步數上限、兩種格式的 `runs diff` 只有格式不同，以及 `parse_calls` 對各種寫法的讀法；也以兩種格式的紀錄檢查 `agent compare` 的配對、工單內容與合計，以及以 `--against` 比較同一種格式的兩組。`tests/test_agent_policy.py` 檢查政策檔：第一條符合的規則生效、預設動作、`equals` 與 `in` 條件、多個條件同時成立、沒有帶的參數、布林與數字不相等，讀檔的每一種拒絕（訊息指出規則與欄位），對照 `tools/list` 的拒絕（不存在的工具、參數與列舉值），單獨一輪（唯一的呼叫、兩個呼叫、兩個都要求單獨、後面還有其他也符合的規則、三種動作、`false` 與省略相同），以及附的五份政策（前三份的 sha256 不變）。`tests/test_agent_gate.py` 檢查檢查點的決定與四段回給模型的文字、單獨一輪時不問核准者也不記住、只在 `ask` 時呼叫核准者並把要送出的參數交給它、重送被拒絕的呼叫、兩種腳本核准者，並以標準函式庫的 `pty` 驅動終端機核准者：核准、附理由的拒絕、其他輸入重新提示、逾時、EOF、不是終端機、逾時之後與兩次提示之間打的字不被當成答案，以及含換行、ANSI 控制序列、C1 控制字元與雙向覆寫的參數在提示中以跳脫的 JSON 顯示、解析回來與原本相同。`tests/test_agent_gated_run.py` 以假的 chat endpoint 跑 `agent run --policy`：唯讀查詢直接執行、核准的工單寫入、被拒絕與政策拒絕的呼叫沒有送到假的 MCP server 也沒有寫入工單檔、沒有終端機時不等待、依嚴重度分級、重送被拒絕的呼叫、經 pty 的人工核准與拒絕與逾時（顯示的參數等於 server 收到的參數）、trace 的屬性與子 span、run record 的欄位與時間的拆分、`runs diff` 的 `identical` 與只換政策檔時只有 `workload.gate` 不同、旗標與政策檔的錯誤以結束碼 2 停止，以及 `agent compare` 讀新的紀錄與這個版本之前的紀錄；單獨一輪：重現 `host-ticket` 的兩輪（第一輪查詢與佔位字工單、第二輪單獨的工單），檢查假的 MCP server 只收到查詢與第二輪的工單、工單檔只有那一張、核准者被呼叫的次數、trace 與紀錄的欄位，以及兩張工單同一輪、與不存在的工具同一輪、再次與其他呼叫一起送、步數上限 2、單獨時被拒絕之後的記憶、`agent compare` 與 `runs diff` 讀新舊紀錄。`tests/test_agent_loop.py` 另檢查 `--no-parallel-tool-calls`：預設的請求欄位與之前相同、有旗標時每個請求都帶 `parallel_tool_calls: false`、引擎仍回兩個呼叫時兩個都執行、與 `prompt` 格式一起給時停止。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
