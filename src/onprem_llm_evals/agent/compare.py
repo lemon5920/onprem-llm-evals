@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from onprem_llm_evals import jsonl
 from onprem_llm_evals.agent.gate import GATE_OUTCOMES
 from onprem_llm_evals.agent.loop import ERROR_KINDS
 from onprem_llm_evals.run_record import RUN_FILE, read_run
@@ -48,8 +49,7 @@ def _seconds(trace: Path) -> float | None:
     """The length of the run's root span, when the trace is there."""
     if not trace.exists():
         return None
-    for line in trace.read_text().splitlines():
-        span = json.loads(line)
+    for span in jsonl.read(trace):
         if span["parent_id"] is None:
             return (span["end_ns"] - span["start_ns"]) / 1e9
     return None

@@ -140,5 +140,5 @@ def agent_run(tmp_path, script, *extra, docs=None, host=None, raise_for=None, ta
         "--runs-dir", str(runs_dir), "--server-manifest", str(tmp_path / "no-manifest.json"), *extra,
     ], transport=routes)
     (run_dir,) = [path for path in runs_dir.iterdir()]
-    trace = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    trace = [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().split("\n") if line]
     return code, read_run(run_dir), trace, chat, routes

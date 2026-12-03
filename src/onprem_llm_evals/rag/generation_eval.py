@@ -14,7 +14,6 @@ The deterministic checks (`checks`) and the report tables are recomputed from
 the record, without a server or a model.
 """
 
-import json
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -23,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from onprem_llm_evals import jsonl
 from onprem_llm_evals.chat import ChatRequest, call, describe_server, request_result
 from onprem_llm_evals.host import memory_free_percent, swap_usage
 from onprem_llm_evals.load import percentile
@@ -473,4 +473,4 @@ def print_answers(
 
 
 def read_trace(run_dir: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in (run_dir / "trace.jsonl").read_text().splitlines()]
+    return jsonl.read(run_dir / "trace.jsonl")

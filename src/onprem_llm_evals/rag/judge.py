@@ -28,7 +28,6 @@ judge against the labels.
 """
 
 import hashlib
-import json
 import re
 import sys
 import time
@@ -39,6 +38,7 @@ from typing import Any
 
 import httpx
 
+from onprem_llm_evals import jsonl
 from onprem_llm_evals.chat import ChatRequest, call, describe_server
 from onprem_llm_evals.rag import prompt
 from onprem_llm_evals.rag.generation_eval import _groups, read_generation_run
@@ -137,7 +137,7 @@ def messages(question: str, fact: str, answer: str) -> list[dict[str, str]]:
 def read_facts(path: Path) -> tuple[dict[str, list[str]], dict[str, str]]:
     """Fact texts per English original, and the file's path and SHA-256."""
     data = path.read_bytes()
-    facts = {line["id"]: [f["fact"] for f in line["facts"]] for line in map(json.loads, data.decode().splitlines())}
+    facts = {line["id"]: [f["fact"] for f in line["facts"]] for line in jsonl.records(data.decode())}
     return facts, {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
 
 
@@ -220,7 +220,7 @@ async def judge(
         by_id = {q["id"]: q for q in generated}
         data = settings.control.read_bytes()
         control_file = {"path": str(settings.control), "sha256": hashlib.sha256(data).hexdigest()}
-        for line in map(json.loads, data.decode().splitlines()):
+        for line in jsonl.records(data.decode()):
             q = by_id[line["id"]]
             if sha256(q["answer"]) != line["answer_sha256"]:
                 raise ValueError(f"control {line['id']}: the generation run's answer is not the one the control names")
@@ -332,7 +332,7 @@ LABEL_KEYS = ("id", "fact_index", "fact", "language", "generation_run", "answer_
 
 
 def read_labels(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return jsonl.read(path)
 
 
 def check_labels(labels: list[dict[str, Any]], facts: dict[str, list[str]], entries: list[dict[str, Any]]) -> list[str]:

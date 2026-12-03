@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from onprem_llm_evals import jsonl
 from onprem_llm_evals.mcp.protocol import RUN_ID_META, CallContext, Tool, ToolResult, error_result, structured_result
 
 # search_docs
@@ -213,7 +214,7 @@ class TicketStore:
     def tickets(self) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        return [json.loads(line) for line in self.path.read_text().splitlines() if line.strip()]
+        return jsonl.read(self.path)
 
     def append(self, title: str, body: str, severity: str, run_id: str | None) -> dict[str, Any]:
         ticket = {

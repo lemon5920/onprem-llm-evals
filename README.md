@@ -1286,7 +1286,7 @@ agent run "TASK"   agent loop：LLM（:8000）⇄ MCP client ⇄ MCP server → 
 
 指令不經 shell 執行，stdin 關閉，環境只有 `PATH` 與 `LC_ALL=C`。逾時預設 10 秒（`--host-timeout`），stdout 保留前 4,000 字元（`--host-output-cap`），stderr 保留前 1,000 字元，超過時 `truncated` 為 true；`top_processes` 只留前 11 行是檢查本身的定義，不算截斷。Exit code 不是 0 時照實回報，不算工具錯誤；指令不存在或逾時是工具錯誤。`free` 與 `ps --sort` 是 Linux（procps）的寫法，在 macOS 上 `memory` 與 `top_processes` 會失敗，沒有 NVIDIA GPU 時 `gpu` 會失敗。執行指令的函式可以替換，測試以假的主機代替。
 
-`create_ticket` 把工單附加到 `.agent/tickets.jsonl`（`--ticket-store`，`.agent/` 不納入版控），一行一張，欄位是 `id`（依檔案中的順序，`TKT-0001` 起）、`created_at`（UTC）、`title`、`body`、`severity` 與 `run_id`。`run_id` 是建立這張工單的 agent 執行：`agent run` 在每個 `tools/call` 的 `_meta` 帶 `onprem-llm-evals/run_id`，其他 client 沒帶時是 `null`。檔案只附加、不修改；要從空的工單開始，給另一個檔案或刪除這個檔案。
+`create_ticket` 把工單附加到 `.agent/tickets.jsonl`（`--ticket-store`，`.agent/` 不納入版控），一行一張，欄位是 `id`（依檔案中的順序，`TKT-0001` 起）、`created_at`（UTC）、`title`、`body`、`severity` 與 `run_id`。`run_id` 是建立這張工單的 agent 執行：`agent run` 在每個 `tools/call` 的 `_meta` 帶 `onprem-llm-evals/run_id`，其他 client 沒帶時是 `null`。檔案只附加、不修改；要從空的工單開始，給另一個檔案或刪除這個檔案。每一行是一個以 `json.dumps(ensure_ascii=False)` 寫的 JSON 物件，以 `\n` 結束；標題或內容中的 U+0085、U+2028、U+2029 原樣寫入，所以讀取只在 `\n` 切行（`onprem_llm_evals/jsonl.py`，專案中讀 JSONL 的地方都用它），不用 `str.splitlines`。
 
 #### 執行
 

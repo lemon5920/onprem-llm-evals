@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from onprem_llm_evals import jsonl
 from onprem_llm_evals.rag.index import index_dir
 from onprem_llm_evals.rag.parse import Heading, heading_path
 
@@ -94,7 +95,7 @@ def read_bank_and_describe(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
     the file, so a run's recorded SHA-256 is that of the bank it scored."""
     data = path.read_bytes()
     entries = []
-    for number, line in enumerate(data.decode().splitlines(), start=1):
+    for number, line in enumerate(jsonl.lines(data.decode()), start=1):
         if line.strip():
             try:
                 entries.append(json.loads(line))
