@@ -1,10 +1,14 @@
 """The check before each tool call: a policy decides, and an approver answers when it asks.
 
 `ToolGate.check` runs after a call's arguments passed the tool's schema and
-before the call is sent. It returns one of four decisions:
+before the call is sent. It returns one of five decisions:
 
 - `Unchecked`: no policy (`AllowAll`); the call runs, as before policies existed.
 - `PolicyAllowed` / `PolicyDenied`: the policy's action was allow or deny.
+- `SharedReply`: the rule that matched requires the call to be the only one in
+  the model's reply, and it was not. The call is not run and nobody is asked;
+  the model is asked to send it again on its own. Not a refusal: the same call
+  sent alone later is decided by the rule's action.
 - `Asked`: the policy's action was ask, and the approver's `Answer` is one of
   `Approve`, `Reject` (with an optional reason), `TimedOut`, `InputClosed`,
   or `NoTerminal`. Only `Approve` lets the call run.
@@ -15,7 +19,7 @@ every call, for unattended runs, and says so in the record.
 
 A call identical to one rejected earlier in the same run (same tool, same
 arguments) is rejected again without asking; the decision names the call that
-was rejected first.
+was rejected first. A `SharedReply` is not remembered this way.
 """
 
 import asyncio
@@ -31,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, ClassVar, Protocol, TextIO
 
-from onprem_llm_evals.agent.policy import Action, Policy
+from onprem_llm_evals.agent.policy import Action, Policy, SharesReply
 from onprem_llm_evals.trace import Span, Tracer
 
 DEFAULT_APPROVAL_TIMEOUT_S = 60.0
@@ -51,6 +55,11 @@ FEEDBACK = {
         "The same call will be rejected again without asking."
     ),
     "approval_missing": "Error: this call needs a reviewer's approval and nobody approved it, so it was not run.",
+    "own_turn_required": (
+        "Error: this call was not run because it came in the same reply as {others} other tool call(s), "
+        "and the tool policy (rule {rule}) runs it only when it is the only tool call in a reply. "
+        "Read the results of the other calls first, then send this call again on its own."
+    ),
 }
 
 
@@ -107,6 +116,14 @@ class PolicyDenied:
 
 
 @dataclass(frozen=True)
+class SharedReply:
+    rule: str
+    alone_action: Action  # what the rule decides when the call comes alone
+    calls: int  # the tool calls in the reply, this one included
+    outcome: ClassVar[str] = "shared_reply"
+
+
+@dataclass(frozen=True)
 class Asked:
     rule: str
     approver: str  # the approver's name: terminal, approve, or deny
@@ -119,20 +136,24 @@ class Asked:
         return self.answer.kind
 
 
-GateDecision = Unchecked | PolicyAllowed | PolicyDenied | Asked
+GateDecision = Unchecked | PolicyAllowed | PolicyDenied | SharedReply | Asked
 GATE_OUTCOMES = (
-    "allow_all", "policy_allow", "policy_deny", "approved", "rejected", "timeout", "input_closed", "no_terminal",
+    "allow_all", "policy_allow", "policy_deny", "shared_reply",
+    "approved", "rejected", "timeout", "input_closed", "no_terminal",
 )
 
 
 def runs(decision: GateDecision) -> bool:
     if isinstance(decision, Asked):
         return isinstance(decision.answer, Approve)
-    return not isinstance(decision, PolicyDenied)
+    return not isinstance(decision, PolicyDenied | SharedReply)
 
 
 def action(decision: GateDecision) -> str | None:
-    """The policy's action behind a decision; None without a policy."""
+    """The policy's action behind a decision; None without a policy.
+
+    For a `SharedReply` it is the rule's action, which was not applied.
+    """
     match decision:
         case Unchecked():
             return None
@@ -140,6 +161,8 @@ def action(decision: GateDecision) -> str | None:
             return Action.ALLOW.value
         case PolicyDenied():
             return Action.DENY.value
+        case SharedReply(alone_action=alone):
+            return alone.value
         case Asked():
             return Action.ASK.value
 
@@ -149,6 +172,8 @@ def blocked(decision: GateDecision) -> tuple[str, str]:
     match decision:
         case PolicyDenied(rule=rule):
             return "policy_denied", FEEDBACK["policy_denied"].format(rule=rule)
+        case SharedReply(rule=rule, calls=calls):
+            return "own_turn_required", FEEDBACK["own_turn_required"].format(rule=rule, others=calls - 1)
         case Asked(answer=Reject(reason=reason)) if reason:
             return "approval_rejected", FEEDBACK["approval_rejected_with_reason"].format(reason=reason)
         case Asked(answer=Reject()):
@@ -164,6 +189,8 @@ def describe_decision(decision: GateDecision) -> dict[str, Any]:
     if isinstance(decision, Unchecked):
         return described
     described |= {"action": action(decision), "rule": decision.rule}
+    if isinstance(decision, SharedReply):
+        described["calls_in_reply"] = decision.calls
     if isinstance(decision, Asked):
         described["approval"] = {
             "approver": decision.approver,
@@ -223,7 +250,9 @@ class PolicyGate:
         self._rejected: dict[str, tuple[str, Reject]] = {}  # call key -> (first call id, its rejection)
 
     async def check(self, tool: str, arguments: dict[str, Any], place: CallPlace, tracer: Tracer, span: Span) -> GateDecision:
-        verdict = self.policy.evaluate(tool, arguments)
+        verdict = self.policy.evaluate(tool, arguments, place.count)
+        if isinstance(verdict, SharesReply):
+            return SharedReply(verdict.rule, verdict.alone_action, verdict.calls)
         if verdict.action is Action.ALLOW:
             return PolicyAllowed(verdict.rule)
         if verdict.action is Action.DENY:

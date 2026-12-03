@@ -117,7 +117,7 @@ def test_bad_arguments_and_unknown_tools_go_back_to_the_model_as_errors_and_are_
     assert [m["method"] for m in routes.mcp_messages].count("tools/call") == 0, "nothing invalid reached the server"
     assert record["results"]["errors"] == {
         "malformed_call": 0, "invalid_json": 1, "invalid_arguments": 2, "unknown_tool": 1,
-        "policy_denied": 0, "approval_rejected": 0, "approval_missing": 0, "tool_error": 0, "timeout": 0, "protocol_error": 0, "transport_error": 0,
+        "policy_denied": 0, "own_turn_required": 0, "approval_rejected": 0, "approval_missing": 0, "tool_error": 0, "timeout": 0, "protocol_error": 0, "transport_error": 0,
     }
     assert "     <- invalid_json: Error: the arguments are not valid JSON" in out
     spans = [s for s in trace if s["name"] == "agent.tool_call"]

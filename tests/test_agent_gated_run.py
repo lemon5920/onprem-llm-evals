@@ -72,7 +72,7 @@ def test_a_rejected_call_is_not_sent_and_the_model_is_told(tmp_path):
     results = record["results"]
     assert results["errors"]["approval_rejected"] == 1 and results["tool_calls"] == 2
     assert results["gate_outcomes"] == {
-        "allow_all": 0, "policy_allow": 1, "policy_deny": 0, "approved": 0, "rejected": 1,
+        "allow_all": 0, "policy_allow": 1, "policy_deny": 0, "shared_reply": 0, "approved": 0, "rejected": 1,
         "timeout": 0, "input_closed": 0, "no_terminal": 0,
     }
     write = results["steps"][0]["tool_calls"][1]
@@ -347,3 +347,169 @@ def test_compare_reads_records_from_before_policies(tmp_path, capsys):
     totals = {line[:20].strip(): line[20:].split() for line in out.split("== totals\n")[1].splitlines()[1:]}
     assert totals["denied"] == ["1", "0"] and totals["gate policy_allow"] == ["0", "1"]
     assert totals["approval seconds"] == ["0", "0"]
+
+
+OWN_TURN_ALLOW = str(POLICIES / "own-turn-allow.toml")
+OWN_TURN_ASK = str(POLICIES / "own-turn-ask.toml")
+PLACEHOLDER = {"title": "High CPU: [process_name]", "body": "[process_name] uses [cpu_share] of the CPU.", "severity": "low"}
+REAL = {"title": "High CPU: postgres", "body": "postgres uses 93.1% of the CPU.", "severity": "low"}
+
+
+def host_ticket(*later):
+    """The 2026-12-03 host-ticket reply (a read and a placeholder ticket together), then the replies in `later`."""
+    first = completion(None, [tool_call("host_status", {"check": "top_processes"}, "read"), tool_call("create_ticket", PLACEHOLDER, "early")])
+    return [first, *later]
+
+
+@pytest.fixture
+def counted(monkeypatch):
+    """Scripted approvers that count the requests they answer."""
+    requests = []
+
+    class Counting(gate.ScriptedApprover):
+        async def decide(self, request):
+            requests.append(request)
+            return await super().decide(request)
+    monkeypatch.setitem(cli.APPROVERS, "approve", lambda: Counting(approve=True))
+    monkeypatch.setitem(cli.APPROVERS, "deny", lambda: Counting(approve=False))
+    return requests
+
+
+@pytest.mark.parametrize(("policy_file", "outcome"), [(OWN_TURN_ALLOW, "policy_allow"), (OWN_TURN_ASK, "approved")])
+def test_a_ticket_sent_with_a_read_is_held_and_the_ticket_sent_alone_next_is_written(tmp_path, capsys, counted, policy_file, outcome):
+    script = host_ticket(completion(None, [tool_call("create_ticket", REAL, "alone")]), completion("Opened."))
+    code, record, trace, chat, routes = agent_run(tmp_path, script, "--policy", policy_file, "--approver", "approve")
+    assert code == 0
+    assert [(p["name"], p["arguments"]) for p in sent(routes)] == [("host_status", {"check": "top_processes"}), ("create_ticket", REAL)]
+    (ticket,) = stored(tmp_path)
+    assert {k: ticket[k] for k in REAL} == REAL, "the placeholder ticket was never written"
+    assert [(r.tool, r.arguments, r.place.count) for r in counted] == ([("create_ticket", REAL, 1)] if outcome == "approved" else [])
+
+    expected = gate.FEEDBACK["own_turn_required"].format(rule="tickets", others=1)
+    assert replies(chat, 1)["early"] == expected
+    assert replies(chat, 1)["read"].startswith("{")  # the read in the same reply ran
+
+    results = record["results"]
+    read, early = results["steps"][0]["tool_calls"]
+    (alone,) = results["steps"][1]["tool_calls"]
+    assert read["gate"]["outcome"] == "policy_allow" and read["executed"]
+    action = "allow" if outcome == "policy_allow" else "ask"
+    assert early["gate"] == {"outcome": "shared_reply", "action": action, "rule": "tickets", "calls_in_reply": 2}
+    assert (early["outcome"], early["executed"], early["execution_ms"], early["approval_ms"]) == ("own_turn_required", False, None, None)
+    assert alone["gate"]["outcome"] == outcome and alone["executed"] and alone["outcome"] == "ok"
+    if outcome == "approved":
+        assert alone["gate"]["approval"]["repeat_of"] is None
+    assert results["errors"]["own_turn_required"] == 1 and sum(results["errors"].values()) == 1
+    expected_outcomes = {"policy_allow": 1, "shared_reply": 1}
+    expected_outcomes[outcome] = expected_outcomes.get(outcome, 0) + 1
+    assert {k: n for k, n in results["gate_outcomes"].items() if n} == expected_outcomes
+    assert results["steps_taken"] == 3 and results["tool_calls"] == 3
+
+    (span,) = [s for s in spans_named(trace, "agent.tool_call") if s["attributes"]["tool.call_id"] == "early"]
+    assert span["status"] == "error"
+    assert {k: span["attributes"][k] for k in (
+        "gate.outcome", "gate.calls_in_reply", "policy.action", "policy.rule", "tool.outcome", "tool.executed")} == {
+        "gate.outcome": "shared_reply", "gate.calls_in_reply": 2, "policy.action": action, "policy.rule": "tickets",
+        "tool.outcome": "own_turn_required", "tool.executed": False,
+    }
+    assert [s for s in trace if s["parent_id"] == span["span_id"]] == []  # nobody asked, nothing sent
+
+    described = record["workload"]["gate"]
+    assert described["feedback"]["own_turn_required"] == gate.FEEDBACK["own_turn_required"]
+    assert described["policy"]["rules"][1] == {"id": "tickets", "tools": ["create_ticket"], "action": action, "own_turn": True}
+    out = capsys.readouterr().out
+    assert "     <- own_turn_required: Error: this call was not run because it came in the same reply as 1 other" in out
+
+
+def test_two_tickets_in_one_reply_are_both_held_and_the_read_between_them_runs(tmp_path, counted):
+    script = [
+        completion(None, [tool_call("create_ticket", PLACEHOLDER, "t1"), tool_call("host_status", {"check": "top_processes"}, "r"),
+                          tool_call("create_ticket", REAL, "t2")]),
+        completion("Will retry."),
+    ]
+    _, record, _, chat, routes = agent_run(tmp_path, script, "--policy", OWN_TURN_ASK, "--approver", "approve")
+    assert [p["name"] for p in sent(routes)] == ["host_status"] and stored(tmp_path) == [] and counted == []
+    calls = record["results"]["steps"][0]["tool_calls"]
+    assert [c["gate"]["outcome"] for c in calls] == ["shared_reply", "policy_allow", "shared_reply"]
+    assert replies(chat)["t1"] == replies(chat)["t2"] == gate.FEEDBACK["own_turn_required"].format(rule="tickets", others=2)
+
+
+def test_any_other_call_in_the_reply_counts_even_one_that_fails_before_the_gate(tmp_path, counted):
+    script = [
+        completion(None, [tool_call("no_such_tool", {}, "u"), tool_call("create_ticket", REAL, "t")]),
+        completion("ok"),
+    ]
+    _, record, _, _, routes = agent_run(tmp_path, script, "--policy", OWN_TURN_ALLOW)
+    assert sent(routes) == [] and stored(tmp_path) == []
+    unknown, ticket = record["results"]["steps"][0]["tool_calls"]
+    assert unknown["outcome"] == "unknown_tool" and unknown["gate"] is None
+    assert ticket["gate"]["outcome"] == "shared_reply"
+
+
+def test_a_ticket_sent_with_others_again_is_held_again_and_a_step_limit_of_two_leaves_no_ticket(tmp_path, counted):
+    script = host_ticket(
+        completion(None, [tool_call("host_status", {"check": "top_processes"}, "read2"), tool_call("create_ticket", REAL, "again")]),
+        completion("Gave up."),
+    )
+    code, record, _, _, routes = agent_run(tmp_path, script, "--policy", OWN_TURN_ALLOW)
+    assert code == 0 and [p["name"] for p in sent(routes)] == ["host_status", "host_status"] and stored(tmp_path) == []
+    assert record["results"]["errors"]["own_turn_required"] == 2
+
+    # The step-limit task: two model calls. The held ticket comes back in step 2 alone, which is the last step,
+    # so it is not run either (as for any call at the step limit) and the run stops at the limit.
+    script = host_ticket(completion(None, [tool_call("create_ticket", REAL, "alone")]))
+    code, record, _, _, routes = agent_run(tmp_path / "limit", script, "--policy", OWN_TURN_ALLOW, "--max-steps", "2")
+    assert code == 1 and record["results"]["stop_reason"] == "step_limit"
+    assert [p["name"] for p in sent(routes)] == ["host_status"] and stored(tmp_path / "limit") == []
+    (last,) = record["results"]["steps"][1]["tool_calls"]
+    assert last["outcome"] == "not_run" and "gate" not in last
+
+
+def test_a_held_call_sent_alone_and_rejected_is_remembered_from_then_on(tmp_path, counted):
+    script = host_ticket(
+        completion(None, [tool_call("create_ticket", PLACEHOLDER, "alone")]),
+        completion(None, [tool_call("create_ticket", PLACEHOLDER, "retry")]),
+        completion("Gave up."),
+    )
+    _, record, _, _, routes = agent_run(tmp_path, script, "--policy", OWN_TURN_ASK, "--approver", "deny")
+    assert [p["name"] for p in sent(routes)] == ["host_status"] and stored(tmp_path) == []
+    gates = [c["gate"] for step in record["results"]["steps"][:3] for c in step["tool_calls"]][1:]
+    assert [g["outcome"] for g in gates] == ["shared_reply", "rejected", "rejected"]
+    # The same arguments were held in step 1; the approver was still asked in step 2, and step 3 repeats step 2's rejection.
+    assert gates[1]["approval"]["repeat_of"] is None and gates[2]["approval"]["repeat_of"] == "alone"
+    assert len(counted) == 1
+
+
+def test_compare_shows_held_calls_and_counts_them_and_reads_older_records(tmp_path, capsys):
+    script = host_ticket(completion(None, [tool_call("create_ticket", REAL, "alone")]), completion("Opened."))
+    agent_run(tmp_path / "a", lookup_then_ticket(), "--policy", PER_TOOL, "--approver", "approve", task="Check and file")
+    agent_run(tmp_path / "b", script, "--policy", OWN_TURN_ALLOW, task="Check and file")
+    (old_dir,) = (tmp_path / "a" / "runs").iterdir()
+    path = old_dir / "run.json"
+    record = json.loads(path.read_text())
+    # A record from before this change: no shared_reply outcome and no own_turn_required error kind.
+    del record["results"]["gate_outcomes"]["shared_reply"]
+    del record["results"]["errors"]["own_turn_required"]
+    del record["workload"]["gate"]["feedback"]["own_turn_required"]
+    path.write_text(json.dumps(record))
+    capsys.readouterr()
+    runs_dir, (first, second) = collect(tmp_path, tmp_path / "a" / "runs", tmp_path / "b" / "runs")
+    assert cli.main(["compare", "--runs-dir", runs_dir, first, "--against", second]) == 0
+    out = capsys.readouterr().out
+    assert re.search(rf"  per-tool/approve +{first}  answer", out) and re.search(rf"  own-turn-allow/terminal +{second}  answer", out)
+    assert "host_status[policy_allow]:ok + create_ticket[approved]:ok | answer" in out
+    assert ("host_status[policy_allow]:ok + create_ticket[shared_reply]:own_turn_required | "
+            "create_ticket[policy_allow]:ok | answer") in out
+    assert len(re.findall(rf"ticket \S+ low {re.escape(repr(REAL['title']))}", out)) == 1
+    totals = {line[:20].strip(): line[20:].split() for line in out.split("== totals\n")[1].splitlines()[1:]}
+    assert totals["gate shared_reply"] == ["0", "1"] and totals["own_turn_required"] == ["0", "1"]
+    assert totals["tickets"] == ["1", "1"] and totals["steps"] == ["2", "3"]
+
+
+def test_runs_diff_between_a_record_from_before_and_after_shows_the_new_text_and_counts(tmp_path):
+    _, before, _, _, _ = agent_run(tmp_path / "a", lookup_then_ticket(), "--policy", PER_TOOL, "--approver", "deny")
+    _, after, _, _, _ = agent_run(tmp_path / "b", lookup_then_ticket(), "--policy", PER_TOOL, "--approver", "deny")
+    for record in (before, after):
+        record["environment"]["mcp_server"]["meta"]["onprem-llm-evals/settings"]["create_ticket"]["path"] = "tickets.jsonl"
+    del before["workload"]["gate"]["feedback"]["own_turn_required"]
+    assert [path for path, _, _ in runs.differences(before, after)] == ["workload.gate.feedback.own_turn_required"]

@@ -14,7 +14,7 @@ import pytest
 from onprem_llm_evals.agent import gate, policy
 from onprem_llm_evals.agent.gate import (
     Approve, ApprovalRequest, Asked, CallPlace, InputClosed, NoTerminal, PolicyAllowed, PolicyDenied, Reject,
-    ScriptedApprover, TerminalApprover, TerminalInput, TimedOut,
+    ScriptedApprover, SharedReply, TerminalApprover, TerminalInput, TimedOut,
 )
 from onprem_llm_evals.trace import Tracer
 
@@ -75,11 +75,11 @@ class Recorder:
         return self.answers.pop(0)
 
 
-def check(g, tool, arguments, call_id="c1"):
+def check(g, tool, arguments, call_id="c1", count=1):
     async def run():
         tracer = Tracer()
         with tracer.span("agent.tool_call") as span:
-            decision = await g.check(tool, arguments, CallPlace(call_id, 1, 1, 1), tracer, span)
+            decision = await g.check(tool, arguments, CallPlace(call_id, 1, 1, count), tracer, span)
         return decision, tracer.spans
     return asyncio.run(run())
 
@@ -124,9 +124,64 @@ def test_every_answer_but_approve_blocks_the_call_with_its_own_text(answer, kind
     assert gate.describe_decision(decision)["approval"]["decision"] == answer.kind
 
 
-def test_the_three_feedback_texts_differ():
-    texts = [gate.FEEDBACK[k] for k in ("policy_denied", "approval_rejected", "approval_missing")]
-    assert len(set(texts)) == 3
+def test_the_feedback_texts_differ():
+    texts = [gate.FEEDBACK[k] for k in ("policy_denied", "approval_rejected", "approval_missing", "own_turn_required")]
+    assert len(set(texts)) == 4
+
+
+OWN_TURN = policy.parse("""
+default = "deny"
+
+[[rule]]
+id = "reads"
+tools = ["host_status"]
+action = "allow"
+
+[[rule]]
+id = "tickets"
+tools = ["create_ticket"]
+action = "ask"
+own_turn = true
+""", "own.toml")
+
+
+def test_a_call_that_must_be_alone_but_shares_its_reply_is_held_without_asking():
+    approver = Recorder([])
+    decision, spans = check(gate.PolicyGate(OWN_TURN, approver), "create_ticket", TICKET, count=2)
+    assert decision == SharedReply("tickets", policy.Action.ASK, 2) and decision.outcome == "shared_reply"
+    assert not gate.runs(decision) and approver.requests == [] and [s.name for s in spans] == ["agent.tool_call"]
+    kind, text = gate.blocked(decision)
+    assert kind == "own_turn_required"
+    assert text == gate.FEEDBACK["own_turn_required"].format(rule="tickets", others=1)
+    assert "1 other tool call(s)" in text and "send this call again on its own" in text
+    assert gate.describe_decision(decision) == {"outcome": "shared_reply", "action": "ask", "rule": "tickets", "calls_in_reply": 2}
+
+
+def test_the_own_turn_text_does_not_say_the_call_will_be_refused_again():
+    text = gate.FEEDBACK["own_turn_required"]
+    assert "again without asking" not in text and "will be refused" not in text and "will be rejected" not in text
+
+
+def test_a_held_call_is_not_remembered_and_is_decided_by_its_action_when_it_comes_alone():
+    approver = Recorder([Reject(), Approve()])
+    g = gate.PolicyGate(OWN_TURN, approver)
+    held, _ = check(g, "create_ticket", TICKET, "a", count=3)
+    assert isinstance(held, SharedReply) and approver.requests == []
+    alone, spans = check(g, "create_ticket", TICKET, "b", count=1)
+    assert alone == Asked("tickets", "recorder", Reject(), waited_ms=alone.waited_ms)  # asked, not a repeat of "a"
+    assert [s.name for s in spans] == ["agent.tool_call", "agent.approval"]
+    # After a rejection, the same call sent with others is held again (the own-turn check comes first),
+    # and sent alone it is rejected again without asking.
+    assert isinstance(check(g, "create_ticket", TICKET, "c", count=2)[0], SharedReply)
+    again, _ = check(g, "create_ticket", TICKET, "d", count=1)
+    assert again.repeat_of == "b" and len(approver.requests) == 1
+
+
+def test_calls_the_own_turn_rule_does_not_match_are_decided_as_before_in_a_shared_reply():
+    approver = Recorder([])
+    g = gate.PolicyGate(OWN_TURN, approver)
+    assert check(g, "host_status", {"check": "top_processes"}, count=2)[0] == PolicyAllowed("reads")
+    assert check(g, "search_docs", {"query": "q"}, count=2)[0] == PolicyDenied("default")
 
 
 def test_an_identical_call_after_a_rejection_is_rejected_again_without_asking():

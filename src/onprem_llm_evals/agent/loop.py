@@ -9,8 +9,9 @@ replaceable without touching the loop:
   structured `tool_calls`; the prompt format (`prompt_format.PromptFormat`)
   describes the tools in the system message and parses the model's text.
 - `ToolGate` (`gate.py`): a check before each tool call runs. Without a
-  policy every call runs; with one, a call is allowed, refused, or held
-  for an approver's answer.
+  policy every call runs; with one, a call is allowed, refused, held for
+  an approver's answer, or held back because it must be the only call in
+  the model's reply and was not.
 
 Every model call and every tool call is a span under the run's root span; a
 tool call's wait for approval and its MCP request are spans under it.
@@ -48,7 +49,7 @@ PRINTED_RESULT_CHARS = 200
 
 ERROR_KINDS = (
     "malformed_call", "invalid_json", "invalid_arguments", "unknown_tool",
-    "policy_denied", "approval_rejected", "approval_missing",
+    "policy_denied", "own_turn_required", "approval_rejected", "approval_missing",
     "tool_error", "timeout", "protocol_error", "transport_error",
 )
 
@@ -327,6 +328,8 @@ class Agent:
         if not isinstance(decision, gates.Unchecked):
             span.attributes["policy.action"] = gates.action(decision)
             span.attributes["policy.rule"] = decision.rule
+        if isinstance(decision, gates.SharedReply):
+            span.attributes["gate.calls_in_reply"] = decision.calls
         if isinstance(decision, gates.Asked) and decision.repeat_of is not None:
             span.attributes["gate.repeat_of"] = decision.repeat_of
         if not gates.runs(decision):

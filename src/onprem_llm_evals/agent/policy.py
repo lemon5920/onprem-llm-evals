@@ -17,14 +17,22 @@ the tool's top-level arguments, all of which must hold: `{ equals = value }`
 or `{ in = [values] }`. A condition on an argument the call does not carry does
 not hold; tool defaults are not filled in.
 
+A rule with `own_turn = true` adds a requirement to the calls it matches: such
+a call must be the only tool call in the model's reply. Whether a rule matches
+does not depend on it, so a call in a reply with other calls is still decided
+by the first rule that matches it; when that rule requires its own turn, the
+result is `SharesReply` instead of the rule's action, and the call is not run.
+Alone in a reply, the call gets the rule's action as usual.
+
 Reading is strict: a missing `default`, an unknown action, a repeated rule id,
 or an unknown field is refused. Once the MCP server's tools are known, a rule
 that names a tool the server does not have, a condition on a parameter the
 tool's input schema does not declare, or a condition value the schema would
 refuse is refused too, so a typo cannot quietly make a rule match nothing.
 
-`Policy.evaluate` is pure: a tool name and validated arguments in, an action
-and the id of the rule that decided it (or `default`) out.
+`Policy.evaluate` is pure: a tool name, validated arguments, and the number of
+tool calls in the reply in; a `Verdict` (an action and the id of the rule that
+decided it, or `default`) or a `SharesReply` out.
 """
 
 import hashlib
@@ -38,7 +46,7 @@ from onprem_llm_evals.mcp import jsonschema
 
 DEFAULT_RULE = "default"
 TOP_FIELDS = ("default", "rule")
-RULE_FIELDS = ("id", "tools", "when", "action")
+RULE_FIELDS = ("id", "tools", "when", "action", "own_turn")
 OPERATORS = ("equals", "in")
 Scalar = str | int | float | bool
 
@@ -57,6 +65,14 @@ class PolicyError(Exception):
 class Verdict:
     action: Action
     rule: str  # the id of the rule that matched, or DEFAULT_RULE
+
+
+@dataclass(frozen=True)
+class SharesReply:
+    """The rule that matched requires the call to be alone in its reply, and the reply had other calls."""
+    rule: str
+    alone_action: Action  # the rule's action, which applies when the call comes alone
+    calls: int  # the tool calls in the reply, this one included
 
 
 @dataclass(frozen=True)
@@ -80,6 +96,7 @@ class Rule:
     tools: tuple[str, ...]
     conditions: tuple[Condition, ...]
     action: Action
+    own_turn: bool = False
 
     def matches(self, tool: str, arguments: dict[str, Any]) -> bool:
         return tool in self.tools and all(c.holds(arguments) for c in self.conditions)
@@ -88,6 +105,8 @@ class Rule:
         described: dict[str, Any] = {"id": self.id, "tools": list(self.tools), "action": str(self.action)}
         if self.conditions:
             described["when"] = {c.parameter: c.describe() for c in self.conditions}
+        if self.own_turn:
+            described["own_turn"] = True
         return described
 
 
@@ -98,9 +117,14 @@ class Policy:
     path: str
     text: str
 
-    def evaluate(self, tool: str, arguments: dict[str, Any]) -> Verdict:
+    def evaluate(self, tool: str, arguments: dict[str, Any], calls: int) -> Verdict | SharesReply:
+        """The decision for a call that is one of `calls` tool calls in the model's reply."""
+        if calls < 1:
+            raise ValueError(f"a reply with this call has at least one call, got {calls}")
         for rule in self.rules:
             if rule.matches(tool, arguments):
+                if rule.own_turn and calls > 1:
+                    return SharesReply(rule.id, rule.action, calls)
                 return Verdict(rule.action, rule.id)
         return Verdict(self.default, DEFAULT_RULE)
 
@@ -193,7 +217,11 @@ def _rule(table: Any, where: str) -> Rule:
     if not isinstance(when, dict):
         raise PolicyError(f"{where}: field 'when': must be a table of parameter conditions")
     conditions = tuple(_condition(name, spec, where) for name, spec in when.items())
-    return Rule(rule_id, tuple(tools), conditions, action)
+
+    own_turn = table.get("own_turn", False)
+    if not isinstance(own_turn, bool):
+        raise PolicyError(f"{where}: field 'own_turn': must be true or false")
+    return Rule(rule_id, tuple(tools), conditions, action, own_turn)
 
 
 def _condition(parameter: str, spec: Any, where: str) -> Condition:

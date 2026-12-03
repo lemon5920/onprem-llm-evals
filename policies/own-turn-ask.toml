@@ -1,0 +1,17 @@
+# Tickets in their own turn, approved by a person: the read-only tools run; a
+# ticket needs a person's approval, and is put to them only when it is the only
+# tool call in the model's reply. A ticket sent together with other calls is
+# not opened and nobody is asked; the model is asked to send it again on its
+# own. Any other tool is refused.
+default = "deny"
+
+[[rule]]
+id = "read-only"
+tools = ["search_docs", "host_status"]
+action = "allow"
+
+[[rule]]
+id = "tickets"
+tools = ["create_ticket"]
+action = "ask"
+own_turn = true

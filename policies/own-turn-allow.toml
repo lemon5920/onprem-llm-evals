@@ -1,0 +1,17 @@
+# Tickets in their own turn, unattended: the read-only tools run; a ticket is
+# opened without asking, but only when it is the only tool call in the model's
+# reply, so its text is written after the results of earlier calls are back.
+# A ticket sent together with other calls is not opened, and the model is asked
+# to send it again on its own. Any other tool is refused.
+default = "deny"
+
+[[rule]]
+id = "read-only"
+tools = ["search_docs", "host_status"]
+action = "allow"
+
+[[rule]]
+id = "tickets"
+tools = ["create_ticket"]
+action = "allow"
+own_turn = true
