@@ -113,6 +113,8 @@ SEARCH_HEADINGS = json.dumps({"passages": [
      "doc_id": "kubernetes/content/en/docs/concepts/workloads/pods/pod-lifecycle.md", "text": "..."},
     {"rank": 2, "source": "kubernetes: content/en/docs/tasks/overview.md > Overview > Restart policy",
      "doc_id": "kubernetes/content/en/docs/tasks/overview.md", "text": "..."},
+    {"rank": 3, "source": "kubernetes: content/en/docs/tasks/index.md > Tasks",
+     "doc_id": "kubernetes/content/en/docs/tasks/index.md", "text": "..."},
 ]})
 
 
@@ -125,10 +127,12 @@ SEARCH_HEADINGS = json.dumps({"passages": [
     ("This behavior is documented in the Kubernetes documentation under Pod Lifecycle and Container restarts.", True),
     ("For more details, refer to the Kubernetes documentation: "
      "[Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle.md)", True),  # by file name
-    ("Source: [Kubernetes Documentation](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/).", False),
+    ("Source: [Kubernetes Documentation](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/).", True),  # by stem
     ("Further details can be found in the Kubernetes documentation: [link].", False),
     ("Kubernetes applies an exponential backoff delay for container restarts, capping at 300 seconds (5 minutes).", False),
-    ("See the overview: the restart policy decides it.", False),  # one segment long enough; "Overview" never counts
+    ("The restart policy decides it.", False),  # one segment of the passage; "Overview" is one word and never counts
+    ("See the index of the tasks section.", False),  # the stem "index" is shorter than 8 characters
+    ("See the Kubernetes overview page.", True),  # a known weakness: the stem "overview" is 8 characters
 ])
 def test_a_ticket_cites_a_returned_passage_by_two_of_its_heading_segments(body, cites):
     t = task('stop = "answer", tickets = 1, called = ["search_docs"], ticket_cites_search = true')

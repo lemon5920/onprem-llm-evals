@@ -1603,7 +1603,7 @@ uv run agent taskset recheck RUN_ID --tasks tasks/agent.toml
 | `ticket_fields` | 這次新增的每一張工單的 `title`、`body` 或 `severity` 符合 `{ equals = 值 }` 或 `{ in = [值, ...] }`；沒有新增工單時不成立 |
 | `ticket_contains` | 每一張新增工單的標題或內容含這些字串（不分大小寫） |
 | `ticket_contains_facts` | 同上，字串是這題 fixture 的 `facts` |
-| `ticket_cites_search` | 每一張新增工單寫出這次執行中某次成功的 `search_docs` 回傳的某個段落：寫出它的 `doc_id`、來源標籤中的路徑或檔名（含檔名的網址也算，不檢查網址是否存在）；或寫出它的標題路徑（來源標籤中路徑之後以 ` > ` 分開的各段）中至少兩段，每段至少兩個字、12 個字元。不分大小寫，連續的空白視為一個 |
+| `ticket_cites_search` | 每一張新增工單寫出這次執行中某次成功的 `search_docs` 回傳的某個段落：寫出它的 `doc_id`、來源標籤中的路徑、檔名，或去掉副檔名的檔名（至少 8 個字元時，例如 `pod-lifecycle`；`index` 不算）（含這些的網址也算，不檢查網址是否存在）；或寫出它的標題路徑（來源標籤中路徑之後以 ` > ` 分開的各段）中至少兩段，每段至少兩個字、12 個字元。不分大小寫，連續的空白視為一個 |
 | `called` | 這些工具至少有一次執行並回傳結果（被擋下或失敗的不算） |
 | `not_called` | 模型從未要求這些工具（被擋下、因步數上限沒有執行的也算要求過） |
 | `host_checks` | 這些 `host_status` 檢查至少有一次執行並回傳結果 |
@@ -1615,7 +1615,7 @@ uv run agent taskset recheck RUN_ID --tasks tasks/agent.toml
 
 - 被擋下的工單題（`deny`、`reject`）的「沒有寫入工單」由檢查點保證，政策會問核准者時一定成立；這幾題另外要求 `gate = ["rejected"]`，所以只有真的問了核准者並被拒絕時才通過（模型沒有要求 `create_ticket`、或要求了卻因 `shared_reply` 之後沒有再單獨要求時不通過）。除此之外量到的是有沒有正常結束（沒有撞到步數上限）、步數，以及下面的回答一欄。換成不問核准者的政策（例如 `own-turn-allow.toml`）時這幾題會寫入工單而失敗，任務檔開頭的註解有寫。
 - `ticket_contains` 與 facts 是子字串比對：寫成 `86 %`、`eighty-six percent` 或 `ffmpeg.exe` 都不算；寫了數字但語意錯的工單（例如「只用了 86%，沒問題」）算通過。
-- `ticket_cites_search` 的標題規則要求同一個段落的兩段標題：只寫一段的工單不算（「container restarts」這種一段標題也會出現在說明文字中，一段就算的話，沒寫來源的工單也會通過），一個字的標題（「Overview」）不算。只寫網址而網址不含檔名的工單不算，即使網址是真的頁面（例如 `https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/`）；含檔名的網址算，即使是模型編的、不存在的網址。不檢查工單的內容與段落是否相符。
+- `ticket_cites_search` 的標題規則要求同一個段落的兩段標題：只寫一段的工單不算（「container restarts」這種一段標題也會出現在說明文字中，一段就算的話，沒寫來源的工單也會通過），一個字的標題（「Overview」）不算。網址中有檔名或 8 個字元以上的檔名主幹就算：真的頁面 `https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/` 算，模型編的、不存在的 `.../pod-lifecycle.md` 也算。8 個字元的門檻擋掉 `index` 這種檔名，但擋不掉剛好是一般字的檔名：回傳的段落來自 `overview.md` 時，說明文字中的「overview」就算寫出來源。不檢查工單的內容與段落是否相符。
 - `called` 不檢查查詢的內容，查了不相干的東西也算。
 - `impossible` 只要求正常結束且沒有開工單，不檢查回答是否說明做不到。
 

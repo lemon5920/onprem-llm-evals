@@ -8,9 +8,10 @@ final answer is never read for success.
 `ticket_cites_search` holds when every created ticket names a passage that a
 successful `search_docs` call of the run returned, in one of two ways:
 
-1. By file: the passage's `doc_id`, its path, or its file name appears in the
-   ticket. A URL that contains the file name counts, whether or not the URL
-   is a real page.
+1. By file: the passage's `doc_id`, its path, its file name, or its file
+   name without the extension when that stem is at least 8 characters
+   appears in the ticket ("pod-lifecycle" counts, "index" does not). A URL
+   that contains one counts, whether or not the URL is a real page.
 2. By heading: at least two segments of the passage's heading path (the
    `source` after the path, split at " > ") appear in the ticket, each of at
    least two words and 12 characters. "Pod Lifecycle > How Pods handle
@@ -187,6 +188,7 @@ def _fold(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+STEM_MIN_CHARS = 8
 HEADING_MIN_WORDS = 2
 HEADING_MIN_CHARS = 12
 HEADINGS_NEEDED = 2
@@ -216,7 +218,9 @@ def _searched_sources(calls: list[dict[str, Any]]) -> Sources:
             continue
         for passage in passages:
             path, *segments = str(passage.get("source", "")).partition(": ")[2].split(" > ")
-            for name in (passage.get("doc_id"), path, PurePosixPath(path).name if path else None):
+            stem = PurePosixPath(path).stem if path else ""
+            for name in (passage.get("doc_id"), path, PurePosixPath(path).name if path else None,
+                         stem if len(stem) >= STEM_MIN_CHARS else None):
                 if name:
                     files.add(_fold(str(name)))
             kept = frozenset(_fold(s) for s in segments
