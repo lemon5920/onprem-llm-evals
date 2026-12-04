@@ -18,6 +18,9 @@ ZONES=(
   us-east1-b us-east1-c us-east1-d
   us-west1-a us-west1-b us-west1-c
   us-east4-a us-east4-c
+  us-west4-a us-west4-c
+  northamerica-northeast1-b northamerica-northeast1-c
+  northamerica-northeast2-a northamerica-northeast2-b
 )
 BOOT_DISK_SIZE="100GB"
 BOOT_DISK_TYPE="pd-balanced"

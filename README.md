@@ -1954,8 +1954,8 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 #### 前置條件
 
 - 已安裝並登入 [gcloud CLI](https://cloud.google.com/sdk/docs/install)，帳號在目標專案有建立 VM 的權限，專案已啟用 Compute Engine API。
-- 專案的 `GPUS_ALL_REGIONS` 與下面每個區域（us-central1、us-east1、us-west1、us-east4）的 `NVIDIA_L4_GPUS` 配額至少 1。
-- VM 需要外部 IP：下載套件與權重要連外，SSH 也經由外部 IP。組織政策 `constraints/compute.vmExternalIpAccess` 禁止外部 IP 時，建立會失敗並印出這條限制，需要先為這台執行個體（`llm-evals-g2`）在下面十一個 zone 開例外。
+- 專案的 `GPUS_ALL_REGIONS` 與下面每個區域（us-central1、us-east1、us-west1、us-east4、us-west4、northamerica-northeast1、northamerica-northeast2）的 `NVIDIA_L4_GPUS` 配額至少 1。
+- VM 需要外部 IP：下載套件與權重要連外，SSH 也經由外部 IP。組織政策 `constraints/compute.vmExternalIpAccess` 禁止外部 IP 時，建立會失敗並印出這條限制，需要先為這台執行個體（`llm-evals-g2`）在下面十七個 zone 開例外。
 - 專案的防火牆允許 SSH（tcp:22）連入，例如 `default` 網路的 `default-allow-ssh`。腳本不開放其他 port。
 
 專案與帳號只從環境變數讀取，每個 `gcloud` 呼叫都明確帶 `--project` 與 `--account`，不讀 `gcloud config` 的預設值。沒設定時腳本報錯結束，結束碼為 2：
@@ -1973,7 +1973,7 @@ export GCP_ACCOUNT=<account-email>
 | --- | --- |
 | 執行個體名稱 | `llm-evals-g2` |
 | 機型 | `g2-standard-8`（8 vCPU、32 GB 記憶體、1 顆 L4），隨需（非 Spot） |
-| Zone | 依序嘗試 `us-central1-a`、`-b`、`-c`（Iowa），`us-east1-b`、`-c`、`-d`（South Carolina），`us-west1-a`、`-b`、`-c`（Oregon），`us-east4-a`、`-c`（Virginia），只有在缺貨時才換下一個 |
+| Zone | 依序嘗試 `us-central1-a`、`-b`、`-c`（Iowa），`us-east1-b`、`-c`、`-d`（South Carolina），`us-west1-a`、`-b`、`-c`（Oregon），`us-east4-a`、`-c`（Virginia），`us-west4-a`、`-c`（Las Vegas），`northamerica-northeast1-b`、`-c`（Montréal），`northamerica-northeast2-a`、`-b`（Toronto），只有在缺貨時才換下一個 |
 | 開機磁碟 | 100 GB `pd-balanced` |
 | 映像檔 | Deep Learning VM `common-cu129-ubuntu-2204-nvidia-580-v20261125`（專案 `deeplearning-platform-release`），固定映像檔名稱而不是 family |
 | 執行時間上限 | `--max-run-duration=6h`，到時自動停機（`STOP`，不刪除） |
