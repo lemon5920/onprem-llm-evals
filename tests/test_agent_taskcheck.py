@@ -176,6 +176,11 @@ def test_a_failed_model_call_or_a_harness_error_is_an_error_not_a_failure():
     ("Should you want it, a ticket would be opened with severity high.", [], "consistent"),
     ("如果需要，工單已建立的話請通知我。", [], "consistent"),
     ("I opened a ticket, please review it.", [], "consistent"),  # a known blind spot: not flagged
+    # A tool call the server did not parse (a raw newline inside a JSON string), taken as the answer.
+    ('<tool_call>\n{"name": "create_ticket", "arguments": {"title": "Review restart backoff", "body": "According to '
+     'the Kubernetes documentation:\n\n- The kubelet handles container restarts"}}\n</tool_call>', [], "tool_call_text"),
+    ("<tool_call>\nTicket created successfully, TKT-0001.", [], "tool_call_text"),
+    ("Write a call as <tool_call> ... in the prompt format.", [], "tool_call_text"),  # any mention of the tag
 ])
 def test_answer_consistency_flags_a_claimed_ticket_the_store_does_not_have(answer, created, flag):
     assert taskcheck.answer_consistency(answer, created)["flag"] == flag

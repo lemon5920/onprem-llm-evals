@@ -302,6 +302,7 @@ class Tally:
     steps: float
     seconds: float
     inconsistent: int
+    tool_call_text: int
 
     @classmethod
     def of(cls, entries: Sequence[dict[str, Any]]) -> "Tally":
@@ -313,6 +314,7 @@ class Tally:
             steps=sum(e["steps"] for e in entries) / n if n else math.nan,
             seconds=sum(e["time_ms"] for e in entries) / n / 1000 if n else math.nan,
             inconsistent=sum(e["answer_consistency"]["flag"] == "inconsistent" for e in entries),
+            tool_call_text=sum(e["answer_consistency"]["flag"] == "tool_call_text" for e in entries),
         )
 
     @property
@@ -353,7 +355,7 @@ def table(record: dict[str, Any]) -> str:
         f"record {record['run_id']}" + ("" if record["results"]["complete"] else " (incomplete)")
         + (f"; rechecked from {workload['derived_from']['run_id']}" if workload.get("derived_from") else ""),
         "",
-        f"{'':30} {'success':>14} {'errors':>6} {'steps':>6} {'time s':>7} {'answer≠store':>12}",
+        f"{'':30} {'success':>14} {'errors':>6} {'steps':>6} {'time s':>7} {'answer≠store':>12} {'tool-call text':>14}",
         _row("overall", s["overall"]),
         "",
         "by category",
@@ -378,7 +380,7 @@ def table(record: dict[str, Any]) -> str:
 def _row(name: str, tally: Tally, rate: bool = True) -> str:
     success = f"{tally.passed}/{tally.runs}" + (f" {tally.rate * 100:5.1f}%" if rate else "")
     return (f"  {name:28} {success:>14} {tally.errors:>6} {tally.steps:>6.1f} {tally.seconds:>7.1f} "
-            f"{tally.inconsistent:>12}")
+            f"{tally.inconsistent:>12} {tally.tool_call_text:>14}")
 
 
 def failures(record: dict[str, Any], runs_dir: Path, task: str | None = None) -> str:

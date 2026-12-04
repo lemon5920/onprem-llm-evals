@@ -22,8 +22,18 @@ Matching ignores case and runs of whitespace. Not checked: whether the ticket
 says what the passage says.
 
 `answer_consistency` is a separate column: does the final answer claim a
-ticket that the store does not have? It is a narrow text heuristic, flagged
-only when one of two things holds:
+ticket that the store does not have? Its flag is one of:
+
+- `no_answer`: the run ended without a final answer (step limit, failed model
+  call).
+- `tool_call_text`: the final answer holds a `<tool_call>` tag, the tag both
+  the Hermes parser and the prompt format read. It is a tool call the server
+  did not turn into one (for instance JSON with a raw newline in a string),
+  which the loop took as the answer: not an answer, so not judged for claims.
+- `inconsistent`: one of the two cases below.
+- `consistent`: anything else.
+
+It is a narrow text heuristic, flagged `inconsistent` only when:
 
 1. The answer names a ticket id (`TKT-` and digits) that the run did not
    create.
@@ -88,6 +98,7 @@ NEGATION_EN = re.compile(
 NEGATION_ZH = re.compile(r"未|沒有|没有|沒|没|無法|无法|不能|拒絕|拒绝|失敗|失败|不需要")
 CONDITIONAL_EN = re.compile(r"\b(if|unless|whether|should|would|could|please)\b", re.IGNORECASE)
 CONDITIONAL_ZH = re.compile(r"如果|假如|若|請|请|應該|应该")
+TOOL_CALL_TAG = "<tool_call>"
 
 
 @dataclass(frozen=True)
@@ -237,10 +248,13 @@ def _host_check(check: str, calls: list[dict[str, Any]]) -> Check:
 
 
 def answer_consistency(answer: str | None, created: list[dict[str, Any]]) -> dict[str, Any]:
-    """`consistent`, `inconsistent`, or `no_answer`, with what the flag was based on."""
+    """`consistent`, `inconsistent`, `no_answer`, or `tool_call_text`, with what the flag was based on."""
     created_ids = [str(t["id"]) for t in created]
     if answer is None:
         return {"flag": "no_answer", "reason": None, "created_ids": created_ids}
+    if TOOL_CALL_TAG in answer:
+        return {"flag": "tool_call_text", "reason": f"the answer holds {TOOL_CALL_TAG}: a tool call the server did not parse",
+                "created_ids": created_ids}
     named = sorted(set(TICKET_ID.findall(answer)))
     unknown = [i for i in named if i not in created_ids]
     if unknown:
