@@ -181,6 +181,12 @@ def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport |
     try:
         if docs is None:
             docs = tools_loop.run(open_docs(args, transport, stack))
+        needs_docs = [t.id for t in tasks.tasks if "search_docs" in t.expect.called or t.expect.ticket_cites_search]
+        if isinstance(docs, UnavailableDocsSearch) and needs_docs:
+            # Their failures would be the retrieval stack's, counted as the model's.
+            print(f"error: search_docs is unavailable, and these tasks need it: {', '.join(needs_docs)}; "
+                  "start the retrieval services or leave the tasks out with --only", file=sys.stderr)
+            return 2
         done = asyncio.run(_taskset_run(tasks, config, docs, tools_loop, args, transport))
     finally:
         tools_loop.run(stack.aclose())

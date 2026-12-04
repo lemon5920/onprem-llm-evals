@@ -273,7 +273,7 @@ def table(record: dict[str, Any]) -> str:
         + ('; parallel_tool_calls false' if workload['tool_format'].get('parallel_tool_calls') is False else ''),
         f"record {record['run_id']}" + ("" if record["results"]["complete"] else " (incomplete)"),
         "",
-        f"{'':24} {'success':>14} {'errors':>6} {'steps':>6} {'time s':>7} {'answer≠store':>12}",
+        f"{'':30} {'success':>14} {'errors':>6} {'steps':>6} {'time s':>7} {'answer≠store':>12}",
         _row("overall", s["overall"]),
         "",
         "by category",
@@ -297,7 +297,7 @@ def table(record: dict[str, Any]) -> str:
 
 def _row(name: str, tally: Tally, rate: bool = True) -> str:
     success = f"{tally.passed}/{tally.runs}" + (f" {tally.rate * 100:5.1f}%" if rate else "")
-    return (f"  {name:22} {success:>14} {tally.errors:>6} {tally.steps:>6.1f} {tally.seconds:>7.1f} "
+    return (f"  {name:28} {success:>14} {tally.errors:>6} {tally.steps:>6.1f} {tally.seconds:>7.1f} "
             f"{tally.inconsistent:>12}")
 
 

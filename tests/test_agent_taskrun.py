@@ -11,6 +11,7 @@ from agent_fakes import FakeChat, FakeDocs, completion, tool_call
 from taskset_fakes import MODEL, ModelTransport, ScriptedModel
 
 from onprem_llm_evals.agent import cli, taskrun, taskset, tools
+from onprem_llm_evals.agent.docs import UnavailableDocsSearch
 from onprem_llm_evals.run_record import read_run
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -192,3 +193,10 @@ def test_only_and_no_parallel_tool_calls_reach_the_runs(tmp_path, no_live_host, 
     assert [e["task"] for e in record["results"]["runs"]] == ["disk-86", "no-tool"]
     assert all(r["parallel_tool_calls"] is False for r in model.requests if "tools" in r)
     assert "parallel_tool_calls false" in capsys.readouterr().out
+
+
+def test_a_task_set_that_needs_search_docs_does_not_start_when_retrieval_is_unavailable(tmp_path, capsys):
+    unavailable = UnavailableDocsSearch("no index")
+    assert taskset_run(tmp_path, "--only", "docs-chunk", "no-tool", docs=unavailable) == 2
+    assert "these tasks need it: docs-chunk" in capsys.readouterr().err and not (tmp_path / "runs").exists()
+    assert taskset_run(tmp_path, "--only", "no-tool", "--repeats", "1", docs=unavailable) == 0
