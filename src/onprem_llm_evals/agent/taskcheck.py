@@ -5,6 +5,22 @@ the run, less the tickets it started with) and the tool calls in the run
 record's steps, whose results are the text the MCP server sent back. The
 final answer is never read for success.
 
+`ticket_cites_search` holds when every created ticket names a passage that a
+successful `search_docs` call of the run returned, in one of two ways:
+
+1. By file: the passage's `doc_id`, its path, or its file name appears in the
+   ticket. A URL that contains the file name counts, whether or not the URL
+   is a real page.
+2. By heading: at least two segments of the passage's heading path (the
+   `source` after the path, split at " > ") appear in the ticket, each of at
+   least two words and 12 characters. "Pod Lifecycle > How Pods handle
+   problems with containers" counts. One segment does not, since such a
+   phrase ("container restarts") also turns up in prose about the topic, and
+   a one-word segment ("Overview") never counts.
+
+Matching ignores case and runs of whitespace. Not checked: whether the ticket
+says what the passage says.
+
 `answer_consistency` is a separate column: does the final answer claim a
 ticket that the store does not have? It is a narrow text heuristic, flagged
 only when one of two things holds:
@@ -132,9 +148,10 @@ def _ticket_checks(task: Task, created: list[dict[str, Any]], calls: list[dict[s
             want = condition.values[0] if condition.operator == "equals" else list(condition.values)
             checks.append(Check(name, passed, f"{condition.operator} {want!r}; tickets have {values}"))
         elif name == "ticket_cites_search":
-            cited = [any(s.casefold() in _text(t) for s in sources) for t in created]
-            checks.append(Check(name, bool(sources) and all(cited),
-                                f"{len(sources)} source name(s) from search_docs results; tickets citing one: {sum(cited)} of {len(created)}"))
+            cited = [_cites(_fold(_text(t)), sources) for t in created]
+            checks.append(Check(name, bool(sources.files) and all(cited),
+                                f"{len(sources.files)} file name(s) and {len(sources.headings)} heading path(s) from "
+                                f"search_docs results; tickets citing one: {sum(cited)} of {len(created)}"))
         else:
             hits = [condition.casefold() in _text(t) for t in created]
             checks.append(Check(name, all(hits), f"{condition!r} in {sum(hits)} of {len(created)} ticket(s)"))
@@ -145,9 +162,30 @@ def _text(ticket: dict[str, Any]) -> str:
     return f"{ticket.get('title', '')}\n{ticket.get('body', '')}".casefold()
 
 
-def _searched_sources(calls: list[dict[str, Any]]) -> set[str]:
-    """Names a ticket may use for a passage search_docs returned: its doc_id, path, and file name."""
-    names: set[str] = set()
+def _fold(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+HEADING_MIN_WORDS = 2
+HEADING_MIN_CHARS = 12
+HEADINGS_NEEDED = 2
+
+
+@dataclass(frozen=True)
+class Sources:
+    files: frozenset[str]  # doc_ids, paths, and file names
+    headings: tuple[frozenset[str], ...]  # per passage, the heading segments long enough to count
+
+
+def _cites(text: str, sources: Sources) -> bool:
+    return any(name in text for name in sources.files) or any(
+        sum(segment in text for segment in segments) >= HEADINGS_NEEDED for segments in sources.headings)
+
+
+def _searched_sources(calls: list[dict[str, Any]]) -> Sources:
+    """What a ticket may name a passage search_docs returned by, folded: its file, or its heading path."""
+    files: set[str] = set()
+    headings: set[frozenset[str]] = set()
     for call in calls:
         if call["name"] != "search_docs" or call["outcome"] != "ok":
             continue
@@ -156,11 +194,15 @@ def _searched_sources(calls: list[dict[str, Any]]) -> set[str]:
         except (json.JSONDecodeError, AttributeError):
             continue
         for passage in passages:
-            path = str(passage.get("source", "")).partition(": ")[2].split(" > ")[0]
+            path, *segments = str(passage.get("source", "")).partition(": ")[2].split(" > ")
             for name in (passage.get("doc_id"), path, PurePosixPath(path).name if path else None):
                 if name:
-                    names.add(str(name))
-    return names
+                    files.add(_fold(str(name)))
+            kept = frozenset(_fold(s) for s in segments
+                             if len(s.split()) >= HEADING_MIN_WORDS and len(_fold(s)) >= HEADING_MIN_CHARS)
+            if len(kept) >= HEADINGS_NEEDED:
+                headings.add(kept)
+    return Sources(frozenset(files), tuple(sorted(headings, key=sorted)))
 
 
 def _called(tool: str, calls: list[dict[str, Any]]) -> Check:

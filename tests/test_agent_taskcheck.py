@@ -98,6 +98,35 @@ def test_a_ticket_cites_the_search_by_doc_id_path_or_file_name_returned_in_the_r
     assert names(taskcheck.evaluate(t, failed_search, [ticket(body="pod-lifecycle.md")]))["ticket_cites_search"] is False
 
 
+LIFECYCLE = "kubernetes: content/en/docs/concepts/workloads/pods/pod-lifecycle.md > Pod Lifecycle > How Pods handle problems with containers"
+SEARCH_HEADINGS = json.dumps({"passages": [
+    {"rank": 1, "source": f"{LIFECYCLE} > Container restarts > Individual container restart policy and rules",
+     "doc_id": "kubernetes/content/en/docs/concepts/workloads/pods/pod-lifecycle.md", "text": "..."},
+    {"rank": 2, "source": "kubernetes: content/en/docs/tasks/overview.md > Overview > Restart policy",
+     "doc_id": "kubernetes/content/en/docs/tasks/overview.md", "text": "..."},
+]})
+
+
+# Sentences from lookup-ticket tickets of 2026-12-04 task-set runs, against the sources those runs returned.
+@pytest.mark.parametrize(("body", "cites"), [
+    ("This behavior is detailed in the Kubernetes documentation under "
+     "'Pod Lifecycle > How Pods handle problems with containers > Container restarts'.", True),
+    ("This information can be found in the Kubernetes documentation under Pod Lifecycle > "
+     "How Pods handle problems with containers > Container restarts.", True),
+    ("This behavior is documented in the Kubernetes documentation under Pod Lifecycle and Container restarts.", True),
+    ("For more details, refer to the Kubernetes documentation: "
+     "[Pod Lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle.md)", True),  # by file name
+    ("Source: [Kubernetes Documentation](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/).", False),
+    ("Further details can be found in the Kubernetes documentation: [link].", False),
+    ("Kubernetes applies an exponential backoff delay for container restarts, capping at 300 seconds (5 minutes).", False),
+    ("See the overview: the restart policy decides it.", False),  # one segment long enough; "Overview" never counts
+])
+def test_a_ticket_cites_a_returned_passage_by_two_of_its_heading_segments(body, cites):
+    t = task('stop = "answer", tickets = 1, called = ["search_docs"], ticket_cites_search = true')
+    searched = record("answer", call("search_docs", {"query": "q"}, result=SEARCH_HEADINGS))
+    assert names(taskcheck.evaluate(t, searched, [ticket(body=body)]))["ticket_cites_search"] is cites
+
+
 def test_a_failed_model_call_or_a_harness_error_is_an_error_not_a_failure():
     t = task('stop = "answer", tickets = 0')
     assert taskcheck.evaluate(t, record("model_error"), []).outcome == "error"
