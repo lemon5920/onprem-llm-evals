@@ -7,6 +7,7 @@
     agent taskset report RUN_ID      the table of a task-set record again
     agent taskset failures RUN_ID    the runs of a task-set record that did not pass, with their traces
     agent taskset recheck RUN_ID     judge a task-set record's runs again from their records; no model, no tools
+    agent taskset classify RUN_ID... the runs that did not pass, grouped by kind of failure; offline
 
 Each `agent run` is one run: `runs/<run_id>/run.json` and `trace.jsonl`. A
 task set writes one such run per task and repeat, and a record of its own.
@@ -22,7 +23,7 @@ from pathlib import Path
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.agent import compare, gate, loop, policy, taskrun, taskset, tools
+from onprem_llm_evals.agent import compare, gate, loop, policy, taskfail, taskrun, taskset, tools
 from onprem_llm_evals.agent.runner import LLM_TIMEOUT, Environment, run_once
 from onprem_llm_evals.agent.prompt_format import PromptFormat
 from onprem_llm_evals.agent.docs import RetrievalDocsSearch, RetrievalSettings, UnavailableDocsSearch
@@ -140,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
     rechecking.add_argument("--tasks", type=Path, metavar="FILE",
                             help="judge with this task set (default: the task set text stored in the record)")
     rechecking.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    classifying = set_commands.add_parser(
+        "classify", help="group the runs that did not pass by kind of failure, and list the answers that do not "
+                         "match the ticket store; reads records only")
+    classifying.add_argument("run_ids", nargs="+", metavar="RUN_ID", help="task-set records (run or recheck)")
+    classifying.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
 
 
@@ -165,6 +171,13 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
 def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None, docs: tools.DocsSearch | None) -> int:
     if args.taskset_command == "recheck":
         return recheck(args)
+    if args.taskset_command == "classify":
+        try:
+            print(taskfail.report(taskfail.load(args.runs_dir, args.run_ids), args.runs_dir))
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        return 0
     if args.taskset_command != "run":
         try:
             record = taskrun.read_set(args.runs_dir, args.run_id)

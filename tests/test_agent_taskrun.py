@@ -283,3 +283,16 @@ def test_recheck_refuses_when_a_runs_record_or_ticket_store_is_missing(copied_se
     assert cli.main(["taskset", "recheck", record["run_id"], "--runs-dir", str(runs_dir)]) == 2
     assert f"cannot recheck {entry['task']} repeat {entry['repeat']}" in capsys.readouterr().err
     assert set(runs_dir.iterdir()) == before
+
+
+def test_classify_groups_the_failures_of_a_run_set_and_lists_what_no_rule_takes(two_repeats, capsys):
+    _, _, record, tmp_path, _ = two_repeats
+    assert cli.main(["taskset", "classify", record["run_id"], "--runs-dir", str(tmp_path / "runs")]) == 0
+    out = capsys.readouterr().out
+    failed = [e for e in record["results"]["runs"] if e["outcome"] != "pass"]
+    assert f"40 run(s) in 1 task-set record(s) ({record['run_id']}); {len(failed)} did not pass" in out
+    # The scripted model's host-ticket ticket leaves out the CPU share: no rule covers a missing fact.
+    unclassified = [e for e in failed if e["task"] == "host-ticket"]
+    assert unclassified and f"unclassified ({len(unclassified)}): no rule matched" in out
+    flagged = sum(e["answer_consistency"]["flag"] == "inconsistent" for e in record["results"]["runs"])
+    assert f"answer does not match the ticket store (not counted in the success rate): {flagged} run(s)" in out
