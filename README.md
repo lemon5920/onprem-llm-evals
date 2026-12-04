@@ -1553,6 +1553,8 @@ uv run agent taskset run --policy policies/own-turn-allow.toml --no-parallel-too
 uv run agent taskset report RUN_ID                          # 再印一次成功率表
 uv run agent taskset failures RUN_ID                        # 沒有通過的執行與它們的 trace
 uv run agent taskset failures RUN_ID --task disk-80
+uv run agent taskset recheck RUN_ID                         # 以紀錄中的任務檔重新判定，不呼叫模型與工具
+uv run agent taskset recheck RUN_ID --tasks tasks/agent.toml
 ```
 
 `agent taskset run` 需要 LLM server（與 `agent run` 相同）與 `search_docs` 的檢索服務（embedding server、Qdrant、重排序伺服器；旗標與 `agent serve` 相同）。不需要另外啟動 `agent serve`：每次執行在 127.0.0.1 的隨機 port 啟動自己的 MCP server，執行完就關閉。檢索服務開不起來，而選到的題目中有要求 `search_docs` 的（`called` 有它，或 `ticket_cites_search`）時，不開始執行，以結束碼 2 停止並列出這些題目：它們的失敗會是檢索服務的，卻會算成模型的。沒有這種題目時（例如以 `--only` 排除）照常執行，`search_docs` 與 `agent serve` 相同，每次回報錯誤。
@@ -1643,7 +1645,9 @@ uv run agent taskset failures RUN_ID --task disk-80
 
 `spread` 是同一個設定（模型、政策、temperature、任務檔都相同）只換 seed 重跑整套題目時，整體成功率在各輪之間的變動範圍。它不是信賴區間：只有 N 輪（預設 5）、每輪的成功率以 1/題數（20 題時 5 個百分點）為單位，而且同一個 seed 也不保證重現。兩個設定的整體成功率差距落在 `spread` 之內時，這次的量測分不出兩者。
 
-`agent taskset report RUN_ID` 從任務集的紀錄重印這張表，`agent taskset failures RUN_ID [--task 題目]` 列出 `fail` 與 `error` 的執行：題目、第幾次、seed、結果、停止原因、步數、回答一欄、不成立的條件與它的細節，以及 trace 的路徑（`runs/<run_id>/trace.jsonl`，同一個目錄的 `run.json` 有完整的訊息）。結束碼：沒有 `error` 時 0，有 `error` 時 1，任務檔、政策檔或旗標有錯、MCP server 無法使用、需要的檢索服務無法使用時 2。
+`agent taskset report RUN_ID` 從任務集的紀錄重印這張表，`agent taskset failures RUN_ID [--task 題目]` 列出 `fail` 與 `error` 的執行：題目、第幾次、seed、結果、停止原因、步數、回答一欄、不成立的條件與它的細節，以及 trace 的路徑（`runs/<run_id>/trace.jsonl`，同一個目錄的 `run.json` 有完整的訊息）。
+
+`agent taskset recheck RUN_ID` 不重跑，以每次執行存下的 run record 與工單檔重新判定（成功條件與回答一欄），用在改了判定規則或成功條件之後。預設用紀錄中存的任務檔全文，`--tasks` 改用指定的檔案。它不呼叫模型，也不執行工具；任何一次執行的 run record 或工單檔不在時拒絕執行（結束碼 2），不寫出任何東西。結果寫成一筆新的任務集紀錄（`command` 為 `agent taskset recheck`，有自己的 run_id），先印出結果或回答一欄改變的執行，再印成功率表；`report`、`failures` 與 `recheck` 都可以讀這筆紀錄。結束碼：沒有 `error` 時 0，有 `error` 時 1，任務檔、政策檔或旗標有錯、MCP server 無法使用、需要的檢索服務無法使用時 2。
 
 | `agent taskset run` 的旗標 | 預設值 |
 | --- | --- |
@@ -1672,6 +1676,8 @@ uv run agent taskset failures RUN_ID --task disk-80
 | `results.runs` | 每次執行：`task`、`category`、`repeat`、`seed`、`run_id`、`outcome`、`error`、`stop_reason`、`steps`、`time_ms`、`gate_outcomes`（不為 0 的）、`tickets_created`（id、標題、嚴重度）、`checks` 與 `failed_checks`（每個條件的名稱、是否成立、細節）、`answer_consistency`（`flag`、`reason`、`created_ids`） |
 
 Trace 中每次執行是 `agent.taskset` 下的一個 `agent.taskset.run` span，帶題目、第幾次、seed、run_id 與結果。工單檔放在任務集的紀錄目錄中（`runs/` 不納入版控）。
+
+`agent taskset recheck` 的紀錄與上表相同，`workload.task_set` 是判定用的任務檔，另有 `workload.derived_from`（來源紀錄的 `run_id` 與 `command`，以及工單檔所在的任務集 `tickets_of`）與 `results.changed`（結果或回答一欄改變的每次執行：`task`、`repeat`、`run_id`、`field` 為 `outcome` 或 `answer`、`from`、`to`）。Trace 是一個 `agent.taskset.recheck` span。
 
 ##### 題目
 

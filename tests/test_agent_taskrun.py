@@ -4,8 +4,10 @@ runs, seeds, isolation from the live host, the table, and the failure listing.""
 import contextlib
 import io
 import json
+import shutil
 from pathlib import Path
 
+import httpx
 import pytest
 from agent_fakes import FakeChat, FakeDocs, completion, tool_call
 from taskset_fakes import MODEL, ModelTransport, ScriptedModel
@@ -200,3 +202,74 @@ def test_a_task_set_that_needs_search_docs_does_not_start_when_retrieval_is_unav
     assert taskset_run(tmp_path, "--only", "docs-chunk", "no-tool", docs=unavailable) == 2
     assert "these tasks need it: docs-chunk" in capsys.readouterr().err and not (tmp_path / "runs").exists()
     assert taskset_run(tmp_path, "--only", "no-tool", "--repeats", "1", docs=unavailable) == 0
+
+
+@pytest.fixture
+def copied_set(two_repeats, tmp_path, monkeypatch):
+    """A copy of the two-repeat set's runs, with the model, network, and live host out of reach."""
+    _, _, record, set_tmp, _ = two_repeats
+    runs_dir = tmp_path / "runs"
+    shutil.copytree(set_tmp / "runs", runs_dir)
+    guard_live_host(monkeypatch)
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("recheck reached the network")
+    monkeypatch.setattr(httpx.Client, "send", no_network)
+    monkeypatch.setattr(httpx.AsyncClient, "send", no_network)
+    return record, runs_dir
+
+
+def rechecked(runs_dir):
+    return [read_run(d) for d in sorted(runs_dir.iterdir()) if read_run(d)["command"] == taskrun.RECHECK_COMMAND]
+
+
+def test_recheck_with_the_stored_task_set_reproduces_every_outcome_in_a_new_record(copied_set, capsys):
+    record, runs_dir = copied_set
+    assert cli.main(["taskset", "recheck", record["run_id"], "--runs-dir", str(runs_dir)]) == 0
+    (new,) = rechecked(runs_dir)
+    out = capsys.readouterr().out
+    assert out.startswith(f"rechecked 40 run(s) of {record['run_id']}; 0 change(s)")
+    assert taskrun.table(new) in out and f"rechecked from {record['run_id']}" in out
+    assert new["run_id"] != record["run_id"] and new["results"]["changed"] == []
+    assert new["workload"]["derived_from"] == {"run_id": record["run_id"], "command": taskrun.COMMAND,
+                                               "tickets_of": record["run_id"]}
+    assert new["workload"]["task_set"]["sha256"] == record["workload"]["task_set"]["sha256"]
+    strip = ("outcome", "failed_checks", "checks", "answer_consistency", "error")
+    assert [{k: e[k] for k in strip} for e in new["results"]["runs"]] == [
+        {k: e[k] for k in strip} for e in record["results"]["runs"]]
+    assert (runs_dir / new["run_id"] / "trace.jsonl").exists()
+
+
+def test_recheck_with_another_task_set_lists_the_changed_runs_and_can_itself_be_rechecked(copied_set, tmp_path, capsys):
+    record, runs_dir = copied_set
+    edited = tmp_path / "edited.toml"
+    text = Path(TASKS).read_text()
+    old = 'ticket_contains_facts = ["top_process", "top_cpu"]'
+    assert text.count(old) == 1
+    edited.write_text(text.replace(old, 'ticket_contains_facts = ["top_process"]'))
+    assert cli.main(["taskset", "recheck", record["run_id"], "--tasks", str(edited), "--runs-dir", str(runs_dir)]) == 0
+    (new,) = rechecked(runs_dir)
+    outcome_changes = [(c["task"], c["repeat"], c["from"], c["to"]) for c in new["results"]["changed"] if c["field"] == "outcome"]
+    assert outcome_changes == [("host-ticket", 1, "fail", "pass"), ("host-ticket", 2, "fail", "pass")]
+    assert "host-ticket repeat 1: outcome fail -> pass" in capsys.readouterr().out
+    assert new["workload"]["task_set"]["path"] == str(edited)
+    # A recheck of the recheck finds the ticket stores under the set that ran them.
+    assert cli.main(["taskset", "recheck", new["run_id"], "--runs-dir", str(runs_dir)]) == 0
+    second = [r for r in rechecked(runs_dir) if r["run_id"] != new["run_id"]][0]
+    assert second["workload"]["derived_from"]["tickets_of"] == record["run_id"] and second["results"]["changed"] == []
+    assert cli.main(["taskset", "failures", second["run_id"], "--runs-dir", str(runs_dir), "--task", "host-ticket"]) == 0
+    assert capsys.readouterr().out.strip().endswith("0 failed, 0 error(s), 2 passed")
+
+
+@pytest.mark.parametrize("missing", ["ticket store", "run record"])
+def test_recheck_refuses_when_a_runs_record_or_ticket_store_is_missing(copied_set, capsys, missing):
+    record, runs_dir = copied_set
+    entry = record["results"]["runs"][3]
+    if missing == "ticket store":
+        (runs_dir / record["run_id"] / "tickets" / f"{entry['task']}.r{entry['repeat']}.jsonl").unlink()
+    else:
+        (runs_dir / entry["run_id"] / "run.json").unlink()
+    before = set(runs_dir.iterdir())
+    assert cli.main(["taskset", "recheck", record["run_id"], "--runs-dir", str(runs_dir)]) == 2
+    assert f"cannot recheck {entry['task']} repeat {entry['repeat']}" in capsys.readouterr().err
+    assert set(runs_dir.iterdir()) == before

@@ -18,6 +18,11 @@ id, outcome, steps, time, gate outcomes, failed conditions, and answer
 consistency; it is rewritten after each run, with `complete: false` until
 the last one.
 
+`recheck` judges the runs of a task-set record again, from their stored run
+records and ticket stores, without the model or the tools: a new record
+(`command: agent taskset recheck`) that names the one it was derived from and
+lists the runs whose outcome or answer flag changed.
+
 Seeds: repeat r (1-based) of base seed B uses
 `int.from_bytes(sha256(f"taskset/{B}/{r}")[:4]) & 0x7fffffff` for every task,
 so repeat r of a set is one pass over all tasks with one seed, and two base
@@ -34,6 +39,7 @@ from typing import Any
 
 import httpx
 
+from onprem_llm_evals import jsonl
 from onprem_llm_evals.agent import gate, loop, policy, taskcheck, tools
 from onprem_llm_evals.agent.runner import Environment, run_once
 from onprem_llm_evals.agent.taskset import FixtureHost, Task, TaskSet
@@ -42,6 +48,8 @@ from onprem_llm_evals.run_record import SCHEMA_VERSION, new_run_dir, read_run, w
 from onprem_llm_evals.trace import Tracer
 
 COMMAND = "agent taskset run"
+RECHECK_COMMAND = "agent taskset recheck"
+FIXTURE_GAP = "host fixture gap"
 DEFAULT_REPEATS = 5
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_BASE_SEED = 0
@@ -144,7 +152,7 @@ async def _one(task: Task, repeat: int, seed: int, config: Config, docs: tools.D
     if done is None:
         return None
     created = store.tickets()[initial:]
-    harness_error = f"host fixture gap: {', '.join(' '.join(g) for g in host.gaps)}" if host.gaps else None
+    harness_error = f"{FIXTURE_GAP}: {', '.join(' '.join(g) for g in host.gaps)}" if host.gaps else None
     verdict = taskcheck.evaluate(task, done.record, created, harness_error)
     results = done.record["results"]
     return {
@@ -210,9 +218,80 @@ def _run_line(entry: dict[str, Any], index: int, total: int) -> str:
 
 def read_set(runs_dir: Path, run_id: str) -> dict[str, Any]:
     record = read_run(runs_dir / run_id)
-    if record.get("command") != COMMAND:
-        raise ValueError(f"{run_id} is a {record.get('command')!r} record, not {COMMAND!r}")
+    if record.get("command") not in (COMMAND, RECHECK_COMMAND):
+        raise ValueError(f"{run_id} is a {record.get('command')!r} record, not {COMMAND!r} or {RECHECK_COMMAND!r}")
     return record
+
+
+def tickets_dir(runs_dir: Path, record: dict[str, Any]) -> Path:
+    """Where the ticket stores of a task-set record's runs are: under the set that ran them."""
+    derived = record["workload"].get("derived_from")
+    return runs_dir / (derived["tickets_of"] if derived else record["run_id"]) / "tickets"
+
+
+def recheck(source: dict[str, Any], tasks: TaskSet, runs_dir: Path) -> tuple[Path, dict[str, Any]]:
+    """Every run of `source` judged again with `tasks`, from its run record and ticket store; nothing is re-run.
+
+    Raises ValueError, before anything is written, when a run's task is not in
+    `tasks` or its run record or ticket store is missing.
+    """
+    by_id = {task.id: task for task in tasks.tasks}
+    stores = tickets_dir(runs_dir, source)
+    entries, changed = [], []
+    tracer = Tracer()
+    with tracer.span("agent.taskset.recheck", attributes={"derived_from": source["run_id"]}) as span:
+        for old in source["results"]["runs"]:
+            task = by_id.get(old["task"])
+            if task is None:
+                raise ValueError(f"{tasks.path}: no task {old['task']!r}, which run {old['run_id']} ran")
+            run_path, store_path = runs_dir / old["run_id"], stores / f"{old['task']}.r{old['repeat']}.jsonl"
+            for path in (run_path / "run.json", store_path):
+                if not path.is_file():
+                    raise ValueError(f"cannot recheck {old['task']} repeat {old['repeat']}: {path} is missing")
+            run = read_run(run_path)
+            created = jsonl.read(store_path)[len(task.initial_tickets):]
+            gap = old["error"] if old["error"] and old["error"].startswith(FIXTURE_GAP) else None
+            verdict = taskcheck.evaluate(task, run, created, gap)
+            entry = {
+                **old,
+                "outcome": verdict.outcome,
+                "error": verdict.error,
+                "failed_checks": [c.describe() for c in verdict.failed()],
+                "checks": [c.describe() for c in verdict.checks],
+                "answer_consistency": taskcheck.answer_consistency(run["results"]["answer"], created),
+            }
+            entries.append(entry)
+            for field, value in (("outcome", lambda e: e["outcome"]), ("answer", lambda e: e["answer_consistency"]["flag"])):
+                if value(old) != value(entry):
+                    changed.append({"task": old["task"], "repeat": old["repeat"], "run_id": old["run_id"], "field": field,
+                                    "from": value(old), "to": value(entry)})
+        span.attributes.update({"runs": len(entries), "changed": len(changed)})
+    set_id, set_dir = new_run_dir(runs_dir, tracer)
+    workload = dict(source["workload"])
+    workload["task_set"] = {"path": tasks.path, "sha256": tasks.sha256, "text": tasks.text,
+                            "tasks": source["workload"]["task_set"]["tasks"]}
+    workload["derived_from"] = {"run_id": source["run_id"], "command": source["command"],
+                                "tickets_of": stores.parent.name}
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": set_id,
+        "command": RECHECK_COMMAND,
+        "started_at": tracer.started_at(),
+        "environment": source["environment"],
+        "workload": workload,
+        "results": {"complete": source["results"]["complete"], "runs": entries, "changed": changed},
+    }
+    write_run(set_dir, record, tracer)
+    return set_dir, record
+
+
+def changes(record: dict[str, Any]) -> str:
+    """The runs of a recheck record whose outcome or answer flag differs from the record it was derived from."""
+    lines = [f"rechecked {len(record['results']['runs'])} run(s) of {record['workload']['derived_from']['run_id']}; "
+             f"{len(record['results']['changed'])} change(s)"]
+    for c in record["results"]["changed"]:
+        lines.append(f"  {c['task']} repeat {c['repeat']}: {c['field']} {c['from']} -> {c['to']} ({c['run_id']})")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -271,7 +350,8 @@ def table(record: dict[str, Any]) -> str:
         f"temperature {workload['request']['temperature']:g}, base seed {workload['base_seed']}; "
         f"policy {workload['policy']['path']}"
         + ('; parallel_tool_calls false' if workload['tool_format'].get('parallel_tool_calls') is False else ''),
-        f"record {record['run_id']}" + ("" if record["results"]["complete"] else " (incomplete)"),
+        f"record {record['run_id']}" + ("" if record["results"]["complete"] else " (incomplete)")
+        + (f"; rechecked from {workload['derived_from']['run_id']}" if workload.get("derived_from") else ""),
         "",
         f"{'':30} {'success':>14} {'errors':>6} {'steps':>6} {'time s':>7} {'answer≠store':>12}",
         _row("overall", s["overall"]),

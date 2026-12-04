@@ -6,6 +6,7 @@
     agent taskset run  every task of a task set, N times each, from fixed state; a success table
     agent taskset report RUN_ID      the table of a task-set record again
     agent taskset failures RUN_ID    the runs of a task-set record that did not pass, with their traces
+    agent taskset recheck RUN_ID     judge a task-set record's runs again from their records; no model, no tools
 
 Each `agent run` is one run: `runs/<run_id>/run.json` and `trace.jsonl`. A
 task set writes one such run per task and repeat, and a record of its own.
@@ -130,6 +131,13 @@ def build_parser() -> argparse.ArgumentParser:
         reading.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
         if name == "failures":
             reading.add_argument("--task", metavar="TASK_ID", help="only this task's runs")
+    rechecking = set_commands.add_parser(
+        "recheck", help="judge every run of a task-set record again from its run record and ticket store; "
+                        "writes a new task-set record; never calls the model or the tools")
+    rechecking.add_argument("run_id", metavar="RUN_ID", help="the task set's own run id")
+    rechecking.add_argument("--tasks", type=Path, metavar="FILE",
+                            help="judge with this task set (default: the task set text stored in the record)")
+    rechecking.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
 
 
@@ -147,6 +155,8 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
 
 
 def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None, docs: tools.DocsSearch | None) -> int:
+    if args.taskset_command == "recheck":
+        return recheck(args)
     if args.taskset_command != "run":
         try:
             record = taskrun.read_set(args.runs_dir, args.run_id)
@@ -199,6 +209,22 @@ def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport |
     print(f"run_id={record['run_id']} dir={set_dir}")
     errors = sum(entry["outcome"] == "error" for entry in record["results"]["runs"])
     return 1 if errors else 0
+
+
+def recheck(args: argparse.Namespace) -> int:
+    try:
+        source = taskrun.read_set(args.runs_dir, args.run_id)
+        stored = source["workload"]["task_set"]
+        tasks = taskset.load(args.tasks) if args.tasks else taskset.parse(stored["text"], stored["path"])
+        set_dir, record = taskrun.recheck(source, tasks, args.runs_dir)
+    except (OSError, ValueError, taskset.TaskSetError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    print(taskrun.changes(record))
+    print()
+    print(taskrun.table(record))
+    print(f"run_id={record['run_id']} dir={set_dir}")
+    return 0
 
 
 async def _taskset_run(tasks: taskset.TaskSet, config: taskrun.Config, docs: tools.DocsSearch, tools_loop: LoopThread,
