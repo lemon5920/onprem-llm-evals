@@ -54,7 +54,7 @@ other are refused with a message naming the file, the task, and the field.
 import hashlib
 import tomllib
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -126,7 +126,6 @@ class TaskSet:
     path: str
     text: str
     tasks: tuple[Task, ...]
-    hosts: dict[str, HostFixture] = field(default_factory=dict)
 
     @property
     def sha256(self) -> str:
@@ -138,7 +137,7 @@ class TaskSet:
         unknown = [i for i in ids if i not in known]
         if unknown:
             raise TaskSetError(f"{self.path}: no task {unknown[0]!r} (tasks: {', '.join(sorted(known))})")
-        return TaskSet(self.path, self.text, tuple(t for t in self.tasks if t.id in ids), self.hosts)
+        return TaskSet(self.path, self.text, tuple(t for t in self.tasks if t.id in ids))
 
 
 def load(path: Path) -> TaskSet:
@@ -165,7 +164,7 @@ def parse(text: str, path: str = "<task set>") -> TaskSet:
         if any(task.id == seen.id for seen in tasks):
             raise TaskSetError(f"{path}: task {index} (id {task.id!r}): field 'id': repeats an earlier task's id")
         tasks.append(task)
-    return TaskSet(path, text, tuple(tasks), hosts)
+    return TaskSet(path, text, tuple(tasks))
 
 
 def _hosts(tables: Any, path: str) -> dict[str, HostFixture]:

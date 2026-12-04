@@ -201,7 +201,7 @@ def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport |
     return 1 if errors else 0
 
 
-async def _taskset_run(tasks: taskset.TaskSet, config: "taskrun.Config", docs: tools.DocsSearch, tools_loop: LoopThread,
+async def _taskset_run(tasks: taskset.TaskSet, config: taskrun.Config, docs: tools.DocsSearch, tools_loop: LoopThread,
                        args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None):
     async with httpx.AsyncClient(base_url=args.base_url, timeout=LLM_TIMEOUT, transport=transport) as llm:
         server, warning = await chat.describe_server(llm, args.server_manifest)
