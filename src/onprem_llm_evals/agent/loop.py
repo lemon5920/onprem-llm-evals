@@ -156,7 +156,6 @@ class AgentSettings:
     system_prompt: str = SYSTEM_PROMPT
     seed: int | None = None  # sent as the request's `seed` when given
 
-
     def __post_init__(self) -> None:
         if self.max_steps < 1:
             raise ValueError(f"the step limit must be at least 1, got {self.max_steps}")

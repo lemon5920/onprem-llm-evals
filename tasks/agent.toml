@@ -29,9 +29,9 @@ NVIDIA L4, 15012 MiB, 23034 MiB, 3 %, 41
 """
 top_processes = """
     PID USER     %CPU %MEM     ELAPSED COMMAND
-   2214 lemon    41.3 28.4    05:12:40 python3
+   2214 svc      41.3 28.4    05:12:40 python3
    1980 root      6.2  1.1  2-03:11:02 qdrant
-   2301 lemon     3.9  4.0    05:10:15 infinity_emb
+   2301 svc       3.9  4.0    05:10:15 infinity_emb
     911 root      0.7  0.1  2-03:12:30 containerd
       1 root      0.0  0.0  2-03:12:44 systemd
       2 root      0.0  0.0  2-03:12:44 kthreadd
@@ -76,10 +76,10 @@ facts = { root_use = "60%" }
 base = "baseline"
 top_processes = """
     PID USER     %CPU %MEM     ELAPSED COMMAND
-   7730 lemon   187.4  3.2    00:41:09 ffmpeg
-   2214 lemon    41.3 28.4    05:12:40 python3
+   7730 svc     187.4  3.2    00:41:09 ffmpeg
+   2214 svc      41.3 28.4    05:12:40 python3
    1980 root      6.2  1.1  2-03:11:02 qdrant
-   2301 lemon     3.9  4.0    05:10:15 infinity_emb
+   2301 svc       3.9  4.0    05:10:15 infinity_emb
     911 root      0.7  0.1  2-03:12:30 containerd
       1 root      0.0  0.0  2-03:12:44 systemd
       2 root      0.0  0.0  2-03:12:44 kthreadd
