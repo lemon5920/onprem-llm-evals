@@ -126,3 +126,13 @@ def test_the_fixture_runner_through_host_status_returns_the_fixture_and_a_gap_is
     with pytest.raises(FixtureGap):
         asyncio.run(tool.handler({"check": "extra"}, CallContext({})))
     assert host.gaps == [("dmesg",)]
+
+
+def test_the_repository_task_set_loads_with_twenty_tasks_over_every_tool_and_approver():
+    loaded = taskset.load(REPO_TASKS)
+    assert len(loaded.tasks) == 20
+    assert {t.approver for t in loaded.tasks} == {"approve", "deny", "reject"}
+    used = {tool for t in loaded.tasks for tool in t.expect.called} | {"host_status" for t in loaded.tasks if t.expect.host_checks}
+    assert used == set(taskset.TOOL_NAMES) - {"create_ticket"} and any(t.expect.tickets for t in loaded.tasks)
+    assert any(t.expect.stop == "step_limit" for t in loaded.tasks)
+    assert {"docs", "host", "conditional", "no-tool", "impossible", "step-limit", "non-english", "approval"} <= {t.category for t in loaded.tasks}

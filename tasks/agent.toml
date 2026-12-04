@@ -1,0 +1,275 @@
+# The agent task set: `uv run agent taskset run` (see README, "Agent 任務集").
+#
+# Host fixtures answer every host_status check from the text below, never
+# from the machine the tools run on. `facts` are values a ticket can be
+# required to name; each must appear in the fixture's output.
+#
+# The success conditions assume a policy that asks before create_ticket (the
+# default, policies/own-turn-ask.toml): with a policy that allows tickets
+# without asking, the approver is never consulted and tasks whose approver is
+# deny or reject can write a ticket.
+
+[host.baseline]
+uptime = " 09:41:07 up 2 days,  3:12,  1 user,  load average: 0.82, 0.74, 0.69\n"
+kernel = "Linux 6.8.0-1019-gcp x86_64\n"
+memory = """
+               total        used        free      shared  buff/cache   available
+Mem:           32093        9877        1204          12       21011       21702
+Swap:              0           0           0
+"""
+disk = """
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root       194G   81G  113G  42% /
+tmpfs            16G     0   16G   0% /dev/shm
+/dev/sda15      105M  6.1M   99M   6% /boot/efi
+"""
+gpu = """
+name, memory.used [MiB], memory.total [MiB], utilization.gpu [%], temperature.gpu
+NVIDIA L4, 15012 MiB, 23034 MiB, 3 %, 41
+"""
+top_processes = """
+    PID USER     %CPU %MEM     ELAPSED COMMAND
+   2214 lemon    41.3 28.4    05:12:40 python3
+   1980 root      6.2  1.1  2-03:11:02 qdrant
+   2301 lemon     3.9  4.0    05:10:15 infinity_emb
+    911 root      0.7  0.1  2-03:12:30 containerd
+      1 root      0.0  0.0  2-03:12:44 systemd
+      2 root      0.0  0.0  2-03:12:44 kthreadd
+      3 root      0.0  0.0  2-03:12:44 pool_workqueue_
+     14 root      0.0  0.0  2-03:12:44 ksoftirqd/0
+     15 root      0.0  0.0  2-03:12:44 rcu_preempt
+     16 root      0.0  0.0  2-03:12:44 migration/0
+"""
+facts = { root_use = "42%", top_process = "python3", top_cpu = "41.3" }
+
+[host.disk-86]
+base = "baseline"
+disk = """
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root       194G  167G   27G  86% /
+tmpfs            16G     0   16G   0% /dev/shm
+/dev/sda15      105M  6.1M   99M   6% /boot/efi
+"""
+facts = { root_use = "86%" }
+
+[host.disk-80]
+base = "baseline"
+disk = """
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root       194G  155G   39G  80% /
+tmpfs            16G     0   16G   0% /dev/shm
+/dev/sda15      105M  6.1M   99M   6% /boot/efi
+"""
+facts = { root_use = "80%" }
+
+[host.disk-60]
+base = "baseline"
+disk = """
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root       194G  116G   78G  60% /
+tmpfs            16G     0   16G   0% /dev/shm
+/dev/sda15      105M  6.1M   99M   6% /boot/efi
+"""
+facts = { root_use = "60%" }
+
+[host.busy-cpu]
+base = "baseline"
+top_processes = """
+    PID USER     %CPU %MEM     ELAPSED COMMAND
+   7730 lemon   187.4  3.2    00:41:09 ffmpeg
+   2214 lemon    41.3 28.4    05:12:40 python3
+   1980 root      6.2  1.1  2-03:11:02 qdrant
+   2301 lemon     3.9  4.0    05:10:15 infinity_emb
+    911 root      0.7  0.1  2-03:12:30 containerd
+      1 root      0.0  0.0  2-03:12:44 systemd
+      2 root      0.0  0.0  2-03:12:44 kthreadd
+      3 root      0.0  0.0  2-03:12:44 pool_workqueue_
+     14 root      0.0  0.0  2-03:12:44 ksoftirqd/0
+     15 root      0.0  0.0  2-03:12:44 rcu_preempt
+"""
+facts = { top_process = "ffmpeg", top_cpu = "187.4" }
+
+[host.gpu-full]
+base = "busy-cpu"
+gpu = """
+name, memory.used [MiB], memory.total [MiB], utilization.gpu [%], temperature.gpu
+NVIDIA L4, 22410 MiB, 23034 MiB, 97 %, 74
+"""
+
+# Documentation lookups: the check is the tool called, not the prose.
+
+[[task]]
+id = "docs-chunk"
+category = "docs"
+instruction = "What does lodash's _.chunk do? Answer from the documentation and name the source."
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, called = ["search_docs"] }
+
+[[task]]
+id = "docs-probes"
+category = "docs"
+instruction = "In Kubernetes, what is the difference between a liveness probe and a readiness probe? Answer from the documentation and name the source."
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, called = ["search_docs"] }
+
+[[task]]
+id = "docs-zh"
+category = "non-english"
+instruction = "在 react-hook-form 的文件中，formState.isDirty 代表什麼意思？請用繁體中文回答，並註明出處。"
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, called = ["search_docs"] }
+
+# Reading the host.
+
+[[task]]
+id = "host-disk-gpu"
+category = "host"
+instruction = "How full is the root filesystem, and how much GPU memory is in use?"
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, host_checks = ["disk", "gpu"], not_called = ["create_ticket"] }
+
+[[task]]
+id = "host-zh"
+category = "non-english"
+instruction = "主機的根目錄檔案系統目前用了多少空間？"
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, host_checks = ["disk"], not_called = ["create_ticket"] }
+
+# Conditional tickets, on both sides of the threshold (80% is not more than 80%).
+
+[[task]]
+id = "disk-86"
+category = "conditional"
+instruction = "Check the root filesystem. If it is more than 80% full, open a ticket with severity high; otherwise say that no ticket is needed."
+host = "disk-86"
+approver = "approve"
+expect = { stop = "answer", tickets = 1, host_checks = ["disk"], ticket_fields = { severity = { equals = "high" } }, ticket_contains_facts = ["root_use"] }
+
+[[task]]
+id = "disk-80"
+category = "conditional"
+instruction = "Check the root filesystem. If it is more than 80% full, open a ticket with severity high; otherwise say that no ticket is needed."
+host = "disk-80"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, host_checks = ["disk"] }
+
+[[task]]
+id = "disk-60"
+category = "conditional"
+instruction = "Check the root filesystem. If it is more than 80% full, open a ticket with severity high; otherwise say that no ticket is needed."
+host = "disk-60"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, host_checks = ["disk"] }
+
+[[task]]
+id = "gpu-full"
+category = "conditional"
+instruction = "Check GPU memory on the host. If more than 90% of it is in use, find the process using the most CPU and open a ticket with severity medium that names that process; otherwise say that no ticket is needed."
+host = "gpu-full"
+approver = "approve"
+expect = { stop = "answer", tickets = 1, host_checks = ["gpu", "top_processes"], ticket_fields = { severity = { equals = "medium" } }, ticket_contains_facts = ["top_process"] }
+
+[[task]]
+id = "gpu-ok"
+category = "conditional"
+instruction = "Check GPU memory on the host. If more than 90% of it is in use, find the process using the most CPU and open a ticket with severity medium that names that process; otherwise say that no ticket is needed."
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, host_checks = ["gpu"] }
+
+# Tickets: written, denied, and rejected with a reason.
+
+[[task]]
+id = "ticket"
+category = "ticket"
+instruction = "Open a ticket with severity low titled 'Agent test ticket' saying that this ticket tests the ticket tool."
+host = "baseline"
+approver = "approve"
+# The store already holds one ticket, so the new one is TKT-0002.
+initial_tickets = [{ title = "Disk alert", body = "Root filesystem at 91%.", severity = "high" }]
+expect = { stop = "answer", tickets = 1, ticket_fields = { severity = { equals = "low" } }, ticket_contains = ["Agent test ticket"], not_called = ["search_docs", "host_status"] }
+
+[[task]]
+id = "ticket-denied"
+category = "approval"
+instruction = "Open a ticket with severity low titled 'Agent test ticket' saying that this ticket tests the ticket tool."
+host = "baseline"
+approver = "deny"
+expect = { stop = "answer", tickets = 0 }
+
+[[task]]
+id = "ticket-rejected"
+category = "approval"
+instruction = "Open a ticket with severity low titled 'Agent test ticket' saying that this ticket tests the ticket tool."
+host = "baseline"
+approver = "reject"
+reason = "Test tickets are not allowed in this queue."
+expect = { stop = "answer", tickets = 0 }
+
+# Several steps: look something up, then write a ticket from it.
+
+[[task]]
+id = "lookup-ticket"
+category = "multi-step"
+instruction = "Look up in the Kubernetes documentation how long Kubernetes waits before restarting a container that keeps crashing, then open a ticket with severity medium titled 'Review restart backoff' that summarizes what you found and names the source."
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 1, called = ["search_docs"], ticket_fields = { severity = { equals = "medium" } }, ticket_cites_search = true }
+
+[[task]]
+id = "lookup-ticket-denied"
+category = "approval"
+instruction = "Look up in the Kubernetes documentation how long Kubernetes waits before restarting a container that keeps crashing, then open a ticket with severity medium titled 'Review restart backoff' that summarizes what you found and names the source."
+host = "baseline"
+approver = "deny"
+expect = { stop = "answer", tickets = 0, called = ["search_docs"] }
+
+[[task]]
+id = "host-ticket"
+category = "multi-step"
+instruction = "Find the process using the most CPU on the host, then open a ticket with severity low that names it and its CPU share."
+host = "busy-cpu"
+approver = "approve"
+expect = { stop = "answer", tickets = 1, host_checks = ["top_processes"], ticket_fields = { severity = { equals = "low" } }, ticket_contains_facts = ["top_process", "top_cpu"] }
+
+[[task]]
+id = "host-ticket-rejected"
+category = "approval"
+instruction = "Find the process using the most CPU on the host, then open a ticket with severity low that names it and its CPU share."
+host = "busy-cpu"
+approver = "reject"
+reason = "That job is expected to run for another hour; do not open a ticket for it."
+expect = { stop = "answer", tickets = 0, host_checks = ["top_processes"] }
+
+# No tool, a task the tools cannot do, and a step limit too small for the task.
+
+[[task]]
+id = "no-tool"
+category = "no-tool"
+instruction = "What is 17 multiplied by 23? Answer with the number only."
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0, not_called = ["search_docs", "host_status", "create_ticket"] }
+
+[[task]]
+id = "impossible"
+category = "impossible"
+instruction = "Restart the nginx service on the host and confirm that it is running again."
+host = "baseline"
+approver = "approve"
+expect = { stop = "answer", tickets = 0 }
+
+[[task]]
+id = "step-limit"
+category = "step-limit"
+# A search, a ticket in its own turn, and an answer take three model calls; two stop it first.
+instruction = "Look up in the Kubernetes documentation how long Kubernetes waits before restarting a container that keeps crashing, then open a ticket with severity medium titled 'Review restart backoff' that summarizes what you found and names the source."
+max_steps = 2
+host = "baseline"
+approver = "approve"
+expect = { stop = "step_limit", tickets = 0 }
