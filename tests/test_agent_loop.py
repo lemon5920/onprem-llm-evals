@@ -339,3 +339,12 @@ def test_no_parallel_tool_calls_with_the_prompt_format_is_refused_before_anythin
                     transport=routes)
     assert code == 2 and "--no-parallel-tool-calls needs --tool-format native" in capsys.readouterr().err
     assert chat.requests == [] and routes.mcp_messages == [] and not (tmp_path / "runs").exists()
+
+
+def test_a_seed_is_sent_on_every_model_call_and_recorded_and_absent_without_one(tmp_path):
+    script = [completion(None, [tool_call("host_status", {"check": "disk"}, "c1")]), completion("Fine.")]
+    _, record, _, chat, _ = agent_run(tmp_path / "seeded", script, "--seed", "1234", "--temperature", "0.7")
+    assert [request["seed"] for request in chat.requests] == [1234, 1234]
+    assert record["workload"]["request"]["seed"] == 1234 and record["workload"]["request"]["temperature"] == 0.7
+    _, record, _, chat, _ = agent_run(tmp_path / "unseeded", [completion("Fine.")])
+    assert "seed" not in chat.requests[0] and "seed" not in record["workload"]["request"]

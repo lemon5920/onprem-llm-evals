@@ -154,6 +154,8 @@ class AgentSettings:
     max_steps: int = DEFAULT_MAX_STEPS
     tool_timeout_s: float = DEFAULT_TOOL_TIMEOUT_S
     system_prompt: str = SYSTEM_PROMPT
+    seed: int | None = None  # sent as the request's `seed` when given
+
 
     def __post_init__(self) -> None:
         if self.max_steps < 1:
@@ -163,9 +165,12 @@ class AgentSettings:
         self, messages: list[AnyMessage], tools: list[dict[str, Any]] | None = None, options: dict[str, Any] | None = None,
     ) -> ChatRequest:
         """A chat request; the tool format adds `tools` and its own fields such as `tool_choice`."""
+        sent = dict(options or {})
+        if self.seed is not None:
+            sent["seed"] = self.seed
         return ChatRequest(
             model=self.model, messages=messages, max_tokens=self.max_tokens,
-            temperature=self.temperature, stream=False, options=dict(options or {}), tools=tools,
+            temperature=self.temperature, stream=False, options=sent, tools=tools,
         )
 
 
