@@ -87,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
                           "approve or deny (every call, for unattended runs); needs --policy")
     run.add_argument("--approval-timeout", type=float, metavar="SECONDS",
                      help=f"seconds to wait for a person's answer (default {gate.DEFAULT_APPROVAL_TIMEOUT_S:g}); needs --policy")
+    add_feedback_flag(run, "; a version other than current needs --policy")
     run.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     run.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
 
@@ -120,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     set_run.add_argument("--policy", type=Path, default=DEFAULT_TASKSET_POLICY, metavar="FILE",
                          help="the tool policy; each task's approver answers when it asks")
     set_run.add_argument("--approval-timeout", type=float, default=gate.DEFAULT_APPROVAL_TIMEOUT_S, metavar="SECONDS")
+    add_feedback_flag(set_run)
     set_run.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     add_index_flags(set_run, collection=DEFAULT_COLLECTION)  # also --runs-dir
     set_run.add_argument("--depth", type=int, default=DEFAULT_DEPTH)
@@ -139,6 +141,12 @@ def build_parser() -> argparse.ArgumentParser:
                             help="judge with this task set (default: the task set text stored in the record)")
     rechecking.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
+
+
+def add_feedback_flag(parser: argparse.ArgumentParser, needs: str = "") -> None:
+    parser.add_argument("--feedback", choices=list(gate.FEEDBACK_VERSIONS), default=gate.DEFAULT_FEEDBACK,
+                        help="the version of the text a blocked tool call returns to the model "
+                             f"(default {gate.DEFAULT_FEEDBACK}){needs}")
 
 
 def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | None = None,
@@ -184,7 +192,7 @@ def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport |
     config = taskrun.Config(
         settings=settings, make_format=lambda: build_format(args), parallel_tool_calls_off=args.no_parallel_tool_calls,
         policy=rules, policy_path=args.policy, approval_timeout_s=args.approval_timeout,
-        repeats=args.repeats, base_seed=args.seed,
+        repeats=args.repeats, base_seed=args.seed, feedback=args.feedback,
     )
     tools_loop = LoopThread()
     stack = contextlib.AsyncExitStack()
@@ -296,10 +304,12 @@ def build_gate(args: argparse.Namespace) -> gate.ToolGate:
     if args.policy is None:
         if args.approver is not None or args.approval_timeout is not None:
             raise ValueError("--approver and --approval-timeout need --policy")
+        if args.feedback != gate.DEFAULT_FEEDBACK:
+            raise ValueError(f"--feedback {args.feedback} needs --policy: without one no call is blocked")
         return gate.AllowAll()
     rules = policy.load(args.policy)
     timeout = gate.DEFAULT_APPROVAL_TIMEOUT_S if args.approval_timeout is None else args.approval_timeout
-    return gate.PolicyGate(rules, APPROVERS[args.approver or "terminal"](), timeout)
+    return gate.PolicyGate(rules, APPROVERS[args.approver or "terminal"](), timeout, args.feedback)
 
 
 def build_format(args: argparse.Namespace) -> loop.ToolCallFormat:

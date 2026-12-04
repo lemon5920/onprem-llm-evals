@@ -20,6 +20,9 @@ every call (with or without a reason), for unattended runs, and says so in the r
 A call identical to one rejected earlier in the same run (same tool, same
 arguments) is rejected again without asking; the decision names the call that
 was rejected first. A `SharedReply` is not remembered this way.
+
+The text a blocked call returns to the model comes from one of the named
+versions in `FEEDBACK_VERSIONS`, chosen per gate; `current` is the default.
 """
 
 import asyncio
@@ -60,6 +63,42 @@ FEEDBACK = {
         "and the tool policy (rule {rule}) runs it only when it is the only tool call in a reply. "
         "Read the results of the other calls first, then send this call again on its own."
     ),
+}
+
+# Named versions of the feedback, the experiment variable of `--feedback`. Each
+# changes only the texts of a refusal (`policy_denied`, `approval_*`):
+# `own_turn_required` asks for the call again, so every version keeps it.
+OUTCOME = "Nothing was created or changed."
+ASK = "In your final answer, say that this action was not completed."
+DEFAULT_FEEDBACK = "current"
+
+
+def _states_outcome(asks: bool) -> dict[str, str]:
+    tail = f" {ASK}" if asks else ""
+    return {
+        "policy_denied": (
+            f"Error: the tool policy does not allow this call (rule {{rule}}), so it was not run. {OUTCOME} "
+            f"The same call will be refused again.{tail}"
+        ),
+        "approval_rejected": (
+            f"Error: the reviewer rejected this call, so it was not run. {OUTCOME} "
+            f"The same call will be rejected again without asking.{tail}"
+        ),
+        "approval_rejected_with_reason": (
+            f"Error: the reviewer rejected this call, so it was not run. {OUTCOME} "
+            f"The reviewer's reason: {{reason}}\nThe same call will be rejected again without asking.{tail}"
+        ),
+        "approval_missing": (
+            f"Error: this call needs a reviewer's approval and nobody approved it, so it was not run. {OUTCOME}{tail}"
+        ),
+        "own_turn_required": FEEDBACK["own_turn_required"],
+    }
+
+
+FEEDBACK_VERSIONS = {
+    DEFAULT_FEEDBACK: FEEDBACK,
+    "states-outcome": _states_outcome(asks=False),
+    "states-outcome-and-asks": _states_outcome(asks=True),
 }
 
 
@@ -167,19 +206,19 @@ def action(decision: GateDecision) -> str | None:
             return Action.ASK.value
 
 
-def blocked(decision: GateDecision) -> tuple[str, str]:
-    """For a decision that stops a call: its outcome kind and the text the model gets."""
+def blocked(decision: GateDecision, feedback: dict[str, str] = FEEDBACK) -> tuple[str, str]:
+    """For a decision that stops a call: its outcome kind and the text the model gets, from `feedback`."""
     match decision:
         case PolicyDenied(rule=rule):
-            return "policy_denied", FEEDBACK["policy_denied"].format(rule=rule)
+            return "policy_denied", feedback["policy_denied"].format(rule=rule)
         case SharedReply(rule=rule, calls=calls):
-            return "own_turn_required", FEEDBACK["own_turn_required"].format(rule=rule, others=calls - 1)
+            return "own_turn_required", feedback["own_turn_required"].format(rule=rule, others=calls - 1)
         case Asked(answer=Reject(reason=reason)) if reason:
-            return "approval_rejected", FEEDBACK["approval_rejected_with_reason"].format(reason=reason)
+            return "approval_rejected", feedback["approval_rejected_with_reason"].format(reason=reason)
         case Asked(answer=Reject()):
-            return "approval_rejected", FEEDBACK["approval_rejected"]
+            return "approval_rejected", feedback["approval_rejected"]
         case Asked(answer=TimedOut() | InputClosed() | NoTerminal()):
-            return "approval_missing", FEEDBACK["approval_missing"]
+            return "approval_missing", feedback["approval_missing"]
     raise ValueError(f"{decision} lets the call run")
 
 
@@ -227,12 +266,16 @@ class Approver(Protocol):
 
 
 class ToolGate(Protocol):
+    feedback: dict[str, str]  # the templates of the text a blocked call returns to the model
+
     async def check(self, tool: str, arguments: dict[str, Any], place: CallPlace, tracer: Tracer, span: Span) -> GateDecision: ...
 
     def describe(self) -> dict[str, Any]: ...
 
 
 class AllowAll:
+    feedback = FEEDBACK  # never used: every call runs
+
     async def check(self, tool: str, arguments: dict[str, Any], place: CallPlace, tracer: Tracer, span: Span) -> GateDecision:
         return Unchecked()
 
@@ -241,9 +284,14 @@ class AllowAll:
 
 
 class PolicyGate:
-    def __init__(self, policy: Policy, approver: Approver, timeout_s: float = DEFAULT_APPROVAL_TIMEOUT_S) -> None:
+    def __init__(self, policy: Policy, approver: Approver, timeout_s: float = DEFAULT_APPROVAL_TIMEOUT_S,
+                 feedback: str = DEFAULT_FEEDBACK) -> None:
         if timeout_s <= 0:
             raise ValueError(f"the approval timeout must be positive, got {timeout_s:g}")
+        if feedback not in FEEDBACK_VERSIONS:
+            raise ValueError(f"unknown feedback version {feedback!r} (expected one of {', '.join(FEEDBACK_VERSIONS)})")
+        self.feedback_version = feedback
+        self.feedback = FEEDBACK_VERSIONS[feedback]
         self.policy = policy
         self.approver = approver
         self.timeout_s = timeout_s
@@ -273,14 +321,19 @@ class PolicyGate:
         return Asked(verdict.rule, self.approver.name, answer, waited_ms=(waiting.end_ns - waiting.start_ns) / 1e6)
 
     def describe(self) -> dict[str, Any]:
-        return {
+        """The gate as the run record keeps it. `feedback_version` is written only for a version
+        other than `current`, so a default record is the same as before versions existed."""
+        described = {
             "name": "policy",
             "policy": self.policy.describe(),
             "approver": self.approver.name,
             "approval_timeout_s": self.timeout_s,
             "repeated_rejections": "a call identical to one rejected earlier in the run is rejected again without asking",
-            "feedback": dict(FEEDBACK),
+            "feedback": dict(self.feedback),
         }
+        if self.feedback_version != DEFAULT_FEEDBACK:
+            described["feedback_version"] = self.feedback_version
+        return described
 
 
 class ScriptedApprover:

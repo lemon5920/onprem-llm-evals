@@ -72,6 +72,7 @@ class Config:
     approval_timeout_s: float
     repeats: int
     base_seed: int
+    feedback: str = gate.DEFAULT_FEEDBACK  # the version of the text a blocked call returns
 
 
 def approver_for(task: Task) -> gate.ScriptedApprover:
@@ -109,7 +110,8 @@ async def run_set(
     total = len(tasks.tasks) * config.repeats
     emit(f"task set {tasks.path} (sha256 {tasks.sha256[:12]}): {len(tasks.tasks)} task(s) x {config.repeats} "
          f"repeat(s) = {total} run(s); policy {config.policy_path}; temperature {config.settings.temperature:g}; "
-         f"base seed {config.base_seed}; record {set_dir}")
+         f"base seed {config.base_seed}; "
+         + (f"feedback {config.feedback}; " if config.feedback != gate.DEFAULT_FEEDBACK else "") + f"record {set_dir}")
     plan = [(repeat, seed, task) for repeat, seed in enumerate(seeds, start=1) for task in tasks.tasks]
     with tracer.span("agent.taskset", attributes={"run_id": set_id, "runs": total}) as root:
         for index, (repeat, seed, task) in enumerate(plan, start=1):
@@ -143,7 +145,7 @@ async def _one(task: Task, repeat: int, seed: int, config: Config, docs: tools.D
         max_steps=task.max_steps or config.settings.max_steps, tool_timeout_s=config.settings.tool_timeout_s,
         system_prompt=config.settings.system_prompt, seed=seed,
     )
-    tool_gate = gate.PolicyGate(config.policy, approver_for(task), config.approval_timeout_s)
+    tool_gate = gate.PolicyGate(config.policy, approver_for(task), config.approval_timeout_s, config.feedback)
     with RunningServer(build_dispatcher(docs, task, store, host, make_dispatcher), tools_loop=tools_loop) as server:
         done = await run_once(
             task.instruction, settings, config.make_format(), tool_gate, llm, server.url, None, environment, runs_dir,
@@ -177,7 +179,7 @@ async def _one(task: Task, repeat: int, seed: int, config: Config, docs: tools.D
 def _set_record(set_id: str, tracer: Tracer, tasks: TaskSet, config: Config, seeds: list[int],
                 docs: tools.DocsSearch, environment: Environment) -> dict[str, Any]:
     settings = config.settings
-    return {
+    record = {
         "schema_version": SCHEMA_VERSION,
         "run_id": set_id,
         "command": COMMAND,
@@ -200,6 +202,9 @@ def _set_record(set_id: str, tracer: Tracer, tasks: TaskSet, config: Config, see
         },
         "results": {"complete": False, "runs": []},
     }
+    if config.feedback != gate.DEFAULT_FEEDBACK:  # a default record stays as it was before versions existed
+        record["workload"]["feedback"] = {"version": config.feedback, "templates": dict(gate.FEEDBACK_VERSIONS[config.feedback])}
+    return record
 
 
 def _run_line(entry: dict[str, Any], index: int, total: int) -> str:
@@ -351,7 +356,8 @@ def table(record: dict[str, Any]) -> str:
         f"{n_tasks} task(s) x {workload['repeats']} repeat(s); model {workload['request']['model']}, "
         f"temperature {workload['request']['temperature']:g}, base seed {workload['base_seed']}; "
         f"policy {workload['policy']['path']}"
-        + ('; parallel_tool_calls false' if workload['tool_format'].get('parallel_tool_calls') is False else ''),
+        + ('; parallel_tool_calls false' if workload['tool_format'].get('parallel_tool_calls') is False else '')
+        + (f"; feedback {workload['feedback']['version']}" if 'feedback' in workload else ''),
         f"record {record['run_id']}" + ("" if record["results"]["complete"] else " (incomplete)")
         + (f"; rechecked from {workload['derived_from']['run_id']}" if workload.get("derived_from") else ""),
         "",

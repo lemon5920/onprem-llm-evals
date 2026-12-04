@@ -240,6 +240,8 @@ def test_an_unreachable_mcp_server_fails_before_any_model_call(tmp_path, capsys)
 
 def test_a_gate_given_to_the_agent_can_refuse_a_call_before_it_runs(tmp_path):
     class NoWrites:
+        feedback = gate.FEEDBACK
+
         async def check(self, tool, arguments, place, tracer, span):
             return gate.PolicyAllowed("reads") if tool != "create_ticket" else gate.PolicyDenied("writes")
 

@@ -354,7 +354,7 @@ class Agent:
         if isinstance(decision, gates.Asked) and decision.repeat_of is not None:
             span.attributes["gate.repeat_of"] = decision.repeat_of
         if not gates.runs(decision):
-            kind, text = gates.blocked(decision)
+            kind, text = gates.blocked(decision, self.gate.feedback)
             return _Done(kind, text, decision)
         # The arguments sent are the object the gate checked (and an approver was shown).
         with self.tracer.span("mcp.tools_call", span, {"tool.name": tool_call.name}) as sending:
