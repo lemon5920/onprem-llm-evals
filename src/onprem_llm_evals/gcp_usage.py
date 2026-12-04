@@ -42,6 +42,10 @@ PRICES = {
     "us-east1": Price(0.853624312, _DISK_US_CENTRAL1, disk_confirmed=False),
     "us-west1": Price(0.853624312, _DISK_US_CENTRAL1, disk_confirmed=False),
     "us-east4": Price(0.850829188, _DISK_US_CENTRAL1, disk_confirmed=False),
+    # Read from the same page on 2026-12-05.
+    "us-west4": Price(0.96143698, _DISK_US_CENTRAL1, disk_confirmed=False),
+    "northamerica-northeast1": Price(0.939925708, _DISK_US_CENTRAL1, disk_confirmed=False),
+    "northamerica-northeast2": Price(0.939925708, _DISK_US_CENTRAL1, disk_confirmed=False),
 }
 
 
