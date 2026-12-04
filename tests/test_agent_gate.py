@@ -216,6 +216,18 @@ def test_scripted_approvers_answer_at_once_and_name_themselves():
         }
 
 
+def test_a_scripted_rejection_with_a_reason_gives_the_model_the_reason_and_names_itself_reject():
+    approver = ScriptedApprover(False, "Tickets are frozen this week.")
+    decision, _ = check(gate.PolicyGate(POLICY, approver), "create_ticket", TICKET)
+    assert (approver.name, decision.answer) == ("reject", Reject("Tickets are frozen this week."))
+    assert gate.describe_decision(decision)["approval"]["reason"] == "Tickets are frozen this week."
+    kind, text = gate.blocked(decision)
+    assert kind == "approval_rejected" and "The reviewer's reason: Tickets are frozen this week." in text
+    for approve, reason in ((True, "no"), (False, "  ")):
+        with pytest.raises(ValueError):
+            ScriptedApprover(approve, reason)
+
+
 def test_the_gate_description_records_the_policy_approver_timeout_and_texts():
     described = gate.PolicyGate(POLICY, ScriptedApprover(False), timeout_s=30).describe()
     assert described["name"] == "policy" and described["approver"] == "deny" and described["approval_timeout_s"] == 30

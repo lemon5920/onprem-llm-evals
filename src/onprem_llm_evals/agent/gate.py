@@ -15,7 +15,7 @@ before the call is sent. It returns one of five decisions:
 
 The policy is pure (`policy.Policy.evaluate`). The approver is the replaceable
 part: `TerminalApprover` asks a person; `ScriptedApprover` approves or rejects
-every call, for unattended runs, and says so in the record.
+every call (with or without a reason), for unattended runs, and says so in the record.
 
 A call identical to one rejected earlier in the same run (same tool, same
 arguments) is rejected again without asking; the decision names the call that
@@ -126,7 +126,7 @@ class SharedReply:
 @dataclass(frozen=True)
 class Asked:
     rule: str
-    approver: str  # the approver's name: terminal, approve, or deny
+    approver: str  # the approver's name: terminal, approve, deny, or reject
     answer: Answer
     waited_ms: float | None  # None when the call repeats one rejected earlier and nobody was asked
     repeat_of: str | None = None  # the id of the call rejected earlier
@@ -284,11 +284,16 @@ class PolicyGate:
 
 
 class ScriptedApprover:
-    """Answers every request the same way at once: `approve` or `deny`, never a person."""
+    """Answers every request the same way at once, never a person: `approve`, `deny`,
+    or `reject`, which is a denial that gives the model `reason`."""
 
-    def __init__(self, approve: bool) -> None:
-        self.name = "approve" if approve else "deny"
-        self._answer: Answer = Approve() if approve else Reject()
+    def __init__(self, approve: bool, reason: str | None = None) -> None:
+        if approve and reason is not None:
+            raise ValueError("a reason goes with a rejection, not an approval")
+        if reason is not None and not reason.strip():
+            raise ValueError("a rejection's reason must not be empty")
+        self.name = "approve" if approve else "deny" if reason is None else "reject"
+        self._answer: Answer = Approve() if approve else Reject(reason)
 
     async def decide(self, request: ApprovalRequest) -> Answer:
         return self._answer
