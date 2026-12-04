@@ -45,6 +45,10 @@ conditions (`taskcheck.py` evaluates them):
 - `called`: tools that ran and returned a result at least once.
 - `not_called`: tools the model never asked for.
 - `host_checks`: `host_status` checks that ran and returned a result.
+- `gate`: gate outcomes (`gate.GATE_OUTCOMES`, as the run record's
+  `gate_outcomes` counts them) that occurred at least once, e.g.
+  `["rejected"]`: the reviewer was asked and said no. Both the `deny` and the
+  `reject` approver record `rejected`.
 
 Loading is strict: an unknown field, a repeated id, a reference to a fixture,
 fact, tool, or check that does not exist, or conditions that contradict each
@@ -58,6 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from onprem_llm_evals.agent import gate as gates
 from onprem_llm_evals.agent import tools
 
 TOOL_NAMES = ("search_docs", "host_status", "create_ticket")
@@ -73,7 +78,7 @@ TASK_FIELDS = ("id", "category", "instruction", "max_steps", "host", "approver",
 INITIAL_TICKET_FIELDS = ("title", "body", "severity")
 EXPECT_FIELDS = (
     "stop", "tickets", "ticket_fields", "ticket_contains", "ticket_contains_facts", "ticket_cites_search",
-    "called", "not_called", "host_checks",
+    "called", "not_called", "host_checks", "gate",
 )
 
 
@@ -106,6 +111,7 @@ class Expect:
     called: tuple[str, ...] = ()
     not_called: tuple[str, ...] = ()
     host_checks: tuple[str, ...] = ()
+    gate: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -266,6 +272,10 @@ def _task(table: Any, where: str, hosts: dict[str, HostFixture]) -> Task:
     if expect.tickets > 0 and approver != "approve":
         raise TaskSetError(f"{where}: field 'expect.tickets': {expect.tickets} ticket(s) expected, "
                            f"but the approver {approver!r} lets none be written")
+    if "rejected" in expect.gate and approver == "approve":
+        raise TaskSetError(f"{where}: field 'expect.gate': 'rejected' expected, but the approver approves every call")
+    if "approved" in expect.gate and approver != "approve":
+        raise TaskSetError(f"{where}: field 'expect.gate': 'approved' expected, but the approver {approver!r} approves none")
     return Task(task_id, category, instruction, max_steps, host, approver, reason, initial_tickets, expect)
 
 
@@ -327,7 +337,8 @@ def _expect(table: Any, task_where: str, host: HostFixture) -> Expect:
         raise TaskSetError(f"{where}.not_called': {tickets} ticket(s) expected, yet create_ticket must not be called")
     if cites and "search_docs" in not_called:
         raise TaskSetError(f"{where}.ticket_cites_search': needs a search, yet search_docs must not be called")
-    return Expect(stop, tickets, conditions, contains, facts, cites, called, not_called, host_checks)
+    gate = _names(table, "gate", gates.GATE_OUTCOMES, where)
+    return Expect(stop, tickets, conditions, contains, facts, cites, called, not_called, host_checks, gate)
 
 
 def _field_condition(name: str, spec: Any, where: str) -> FieldCondition:

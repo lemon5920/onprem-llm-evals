@@ -79,6 +79,12 @@ def test_a_task_set_loads_with_fixtures_resolved_through_their_base():
     (lambda t: t.replace('top = "python3"', 'top = "ffmpeg"'), "host 'full': field 'facts.top': 'ffmpeg' does not appear in the fixture's output"),
     (lambda t: t.replace("exit_code = 0", "exit_code = true"), "host 'full': field 'disk': field 'exit_code': must be an integer"),
     (lambda t: t.replace("[host.full]", "[host.full]\nnetwork = \"x\""), "host 'full': field 'network': unknown field"),
+    (lambda t: t.replace('stop = "answer"', 'stop = "answer", gate = ["denied"]'),
+     "field 'expect.gate': 'denied' does not exist (known: allow_all, policy_allow, policy_deny, shared_reply, approved, rejected"),
+    (lambda t: t.replace('stop = "answer"', 'stop = "answer", gate = ["rejected"]'),
+     "field 'expect.gate': 'rejected' expected, but the approver approves every call"),
+    (lambda t: t.replace('approver = "approve"', 'approver = "deny"').replace("tickets = 1, ticket_fields = { severity = { equals = \"high\" } }, ticket_contains_facts = [\"root_use\"]", 'tickets = 0, gate = ["approved"]'),
+     "field 'expect.gate': 'approved' expected, but the approver 'deny' approves none"),
 ])
 def test_loading_refuses_with_the_file_task_and_field_named(change, message):
     with pytest.raises(TaskSetError) as raised:

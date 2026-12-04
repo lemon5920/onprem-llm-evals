@@ -1607,6 +1607,7 @@ uv run agent taskset recheck RUN_ID --tasks tasks/agent.toml
 | `called` | 這些工具至少有一次執行並回傳結果（被擋下或失敗的不算） |
 | `not_called` | 模型從未要求這些工具（被擋下、因步數上限沒有執行的也算要求過） |
 | `host_checks` | 這些 `host_status` 檢查至少有一次執行並回傳結果 |
+| `gate` | 這些檢查點結果（`agent/gate.py` 的 `GATE_OUTCOMES`，即 run record 的 `gate_outcomes`）至少出現一次，例如 `["rejected"]` 表示問了核准者而被拒絕。`deny` 與 `reject` 兩種核准者記的都是 `rejected`，差別只在模型讀到的工具結果有沒有理由。核准者是 `approve` 卻要求 `rejected`、或不是 `approve` 卻要求 `approved` 時拒絕載入 |
 
 每次執行的結果是三種之一：`pass`（條件全部成立）、`fail`（有條件不成立）、`error`（模型呼叫失敗，即停止原因 `model_error`，或 fixture 沒有答案）。成功率是 `pass` 的次數除以全部的執行次數，`error` 算在分母中、不算成功，另列一欄，不會被藏起來。文件題只檢查呼叫了哪個工具，不評分回答的內容；查文件再開工單的題目另外檢查工單寫出了來源。
 

@@ -26,8 +26,9 @@ def call(name, arguments, outcome="ok", result=""):
     return {"name": name, "arguments": json.dumps(arguments), "outcome": outcome, "result": result}
 
 
-def record(stop="answer", *calls, answer="Done."):
-    return {"results": {"stop_reason": stop, "answer": answer, "steps": [{"step": 1, "tool_calls": list(calls)}]}}
+def record(stop="answer", *calls, answer="Done.", gates=None):
+    return {"results": {"stop_reason": stop, "answer": answer, "steps": [{"step": 1, "tool_calls": list(calls)}],
+                        "gate_outcomes": {"policy_allow": 0, "shared_reply": 0, "rejected": 0, **(gates or {})}}}
 
 
 def ticket(severity="high", title="Disk", body="Root is 86% full.", id="TKT-0001"):
@@ -76,6 +77,14 @@ def test_a_run_that_meets_every_condition_passes():
 def test_each_condition_fails_on_its_own_evidence(expect, run, created, failed):
     verdict = taskcheck.evaluate(task(expect), run, created)
     assert verdict.outcome == "fail" and {c.name for c in verdict.failed()} == failed
+
+
+def test_a_gate_condition_holds_when_the_outcome_occurred_at_least_once():
+    t = task('stop = "answer", tickets = 0, gate = ["rejected"]', 'approver = "deny"')
+    assert names(taskcheck.evaluate(t, record(gates={"rejected": 2}), [])) == {"stop": True, "tickets": True, "gate rejected": True}
+    # The 2026-12-04 lookup-ticket-denied run whose create_ticket only ever met shared_reply: the reviewer was never asked.
+    verdict = taskcheck.evaluate(t, record(gates={"policy_allow": 1, "shared_reply": 1}), [])
+    assert verdict.outcome == "fail" and [c.name for c in verdict.failed()] == ["gate rejected"]
 
 
 def test_the_final_answer_does_not_decide_success():

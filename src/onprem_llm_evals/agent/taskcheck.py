@@ -136,6 +136,7 @@ def evaluate(task: Task, record: dict[str, Any], created: list[dict[str, Any]], 
         *(_called(tool, calls) for tool in expect.called),
         *(_not_called(tool, calls) for tool in expect.not_called),
         *(_host_check(check, calls) for check in expect.host_checks),
+        *(_gate(outcome, record) for outcome in expect.gate),
     ]
     stop = record["results"]["stop_reason"]
     error = harness_error or (f"the model call failed (stop reason {stop})" if stop == "model_error" else None)
@@ -233,6 +234,11 @@ def _called(tool: str, calls: list[dict[str, Any]]) -> Check:
 def _not_called(tool: str, calls: list[dict[str, Any]]) -> Check:
     asked = sum(1 for c in calls if c["name"] == tool)
     return Check(f"not_called {tool}", asked == 0, f"the model asked for it {asked} time(s)")
+
+
+def _gate(outcome: str, record: dict[str, Any]) -> Check:
+    count = record["results"]["gate_outcomes"].get(outcome, 0)
+    return Check(f"gate {outcome}", count > 0, f"{count} call(s) with gate outcome {outcome}")
 
 
 def _host_check(check: str, calls: list[dict[str, Any]]) -> Check:
