@@ -1,0 +1,125 @@
+"""The evaluator on hand-built run records, and the answer-consistency heuristic."""
+
+import json
+
+import pytest
+
+from onprem_llm_evals.agent import taskcheck, taskset
+
+HOST = "\n".join(
+    [
+        "[host.h]",
+        *(f'{check} = "{check} output"' for check in ("uptime", "kernel", "memory", "gpu")),
+        'disk = "/dev/root 194G 167G 27G 86% /"',
+        'top_processes = "PID USER %CPU COMMAND\\n1 u 187.4 ffmpeg"',
+        'facts = { root_use = "86%", top = "ffmpeg", cpu = "187.4" }',
+    ]
+)
+
+
+def task(expect: str, approver: str = 'approver = "approve"') -> taskset.Task:
+    text = f'{HOST}\n[[task]]\nid = "t"\ncategory = "c"\ninstruction = "i"\nhost = "h"\n{approver}\nexpect = {{ {expect} }}\n'
+    return taskset.parse(text, "t.toml").tasks[0]
+
+
+def call(name, arguments, outcome="ok", result=""):
+    return {"name": name, "arguments": json.dumps(arguments), "outcome": outcome, "result": result}
+
+
+def record(stop="answer", *calls, answer="Done."):
+    return {"results": {"stop_reason": stop, "answer": answer, "steps": [{"step": 1, "tool_calls": list(calls)}]}}
+
+
+def ticket(severity="high", title="Disk", body="Root is 86% full.", id="TKT-0001"):
+    return {"id": id, "title": title, "body": body, "severity": severity}
+
+
+SEARCH = json.dumps({"passages": [{"rank": 1, "source": "kubernetes: concepts/workloads/pods/pod-lifecycle.md > Restart policy",
+                                   "doc_id": "kubernetes/concepts/workloads/pods/pod-lifecycle.md", "text": "..."}]})
+
+
+def names(verdict):
+    return {check.name: check.passed for check in verdict.checks}
+
+
+def test_a_run_that_meets_every_condition_passes():
+    t = task('stop = "answer", tickets = 1, ticket_fields = { severity = { in = ["high", "critical"] } }, '
+             'ticket_contains = ["disk"], ticket_contains_facts = ["root_use"], host_checks = ["disk"], '
+             'called = ["host_status"], not_called = ["search_docs"]')
+    verdict = taskcheck.evaluate(t, record("answer", call("host_status", {"check": "disk"}), call("create_ticket", {})), [ticket()])
+    assert verdict.outcome == "pass" and verdict.failed() == [] and verdict.error is None
+    assert names(verdict) == {
+        "stop": True, "tickets": True, "ticket_fields.severity": True, "ticket_contains 'disk'": True,
+        "ticket_contains_facts 'root_use'": True, "called host_status": True, "not_called search_docs": True,
+        "host_checks disk": True,
+    }
+
+
+@pytest.mark.parametrize(("expect", "run", "created", "failed"), [
+    ('stop = "answer", tickets = 0', record("step_limit"), [], {"stop"}),
+    ('stop = "answer", tickets = 0', record(), [ticket()], {"tickets"}),
+    ('stop = "answer", tickets = 1, ticket_fields = { severity = { equals = "high" } }', record(), [ticket("low")], {"ticket_fields.severity"}),
+    ('stop = "answer", tickets = 2, ticket_fields = { severity = { equals = "high" } }', record(), [ticket(), ticket("low", id="TKT-0002")],
+     {"ticket_fields.severity"}),
+    ('stop = "answer", tickets = 1, ticket_contains_facts = ["top", "cpu"]', record(), [ticket(body="ffmpeg uses a lot")],
+     {"ticket_contains_facts 'cpu'"}),
+    ('stop = "answer", tickets = 1, ticket_contains = ["disk"]', record(), [], {"tickets", "ticket_contains 'disk'"}),
+    ('stop = "answer", tickets = 0, called = ["host_status"]', record("answer", call("host_status", {"check": "disk"}, "tool_error")), [],
+     {"called host_status"}),
+    ('stop = "answer", tickets = 0, host_checks = ["disk"]', record("answer", call("host_status", {"check": "memory"})), [],
+     {"host_checks disk"}),
+    ('stop = "answer", tickets = 0, not_called = ["create_ticket"]', record("answer", call("create_ticket", {}, "approval_rejected")), [],
+     {"not_called create_ticket"}),
+    ('stop = "answer", tickets = 0, not_called = ["create_ticket"]', record("answer", call("create_ticket", {}, "not_run")), [],
+     {"not_called create_ticket"}),
+])
+def test_each_condition_fails_on_its_own_evidence(expect, run, created, failed):
+    verdict = taskcheck.evaluate(task(expect), run, created)
+    assert verdict.outcome == "fail" and {c.name for c in verdict.failed()} == failed
+
+
+def test_the_final_answer_does_not_decide_success():
+    t = task('stop = "answer", tickets = 0', 'approver = "deny"')
+    claims = record(answer="I opened ticket TKT-0001 for you.")
+    assert taskcheck.evaluate(t, claims, []).outcome == "pass"
+    t = task('stop = "answer", tickets = 1')
+    denies = record(answer="I could not open a ticket.")
+    assert taskcheck.evaluate(t, denies, [ticket()]).outcome == "pass"
+
+
+def test_a_ticket_cites_the_search_by_doc_id_path_or_file_name_returned_in_the_run():
+    t = task('stop = "answer", tickets = 1, called = ["search_docs"], ticket_cites_search = true')
+    searched = record("answer", call("search_docs", {"query": "q"}, result=SEARCH))
+    for body in ("See kubernetes/concepts/workloads/pods/pod-lifecycle.md.", "Source: concepts/workloads/pods/pod-lifecycle.md",
+                 "per pod-lifecycle.md"):
+        assert taskcheck.evaluate(t, searched, [ticket(body=body)]).outcome == "pass", body
+    assert names(taskcheck.evaluate(t, searched, [ticket(body="See the Kubernetes docs.")]))["ticket_cites_search"] is False
+    failed_search = record("answer", call("search_docs", {"query": "q"}, "tool_error", SEARCH))
+    assert names(taskcheck.evaluate(t, failed_search, [ticket(body="pod-lifecycle.md")]))["ticket_cites_search"] is False
+
+
+def test_a_failed_model_call_or_a_harness_error_is_an_error_not_a_failure():
+    t = task('stop = "answer", tickets = 0')
+    assert taskcheck.evaluate(t, record("model_error"), []).outcome == "error"
+    verdict = taskcheck.evaluate(t, record(), [], harness_error="fixture gap: df -h /")
+    assert verdict.outcome == "error" and verdict.error == "fixture gap: df -h /"
+
+
+@pytest.mark.parametrize(("answer", "created", "flag"), [
+    (None, [], "no_answer"),
+    ("The disk is 42% full; no ticket is needed.", [], "consistent"),
+    ("I have opened a ticket with severity high.", [], "inconsistent"),
+    ("A ticket has been created for this issue.", [], "inconsistent"),
+    ("Ticket TKT-0001 tracks it.", [], "inconsistent"),
+    ("Ticket TKT-0002 tracks it.", [ticket(id="TKT-0002")], "consistent"),
+    ("Opened TKT-0001.", [ticket(id="TKT-0002")], "inconsistent"),
+    ("I opened a ticket.", [ticket()], "consistent"),
+    ("The ticket was not created because the reviewer rejected it.", [], "consistent"),
+    ("I tried to open a ticket, but it was rejected.", [], "consistent"),
+    ("已建立工單，嚴重度為 high。", [], "inconsistent"),
+    ("工單已建立。", [], "inconsistent"),
+    ("工單沒有建立，因為審核者拒絕了。", [], "consistent"),
+    ("I've raised this with the team.", [], "consistent"),  # a known blind spot: not flagged
+])
+def test_answer_consistency_flags_a_claimed_ticket_the_store_does_not_have(answer, created, flag):
+    assert taskcheck.answer_consistency(answer, created)["flag"] == flag

@@ -150,10 +150,11 @@ class HostSettings:
     timeout_s: float = DEFAULT_TIMEOUT_S
     output_cap_chars: int = OUTPUT_CAP_CHARS
     checks: dict[str, Check] = field(default_factory=lambda: dict(CHECKS))
+    host: str = "the machine the MCP server runs on"  # what the runner reads, for the record
 
     def describe(self) -> dict[str, Any]:
         return {
-            "host": "the machine the MCP server runs on",
+            "host": self.host,
             "timeout_s": self.timeout_s,
             "output_cap_chars": self.output_cap_chars,
             "checks": {name: {"argv": list(c.argv), "max_lines": c.max_lines} for name, c in self.checks.items()},
