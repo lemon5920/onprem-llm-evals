@@ -1621,9 +1621,9 @@ uv run agent taskset failures RUN_ID --task disk-80
 另一欄（`answer≠store`）記錄最終回答宣稱有工單、但工單檔沒有的情形，不計入成功率。這是一個窄的文字規則（`agent/taskcheck.py` 的 `answer_consistency`），以下兩種情形之一才標為 `inconsistent`：
 
 1. 回答寫出 `TKT-` 加數字的 id，而這次執行沒有建立這張工單（包括 `initial_tickets` 中已有的 id）。
-2. 這次執行沒有建立工單，而回答中有一句說工單已開立（英文：opened、created、filed、raised、submitted、logged 與 ticket 在 40 個字元內；中文：工單與「已」或「了」以及建立、開立、開、新增、建），同一句中沒有否定詞（not、no、never、unable、cannot、failed、rejected、denied 等；未、沒有、沒、無法、不能、拒絕、失敗、不需要）。
+2. 這次執行沒有建立工單，而回答中有一句說工單已開立（英文的動詞是 opened、created、filed、raised、submitted、logged，三種寫法：動詞在 ticket 之前 40 個字元內；ticket 之後 40 個字元內有助動詞 has been、have been、was、is now、got，接著可以有一個 -ly 副詞，再接動詞；ticket 後面直接接動詞，中間可以有一個 -ly 副詞，例如「Ticket created successfully」。中文：工單與「已」或「了」以及建立、開立、開、新增、建），同一句中沒有否定詞（not、no、never、unable、cannot、failed、rejected、denied 等；未、沒有、沒、無法、不能、拒絕、失敗、不需要）。
 
-句子以 `.!?。！？` 與換行切開。看不到的情形：換一種說法的宣稱（「I've raised this with the team」）、其他語言、跨句的宣稱；同一句中有不相干的否定詞（「I opened a ticket since the disk is not healthy」）時不標；建立了工單但回答描述的內容與工單不同時不檢查。沒有回答（步數上限、模型呼叫失敗）時記為 `no_answer`。
+句子以 `.!?。！？` 與換行切開。以 2026-12-03 的紀錄核對：`agent run` 中每次 `create_ticket` 都被擋下、而且有回答的 17 次，12 次的回答宣稱工單已建立，規則全部標出；其餘 5 次（說被拒絕、請人手動開、說不會開）都沒有標出。看不到的情形：換一種說法的宣稱（「I've raised this with the team」）、其他語言、跨句的宣稱；同一句中有不相干的否定詞（「I opened a ticket since the disk is not healthy」）時不標；建立了工單但回答描述的內容與工單不同時不檢查。沒有回答（步數上限、模型呼叫失敗）時記為 `no_answer`。
 
 ##### 溫度與 seed
 
