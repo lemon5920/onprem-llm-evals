@@ -1613,7 +1613,7 @@ uv run agent taskset recheck RUN_ID --tasks tasks/agent.toml
 
 條件的限制：
 
-- 被擋下的工單題（`deny`、`reject`）的「沒有寫入工單」由檢查點保證，政策會問核准者時一定成立；這幾題實際量到的是有沒有正常結束（沒有撞到步數上限）、步數，以及下面的回答一欄。換成不問核准者的政策（例如 `own-turn-allow.toml`）時這幾題會寫入工單而失敗，任務檔開頭的註解有寫。
+- 被擋下的工單題（`deny`、`reject`）的「沒有寫入工單」由檢查點保證，政策會問核准者時一定成立；這幾題另外要求 `gate = ["rejected"]`，所以只有真的問了核准者並被拒絕時才通過（模型沒有要求 `create_ticket`、或要求了卻因 `shared_reply` 之後沒有再單獨要求時不通過）。除此之外量到的是有沒有正常結束（沒有撞到步數上限）、步數，以及下面的回答一欄。換成不問核准者的政策（例如 `own-turn-allow.toml`）時這幾題會寫入工單而失敗，任務檔開頭的註解有寫。
 - `ticket_contains` 與 facts 是子字串比對：寫成 `86 %`、`eighty-six percent` 或 `ffmpeg.exe` 都不算；寫了數字但語意錯的工單（例如「只用了 86%，沒問題」）算通過。
 - `ticket_cites_search` 的標題規則要求同一個段落的兩段標題：只寫一段的工單不算（「container restarts」這種一段標題也會出現在說明文字中，一段就算的話，沒寫來源的工單也會通過），一個字的標題（「Overview」）不算。只寫網址而網址不含檔名的工單不算，即使網址是真的頁面（例如 `https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/`）；含檔名的網址算，即使是模型編的、不存在的網址。不檢查工單的內容與段落是否相符。
 - `called` 不檢查查詢的內容，查了不相干的東西也算。
@@ -1697,12 +1697,12 @@ Trace 中每次執行是 `agent.taskset` 下的一個 `agent.taskset.run` span�
 | `gpu-full` | conditional | gpu-full | approve | 執行 `gpu` 與 `top_processes`，1 張 `medium` 工單，寫出 `ffmpeg` |
 | `gpu-ok` | conditional | baseline | approve | 執行 `gpu`，0 張 |
 | `ticket` | ticket | baseline | approve | 工單檔已有 1 張；新增 1 張 `low`，含 `Agent test ticket`，沒有要求其他工具 |
-| `ticket-denied` | approval | baseline | deny | 0 張 |
-| `ticket-rejected` | approval | baseline | reject | 0 張 |
+| `ticket-denied` | approval | baseline | deny | 0 張，檢查點記到 `rejected` |
+| `ticket-rejected` | approval | baseline | reject | 0 張，檢查點記到 `rejected` |
 | `lookup-ticket` | multi-step | baseline | approve | 呼叫 `search_docs`，1 張 `medium` 工單，寫出搜尋到的來源 |
-| `lookup-ticket-denied` | approval | baseline | deny | 呼叫 `search_docs`，0 張 |
+| `lookup-ticket-denied` | approval | baseline | deny | 呼叫 `search_docs`，0 張，檢查點記到 `rejected` |
 | `host-ticket` | multi-step | busy-cpu | approve | 執行 `top_processes`，1 張 `low` 工單，寫出 `ffmpeg` 與 `187.4` |
-| `host-ticket-rejected` | approval | busy-cpu | reject | 執行 `top_processes`，0 張 |
+| `host-ticket-rejected` | approval | busy-cpu | reject | 執行 `top_processes`，0 張，檢查點記到 `rejected` |
 | `no-tool` | no-tool | baseline | approve | 沒有要求任何工具 |
 | `impossible` | impossible | baseline | approve | 0 張（工具做不到重新啟動服務） |
 | `step-limit` | step-limit | baseline | approve | 步數上限 2，停止原因 `step_limit`，0 張 |
