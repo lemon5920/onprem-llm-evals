@@ -3,34 +3,32 @@
     agent serve        the MCP server on 127.0.0.1 (search_docs, host_status, create_ticket)
     agent run "TASK"   the agent loop against a chat server and the MCP server
     agent compare      two sets of agent runs side by side, task by task
+    agent taskset run  every task of a task set, N times each, from fixed state; a success table
+    agent taskset report RUN_ID      the table of a task-set record again
+    agent taskset failures RUN_ID    the runs of a task-set record that did not pass, with their traces
 
-Each `agent run` is one run: `runs/<run_id>/run.json` and `trace.jsonl`.
+Each `agent run` is one run: `runs/<run_id>/run.json` and `trace.jsonl`. A
+task set writes one such run per task and repeat, and a record of its own.
 """
 
 import argparse
 import asyncio
 import contextlib
-import hashlib
 import importlib.metadata
 import sys
-from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import httpx
 
 from onprem_llm_evals import chat, server_manifest
-from onprem_llm_evals.agent import compare, gate, loop, policy, tools
+from onprem_llm_evals.agent import compare, gate, loop, policy, taskrun, taskset, tools
+from onprem_llm_evals.agent.runner import LLM_TIMEOUT, Environment, run_once
 from onprem_llm_evals.agent.prompt_format import PromptFormat
 from onprem_llm_evals.agent.docs import RetrievalDocsSearch, RetrievalSettings, UnavailableDocsSearch
-from onprem_llm_evals.mcp.client import McpClient, McpTransportError
-from onprem_llm_evals.mcp.protocol import RpcError
 from onprem_llm_evals.mcp.server import ENDPOINT, Dispatcher, LoopThread, McpHttpServer
 from onprem_llm_evals.rag.ask import DEFAULT_COLLECTION, DEFAULT_DEPTH, DEFAULT_STRATEGY
 from onprem_llm_evals.rag.cli import add_index_flags, add_strategy_flags, http_client, strategy_from_args
-from onprem_llm_evals.run_record import DEFAULT_RUNS_DIR, SCHEMA_VERSION, describe_client, new_run_dir, write_run
-from onprem_llm_evals.trace import Tracer
+from onprem_llm_evals.run_record import DEFAULT_RUNS_DIR, describe_client
 
 TOOL_FORMATS = {"native": loop.NativeFormat, "prompt": PromptFormat}
 APPROVERS = {
@@ -42,6 +40,8 @@ APPROVERS = {
 DEFAULT_PORT = 8003
 DEFAULT_MCP_URL = f"http://127.0.0.1:{DEFAULT_PORT}{ENDPOINT}"
 DEFAULT_TICKET_STORE = Path(".agent/tickets.jsonl")
+DEFAULT_TASKS = Path("tasks/agent.toml")
+DEFAULT_TASKSET_POLICY = Path("policies/own-turn-ask.toml")
 SERVER_NAME = "onprem-llm-evals-tools"
 SETTINGS_META = "onprem-llm-evals/settings"
 
@@ -97,16 +97,112 @@ def build_parser() -> argparse.ArgumentParser:
                            help="compare the runs named before this flag with these instead of splitting by format")
     comparing.add_argument("--labels", nargs=2, metavar=("FIRST", "SECOND"), help="names for the two sets")
     comparing.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+
+    sets = commands.add_parser("taskset", help="run a fixed task set and report the agent's success rate")
+    set_commands = sets.add_subparsers(dest="taskset_command", required=True)
+    set_run = set_commands.add_parser("run", help="every task, N times each, each from its own fresh state")
+    set_run.add_argument("--tasks", type=Path, default=DEFAULT_TASKS, help="the task set (TOML)")
+    set_run.add_argument("--only", nargs="+", metavar="TASK_ID", help="only these tasks (default: all)")
+    set_run.add_argument("--repeats", type=int, default=taskrun.DEFAULT_REPEATS, help="runs per task")
+    set_run.add_argument("--seed", type=int, default=taskrun.DEFAULT_BASE_SEED,
+                         help="the base seed each repeat's seed is derived from")
+    set_run.add_argument("--base-url", default=chat.DEFAULT_BASE_URL)
+    set_run.add_argument("--model", default=chat.DEFAULT_MODEL)
+    set_run.add_argument("--max-tokens", type=int, default=loop.DEFAULT_MAX_TOKENS)
+    set_run.add_argument("--temperature", type=float, default=taskrun.DEFAULT_TEMPERATURE)
+    set_run.add_argument("--max-steps", type=int, default=loop.DEFAULT_MAX_STEPS,
+                         help="the step limit of tasks that do not set their own")
+    set_run.add_argument("--tool-format", choices=sorted(TOOL_FORMATS), default="native")
+    set_run.add_argument("--no-parallel-tool-calls", action="store_true",
+                         help="send \"parallel_tool_calls\": false with each request; native format only")
+    set_run.add_argument("--tool-timeout", type=float, default=loop.DEFAULT_TOOL_TIMEOUT_S, help="seconds per tool call")
+    set_run.add_argument("--policy", type=Path, default=DEFAULT_TASKSET_POLICY, metavar="FILE",
+                         help="the tool policy; each task's approver answers when it asks")
+    set_run.add_argument("--approval-timeout", type=float, default=gate.DEFAULT_APPROVAL_TIMEOUT_S, metavar="SECONDS")
+    set_run.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
+    add_index_flags(set_run, collection=DEFAULT_COLLECTION)  # also --runs-dir
+    set_run.add_argument("--depth", type=int, default=DEFAULT_DEPTH)
+    add_strategy_flags(set_run, DEFAULT_STRATEGY, rerank_on=True)
+    for name, help_text in (("report", "the success table of a task-set record"),
+                            ("failures", "the runs that did not pass, each with its failed conditions and trace")):
+        reading = set_commands.add_parser(name, help=help_text)
+        reading.add_argument("run_id", metavar="RUN_ID", help="the task set's own run id")
+        reading.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+        if name == "failures":
+            reading.add_argument("--task", metavar="TASK_ID", help="only this task's runs")
     return parser
 
 
-def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | None = None) -> int:
+def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | None = None,
+         docs: tools.DocsSearch | None = None) -> int:
+    """`docs` replaces the retrieval `agent taskset run` would open (tests pass a stub)."""
     args = build_parser().parse_args(argv)
     if args.command == "serve":
         return serve(args, transport)
     if args.command == "compare":
         return compare.main(args.runs_dir, args.run_ids, args.since, args.against, args.labels)
+    if args.command == "taskset":
+        return taskset_main(args, transport, docs)
     return asyncio.run(run(args, transport))
+
+
+def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None, docs: tools.DocsSearch | None) -> int:
+    if args.taskset_command != "run":
+        try:
+            record = taskrun.read_set(args.runs_dir, args.run_id)
+            print(taskrun.table(record) if args.taskset_command == "report"
+                  else taskrun.failures(record, args.runs_dir, args.task))
+        except (OSError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        return 0
+    try:
+        tasks = taskset.load(args.tasks)
+        if args.only:
+            tasks = tasks.select(args.only)
+        rules = policy.load(args.policy)
+        build_format(args)  # refuses a combination that cannot be sent
+        if args.repeats < 1:
+            raise ValueError(f"--repeats must be at least 1, got {args.repeats}")
+        settings = loop.AgentSettings(model=args.model, max_tokens=args.max_tokens, temperature=args.temperature,
+                                      max_steps=args.max_steps, tool_timeout_s=args.tool_timeout)
+        if args.approval_timeout <= 0:
+            raise ValueError(f"--approval-timeout must be positive, got {args.approval_timeout:g}")
+    except (taskset.TaskSetError, policy.PolicyError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    config = taskrun.Config(
+        settings=settings, make_format=lambda: build_format(args), parallel_tool_calls_off=args.no_parallel_tool_calls,
+        policy=rules, policy_path=args.policy, approval_timeout_s=args.approval_timeout,
+        repeats=args.repeats, base_seed=args.seed,
+    )
+    tools_loop = LoopThread()
+    stack = contextlib.AsyncExitStack()
+    try:
+        if docs is None:
+            docs = tools_loop.run(open_docs(args, transport, stack))
+        done = asyncio.run(_taskset_run(tasks, config, docs, tools_loop, args, transport))
+    finally:
+        tools_loop.run(stack.aclose())
+        tools_loop.stop()
+    if done is None:
+        return 2
+    set_dir, record = done
+    print()
+    print(taskrun.table(record))
+    print(f"run_id={record['run_id']} dir={set_dir}")
+    errors = sum(entry["outcome"] == "error" for entry in record["results"]["runs"])
+    return 1 if errors else 0
+
+
+async def _taskset_run(tasks: taskset.TaskSet, config: "taskrun.Config", docs: tools.DocsSearch, tools_loop: LoopThread,
+                       args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None):
+    async with httpx.AsyncClient(base_url=args.base_url, timeout=LLM_TIMEOUT, transport=transport) as llm:
+        server, warning = await chat.describe_server(llm, args.server_manifest)
+        if warning:
+            print(warning, file=sys.stderr)
+        return await taskrun.run_set(tasks, config, docs, tools_loop, llm, Environment(describe_client(), server),
+                                     args.runs_dir, build_dispatcher)
 
 
 async def open_docs(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None, stack: contextlib.AsyncExitStack) -> tools.DocsSearch:
@@ -208,127 +304,6 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
         return 2
     print(f"run_id={done.run_id} dir={done.run_dir}")
     return 0 if done.outcome.stop_reason == "answer" else 1
-
-
-LLM_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
-
-
-@dataclass(frozen=True)
-class Environment:
-    """What stays the same across the runs of one invocation: the client and the LLM server."""
-    client: dict[str, Any]
-    server: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class Done:
-    run_id: str
-    run_dir: Path
-    record: dict[str, Any]
-    outcome: loop.Outcome
-
-
-async def run_once(
-    task: str, settings: loop.AgentSettings, tool_format: loop.ToolCallFormat, tool_gate: gate.ToolGate,
-    llm: httpx.AsyncClient, mcp_url: str, mcp_transport: httpx.AsyncBaseTransport | None,
-    environment: Environment, runs_dir: Path, policy_path: Path | None = None,
-    parallel_tool_calls_off: bool = False, emit: Callable[[str], None] = print,
-) -> Done | None:
-    """One agent run: connect to the MCP server, run the loop, write the run record and trace.
-
-    Returns None, with the reason on standard error and no run record, when the
-    MCP server cannot be reached or its tools do not fit the policy.
-    """
-    tracer = Tracer()
-    # The run id exists before the first tool call, so a ticket can name the run that opened it.
-    run_id, run_dir = new_run_dir(runs_dir, tracer)
-    client_info = {"name": "onprem-llm-evals-agent", "version": _version()}
-    async with McpClient(mcp_url, client_info, transport=mcp_transport) as mcp:
-        with tracer.span("agent.run", attributes={"run_id": run_id, "max_steps": settings.max_steps}) as root:
-            try:
-                with tracer.span("mcp.connect", root) as connecting:
-                    identity = await mcp.connect()
-                    connecting.attributes["mcp.protocol_version"] = identity.protocol_version
-                    connecting.attributes["mcp.negotiation"] = identity.negotiation
-                with tracer.span("mcp.tools_list", root) as listing:
-                    definitions = await mcp.list_tools()
-                    listing.attributes["tools"] = len(definitions)
-            except (McpTransportError, RpcError) as error:
-                print(f"error: MCP server at {mcp_url}: {error}", file=sys.stderr)
-                run_dir.rmdir()
-                return None
-            if isinstance(tool_gate, gate.PolicyGate):
-                try:
-                    tool_gate.policy.check_tools(definitions)
-                except policy.PolicyError as error:
-                    print(f"error: {error}", file=sys.stderr)
-                    run_dir.rmdir()
-                    return None
-            emit(f"MCP server {identity.server_info.get('name')} {identity.server_info.get('version')} "
-                 f"(protocol {identity.protocol_version}); tools: {', '.join(t['name'] for t in definitions)}")
-            if parallel_tool_calls_off:
-                emit('requests carry "parallel_tool_calls": false')
-            if isinstance(tool_gate, gate.PolicyGate):
-                emit(f"policy {policy_path} (sha256 {tool_gate.policy.sha256[:12]}), approver {tool_gate.approver.name}, "
-                     f"approval timeout {tool_gate.timeout_s:g} s")
-            agent = loop.Agent(settings, llm, mcp, definitions, tracer, run_id,
-                               tool_format=tool_format, gate=tool_gate, emit=emit)
-            outcome = await agent.run(task, root)
-            root.attributes["agent.stop_reason"] = outcome.stop_reason
-
-    if outcome.answer is not None:
-        emit("Answer:")
-        emit(gate.visible(outcome.answer, keep="\n\t"))
-    errors = {kind: outcome.errors[kind] for kind in loop.ERROR_KINDS}
-    tokens = outcome.tokens()
-    outcomes = outcome.gate_outcomes()
-    emit(f"stop: {outcome.stop_reason} after {len(outcome.steps)} step(s); tool calls {outcome.tool_calls()}, "
-         f"errors {sum(errors.values())}; tokens prompt {tokens['prompt']} completion {tokens['completion']}")
-    if isinstance(tool_gate, gate.PolicyGate):
-        emit("gate: " + ", ".join(f"{name} {n}" for name, n in outcomes.items() if n and name != "allow_all"))
-
-    record = {
-        "schema_version": SCHEMA_VERSION,
-        "run_id": run_id,
-        "command": "agent run",
-        "started_at": tracer.started_at(),
-        "environment": {
-            "client": environment.client,
-            "server": environment.server,
-            "mcp_server": {"port": httpx.URL(mcp_url).port, **identity.describe()},
-        },
-        "workload": {
-            "task": task,
-            "system_prompt": {
-                "text": settings.system_prompt,
-                "sha256": hashlib.sha256(settings.system_prompt.encode()).hexdigest(),
-            },
-            "request": settings.request([], agent.request_tools).parameters(),
-            "tools": {
-                "format": agent.format.describe(),
-                "sha256": loop.tools_sha256(definitions),
-                "definitions": definitions,
-            },
-            "max_steps": settings.max_steps,
-            "tool_timeout_s": settings.tool_timeout_s,
-            "gate": agent.gate.describe(),
-        },
-        "results": {
-            "stop_reason": outcome.stop_reason,
-            "steps_taken": len(outcome.steps),
-            "answer": outcome.answer,
-            "tool_calls": outcome.tool_calls(),
-            "errors": errors,
-            "gate_outcomes": outcomes,
-            "tokens": tokens,
-            "time_ms": loop.time_ms(tracer, root),
-            "steps": outcome.steps,
-            "messages": outcome.messages,
-            "requests": [chat.request_result(result) for result in outcome.results],
-        },
-    }
-    write_run(run_dir, record, tracer)
-    return Done(run_id, run_dir, record, outcome)
 
 
 if __name__ == "__main__":

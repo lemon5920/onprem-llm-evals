@@ -362,12 +362,18 @@ class LoopThread:
 
 
 class RunningServer:
-    """A server serving in a background thread; for tests and in-process use."""
+    """A server serving in a background thread; for tests and in-process use.
 
-    def __init__(self, dispatcher: Dispatcher, port: int = 0, quiet: bool = True) -> None:
-        self.tools_loop = LoopThread()
+    Given a `tools_loop`, the tools run on it and it is left running at
+    close, so servers started one after another can share tool clients.
+    """
+
+    def __init__(self, dispatcher: Dispatcher, port: int = 0, quiet: bool = True, tools_loop: LoopThread | None = None) -> None:
+        self._owns_loop = tools_loop is None
+        self.tools_loop = tools_loop or LoopThread()
         self.http = McpHttpServer(dispatcher, port, self.tools_loop.loop, quiet)
-        self._thread = threading.Thread(target=self.http.serve_forever, name="mcp-http", daemon=True)
+        # A short poll interval, so close() returns at once when servers are started one after another.
+        self._thread = threading.Thread(target=self.http.serve_forever, args=(0.05,), name="mcp-http", daemon=True)
         self._thread.start()
 
     @property
@@ -378,7 +384,8 @@ class RunningServer:
         self.http.shutdown()
         self.http.server_close()
         self._thread.join(timeout=5)
-        self.tools_loop.stop()
+        if self._owns_loop:
+            self.tools_loop.stop()
 
     def __enter__(self) -> "RunningServer":
         return self
