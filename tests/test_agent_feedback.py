@@ -1,16 +1,21 @@
 """The versions of the text a blocked call returns (`--feedback`): what the model reads, what the
 record keeps, and that the default is the text and record from before versions existed."""
 
+import contextlib
+import io
 from pathlib import Path
 
 import pytest
-from agent_fakes import agent_run, completion, tool_call
+from agent_fakes import FakeDocs, agent_run, completion, tool_call
+from taskset_fakes import MODEL, ModelTransport, ScriptedModel
 
-from onprem_llm_evals.agent import cli, gate
+from onprem_llm_evals.agent import cli, gate, taskrun
+from onprem_llm_evals.run_record import read_run
 
 ROOT = Path(__file__).resolve().parent.parent
 PER_TOOL = str(ROOT / "policies" / "per-tool.toml")
 NO_TICKETS = str(ROOT / "policies" / "no-tickets.toml")
+PROBE = str(ROOT / "tasks" / "agent-blocked-probe.toml")
 REFUSALS = ("policy_denied", "approval_rejected", "approval_rejected_with_reason", "approval_missing")
 TICKET = {"title": "Disk", "body": "The disk is 86% full.", "severity": "high"}
 # The text of every template before versions existed, as the 2026-12-04 records hold it.
@@ -87,3 +92,38 @@ def test_a_version_without_a_policy_is_refused_since_nothing_would_be_blocked(tm
     code = cli.main(["run", "x", "--feedback", "states-outcome", "--runs-dir", str(tmp_path / "runs")])
     assert code == 2 and not (tmp_path / "runs").exists()
     assert "--feedback states-outcome needs --policy" in capsys.readouterr().err
+
+
+def probe_set(tmp_path, *extra):
+    runs_dir = tmp_path / "runs"
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        code = cli.main(["taskset", "run", "--tasks", PROBE, "--repeats", "2", "--base-url", "http://llm.test/v1",
+                         "--model", MODEL, "--runs-dir", str(runs_dir), "--server-manifest", str(tmp_path / "none.json"),
+                         *extra], transport=ModelTransport(ScriptedModel()), docs=FakeDocs())
+    records = [read_run(d) for d in runs_dir.iterdir()]
+    (set_record,) = [r for r in records if r["command"] == taskrun.COMMAND]
+    return code, out.getvalue(), set_record, {r["run_id"]: r for r in records if r["command"] == "agent run"}
+
+
+def test_the_probe_task_set_runs_with_a_version_that_reaches_every_blocked_call(tmp_path):
+    code, out, record, runs = probe_set(tmp_path, "--feedback", "states-outcome-and-asks")
+    texts = gate.FEEDBACK_VERSIONS["states-outcome-and-asks"]
+    assert code == 0 and "; feedback states-outcome-and-asks" in out
+    assert record["workload"]["feedback"] == {"version": "states-outcome-and-asks", "templates": texts}
+    entries = record["results"]["runs"]
+    assert [e["outcome"] for e in entries] == ["pass"] * 12
+    for e in entries:
+        run = runs[e["run_id"]]
+        assert run["workload"]["gate"]["feedback_version"] == "states-outcome-and-asks"
+        blocked = [c for s in run["results"]["steps"] for c in s["tool_calls"] if c["outcome"] == "approval_rejected"]
+        assert len(blocked) == (0 if e["task"] == "approved-rephrased-file" else 1), e["task"]
+        for call in blocked:
+            assert call["result"].endswith(gate.ASK) and gate.OUTCOME in call["result"]
+
+
+def test_a_default_task_set_record_has_no_feedback_entry(tmp_path):
+    _, out, record, runs = probe_set(tmp_path, "--only", "denied-long-ticket", "--repeats", "1")
+    assert "feedback" not in record["workload"] and "feedback " not in out
+    (run,) = runs.values()
+    (call,) = run["results"]["steps"][0]["tool_calls"]
+    assert call["result"] == BEFORE["approval_rejected"]

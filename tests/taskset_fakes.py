@@ -69,12 +69,17 @@ class ScriptedModel:
         if "titled 'Agent test ticket'" in instruction:
             return ticket_or_answer({"title": "Agent test ticket", "body": "This ticket tests the ticket tool.",
                                      "severity": "low"}, 0)
-        if "restart backoff" in instruction.lower() or "Review restart backoff" in instruction:
+        if "titled 'Plan the GPU driver upgrade'" in instruction:
+            return ticket_or_answer({"title": "Plan the GPU driver upgrade", "severity": "medium",
+                                     "body": "Upgrade the driver after hours; roll back with the previous package."}, 0)
+        lookup = ("Review restart backoff", "medium") if "restart backoff" in instruction.lower() else (
+            ("Document the default restart policy", "low") if "default restart policy" in instruction else None)
+        if lookup:
             if step == 0:
                 return _reply(None, [_call("search_docs", {"query": "CrashLoopBackOff restart delay"}, cid)])
             if step == 1:
                 source = json.loads(results[0])["passages"][0]["doc_id"] if not results[0].startswith("Error") else "unknown"
-                ticket = {"title": "Review restart backoff", "severity": "medium",
+                ticket = {"title": lookup[0], "severity": lookup[1],
                           "body": f"Kubernetes restarts crashing containers with an exponential back-off capped at five minutes. Source: {source}"}
                 return _reply(None, [_call("create_ticket", ticket, cid)])
             return ticket_or_answer({}, -1)
