@@ -24,9 +24,11 @@ fi
 
 mkdir -p "$REPO_ROOT/runs" "$REPO_ROOT/.server"
 before="$(ls "$REPO_ROOT/runs" | wc -l)"
+# Unpacked inside runs/, so a runs/ that is a symlink stays one: unpacked
+# beside it, the archive's runs/ entry replaced the link with a directory.
 gc compute ssh "$INSTANCE" --zone="$zone" \
-  --command="if [[ -d onprem-llm-evals/runs ]]; then tar -C onprem-llm-evals -cf - runs; fi" \
-  | tar -C "$REPO_ROOT" -xkf -
+  --command="if [[ -d onprem-llm-evals/runs ]]; then tar -C onprem-llm-evals/runs -cf - .; fi" \
+  | tar -C "$REPO_ROOT/runs" -xkf -
 echo "runs: $(( $(ls "$REPO_ROOT/runs" | wc -l) - before )) new in $REPO_ROOT/runs"
 
 for name in manifest embedding-manifest reranker-manifest; do

@@ -5,12 +5,14 @@ state file (FAKE_STATE) and recording each call (FAKE_CALLS, one JSON list per l
 The state also holds the scenario: `stockout` maps a zone to how many more starts or creates there fail
 for lack of capacity (-1: always), `errors` maps a zone to a message every start or create there fails
 with, and `fail` lists operations (`instances delete`, `disks delete`, `snapshots delete`) that fail.
-Like GCP, a start that fails moves the VM's lastStopTimestamp. Not a model of gcloud beyond that.
+Like GCP, a start that fails moves the VM's lastStopTimestamp. With `vm_home` set, `compute ssh` runs its
+--command with bash in that directory, as the VM's home. Not a model of gcloud beyond that.
 """
 
 import json
 import os
 import re
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 
@@ -60,6 +62,9 @@ def capacity(state: dict, zone: str) -> str | None:
 
 def run(state: dict, words: list[str], flags: dict[str, str]) -> int:
     if words[:1] == ["compute"] and words[1:2] == ["ssh"]:
+        if "vm_home" in state:
+            sys.stdout.flush()
+            return subprocess.run(["bash", "-c", flags["command"]], cwd=state["vm_home"]).returncode
         print("shutdown scheduled for 2026-12-06T02:00:00Z")
         return 0
     group, verb = words[1], words[2]

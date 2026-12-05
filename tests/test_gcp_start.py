@@ -264,3 +264,22 @@ def test_a_snapshot_the_script_did_not_take_is_kept(gcp):
     result = gcp("start.sh", state=state)
     assert result.returncode == 0, result.stderr
     assert gcp.state["snapshots"] == ["backup-before-upgrade"] and list(gcp.state["instances"]) == ["us-east4-a"]
+
+
+def test_pull_keeps_a_runs_symlink_and_the_runs_already_here(gcp, tmp_path):
+    vm_runs = tmp_path / "vm" / "onprem-llm-evals" / "runs"
+    for run_id, text in [("old", "from the VM"), ("new", "from the VM")]:
+        (vm_runs / run_id).mkdir(parents=True)
+        (vm_runs / run_id / "run.json").write_text(text)
+    elsewhere = tmp_path / "elsewhere" / "runs"
+    (elsewhere / "old").mkdir(parents=True)
+    (elsewhere / "old" / "run.json").write_text("here")
+    (tmp_path / "runs").symlink_to(elsewhere)
+    state = {**stopped_vm(), "vm_home": str(tmp_path / "vm")}
+    state["instances"][HOME]["status"] = "RUNNING"
+    result = gcp("pull.sh", state=state)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "runs").is_symlink()
+    assert (elsewhere / "old" / "run.json").read_text() == "here"
+    assert (elsewhere / "new" / "run.json").read_text() == "from the VM"
+    assert "runs: 1 new" in result.stdout

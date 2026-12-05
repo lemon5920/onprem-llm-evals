@@ -2323,7 +2323,7 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
 
 `push.sh` 以 git bundle 經 SSH 傳送 HEAD，VM 不需要 GitHub 憑證，VM 上的 run record 記錄的 commit 與本機相同。未 commit 的修改不會送出。VM 上被忽略的目錄（`.engines`、`runs`、`.server`）保留。
 
-`pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`，embedding 與重排序伺服器的 manifest 存成 `.server/gcp-embedding-manifest.json` 與 `.server/gcp-reranker-manifest.json`。每份 run record 已含它用到的伺服器的 manifest；`eval-misses`、`eval-answers` 等離線指令讀段落文字時讀本機的 `.rag/`，`pull.sh` 不寫入 `.rag/`。
+`pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；`runs/` 是 symlink 時解到它指向的資料夾，symlink 保留；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`，embedding 與重排序伺服器的 manifest 存成 `.server/gcp-embedding-manifest.json` 與 `.server/gcp-reranker-manifest.json`。每份 run record 已含它用到的伺服器的 manifest；`eval-misses`、`eval-answers` 等離線指令讀段落文字時讀本機的 `.rag/`，`pull.sh` 不寫入 `.rag/`。
 
 `start.sh` 的開機規則（2026-12-05 起）：
 
@@ -3222,4 +3222,4 @@ Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` �
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
 
-GCP 腳本的測試不呼叫 gcloud：`tests/test_gcp_start.py` 以 `tests/fake_gcloud.py` 代替 gcloud，它把 VM、磁碟與快照記在一個檔案中，並依情境讓某些 zone 缺貨、回報其他錯誤或刪除失敗（失敗的啟動會像 GCP 一樣改動 `lastStopTimestamp`）。測試涵蓋以下情境：目前的 zone 直接成功；缺貨時搬到下一個 zone，只拍一次快照，依序刪除舊 VM、舊磁碟與快照，`.gcp/usage.tsv` 的紀錄與 `gcp_usage` 的時數正確；整輪缺貨後等待，下一輪先試原本的 zone，沿用同一個快照；`--max-minutes` 結束時保留快照，重跑時沿用；非缺貨的錯誤立刻停止，什麼都不刪；中斷後兩台同名 VM 並存時收斂；刪除失敗時保留新 VM 並列出殘留，重跑後刪完；其他腳本選用執行中的那一台；`--here` 只試目前的 zone；zone 的順序與 `gcp_usage` 的價格表一致。`tests/test_gcp_usage.py` 另外檢查另一個 zone 的 `delete` 不會結束執行時數。
+GCP 腳本的測試不呼叫 gcloud：`tests/test_gcp_start.py` 以 `tests/fake_gcloud.py` 代替 gcloud，它把 VM、磁碟與快照記在一個檔案中，並依情境讓某些 zone 缺貨、回報其他錯誤或刪除失敗（失敗的啟動會像 GCP 一樣改動 `lastStopTimestamp`）。測試涵蓋以下情境：目前的 zone 直接成功；缺貨時搬到下一個 zone，只拍一次快照，依序刪除舊 VM、舊磁碟與快照，`.gcp/usage.tsv` 的紀錄與 `gcp_usage` 的時數正確；整輪缺貨後等待，下一輪先試原本的 zone，沿用同一個快照；`--max-minutes` 結束時保留快照，重跑時沿用；非缺貨的錯誤立刻停止，什麼都不刪；中斷後兩台同名 VM 並存時收斂；刪除失敗時保留新 VM 並列出殘留，重跑後刪完；其他腳本選用執行中的那一台；`--here` 只試目前的 zone；zone 的順序與 `gcp_usage` 的價格表一致；`pull.sh` 在 `runs/` 是 symlink 時保留它，也不覆寫已有的 run（這一項讓假的 gcloud 在暫存資料夾中執行 `compute ssh` 的指令）。`tests/test_gcp_usage.py` 另外檢查另一個 zone 的 `delete` 不會結束執行時數。
