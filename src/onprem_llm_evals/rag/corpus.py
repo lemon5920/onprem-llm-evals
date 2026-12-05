@@ -80,17 +80,39 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 # What `fetch` last checked out, written after the checkout succeeds: the commit and the paths as
-# corpora.toml gives them. Convergence compares against this rather than against git's own listing of the
-# sparse-checkout patterns, whose form fetch does not control.
+# corpora.toml gives them. Convergence compares against this rather than against the pattern file.
 FETCHED = "onprem-llm-evals-fetched.json"
+# git 2.34's `sparse-checkout set` had no --no-cone option and wrote it into the pattern file as a pattern
+# (`rag fetch` before this file ran `set --no-cone`). It matches only a path named `--no-cone`, which none
+# of the pinned corpora has, so a pattern file holding it selects the same files as one without it.
+STRAY_NO_CONE = "--no-cone"
+
+
+def _pattern_file(target: Path) -> Path:
+    return target / ".git" / "info" / "sparse-checkout"
 
 
 def _fetched_paths(target: Path) -> list[str]:
-    """The paths of the last checkout: from `FETCHED`, or, for a checkout from before that file, git's listing."""
+    """The paths of the last checkout: from `FETCHED`, or, for a checkout from before that file, the
+    pattern file without blank lines, comments, and the stray `--no-cone` line."""
     marker = target / ".git" / FETCHED
     if marker.is_file():
         return json.loads(marker.read_text())["paths"]
-    return _git(target, "sparse-checkout", "list").splitlines()
+    patterns = _pattern_file(target)
+    if not patterns.is_file():
+        return []
+    lines = [line.strip() for line in patterns.read_text().splitlines()]
+    return [line for line in lines if line and not line.startswith("#") and line != STRAY_NO_CONE]
+
+
+def _set_patterns(target: Path, paths: tuple[str, ...]) -> None:
+    """Non-cone sparse checkout of `paths`, the way every git version reads it (git-read-tree, "SPARSE
+    CHECKOUT"): `core.sparseCheckout` on, `core.sparseCheckoutCone` off, the patterns in info/sparse-checkout.
+    Not `git sparse-checkout set --no-cone`: git 2.34 has no such option for `set`."""
+    _git(target, "config", "core.sparseCheckout", "true")
+    _git(target, "config", "core.sparseCheckoutCone", "false")
+    _pattern_file(target).parent.mkdir(parents=True, exist_ok=True)
+    _pattern_file(target).write_text("".join(f"{path}\n" for path in paths))
 
 
 def fetch(corpus: Corpus, corpora_dir: Path) -> str:
@@ -114,9 +136,11 @@ def fetch(corpus: Corpus, corpora_dir: Path) -> str:
         target.mkdir(parents=True, exist_ok=True)
         _git(target, "init", "--quiet")
         _git(target, "remote", "add", "origin", corpus.repo)
-    _git(target, "sparse-checkout", "set", "--no-cone", *corpus.paths)
+    _set_patterns(target, corpus.paths)
     _git(target, "fetch", "--quiet", "--depth", "1", "--filter=blob:none", "origin", corpus.commit)
     _git(target, "checkout", "--quiet", "--detach", corpus.commit)
+    # checkout does not touch the working tree when HEAD is already the commit; this applies new patterns.
+    _git(target, "read-tree", "-mu", "HEAD")
     (target / ".git" / FETCHED).write_text(json.dumps({"commit": corpus.commit, "paths": list(corpus.paths)}) + "\n")
     return f"checked out {corpus.commit[:12]}{was}"
 

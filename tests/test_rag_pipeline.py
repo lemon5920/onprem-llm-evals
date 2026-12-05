@@ -275,24 +275,46 @@ def test_fetch_checks_out_only_corpus_paths_and_converges(workspace, capsys):
     assert not (workspace / ".corpora/beta/unrelated.txt").exists()
 
 
-def test_fetch_converges_whatever_form_git_lists_the_patterns_in(workspace, capsys, monkeypatch):
-    """Convergence reads what fetch recorded, not `git sparse-checkout list`, whose output fetch does not
-    control (on a 2026-12-05 Ubuntu VM the second fetch checked out again; the listing there was not seen)."""
-    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+def test_fetch_needs_no_sparse_checkout_option_of_a_particular_git(workspace, capsys, monkeypatch):
+    """git 2.34 has no `sparse-checkout set --no-cone`; fetch must not depend on the builtin at all."""
     real = corpus._git
-    monkeypatch.setattr(corpus, "_git", lambda cwd, *args: "/" + real(cwd, *args) if args[:2] == (
-        "sparse-checkout", "list") else real(cwd, *args))
+
+    def git(cwd, *args):
+        assert args[0] != "sparse-checkout", args
+        return real(cwd, *args)
+
+    monkeypatch.setattr(corpus, "_git", git)
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    assert (workspace / ".corpora/beta/.git/info/sparse-checkout").read_text() == "docs/\n"
     assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
     assert capsys.readouterr().out.count("up to date") == 2
 
 
-def test_fetch_moves_a_checkout_without_the_record_and_says_what_differed(workspace, capsys):
+def test_a_checkout_made_by_git_2_34_with_a_stray_no_cone_pattern_is_up_to_date_and_untouched(workspace, capsys):
+    """Before the record file, git 2.34 wrote `--no-cone` into the patterns; it selects no file, so such a
+    checkout is the pinned state and fetch leaves it as it is."""
     assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
-    (workspace / ".corpora/beta/.git" / corpus.FETCHED).unlink()  # a checkout from before the record
-    corpus._git(workspace / ".corpora/beta", "sparse-checkout", "set", "--no-cone", "other/")
+    beta = workspace / ".corpora/beta"
+    (beta / ".git" / corpus.FETCHED).unlink()
+    (beta / ".git/info/sparse-checkout").write_text("--no-cone\ndocs/\n")
+    before = sorted(p.relative_to(beta) for p in beta.rglob("*") if ".git" not in p.parts)
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    assert capsys.readouterr().out.count("up to date") == 2
+    assert sorted(p.relative_to(beta) for p in beta.rglob("*") if ".git" not in p.parts) == before
+    assert (beta / ".git/info/sparse-checkout").read_text() == "--no-cone\ndocs/\n"
+
+
+def test_fetch_moves_a_checkout_with_other_paths_and_says_what_differed(workspace, capsys):
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    beta = workspace / ".corpora/beta"
+    (beta / ".git" / corpus.FETCHED).unlink()  # a checkout from before the record
+    (beta / ".git/info/sparse-checkout").write_text("other/\n")
+    corpus._git(beta, "read-tree", "-mu", "HEAD")
+    assert not (beta / "docs/pods.md").exists()
     assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
     out = capsys.readouterr().out
     assert "beta: checked out" in out and "(paths were ['other/'])" in out
+    assert (beta / "docs/pods.md").is_file() and not (beta / "unrelated.txt").exists()
     assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
     assert capsys.readouterr().out.count("up to date") == 2
 
