@@ -140,8 +140,19 @@ def power_source() -> str | dict[str, str]:
     return unknown(f"unrecognized pmset output: {first_line!r}")
 
 
+MEMINFO = Path("/proc/meminfo")
+
+
 def memory_free_percent() -> int | dict[str, str]:
-    """System-wide free memory, the figure `memory_pressure` prints last."""
+    """System-wide free memory as a whole percent. macOS: the figure `memory_pressure` prints last
+    (`kern.memorystatus_level`). Linux: `MemAvailable` of `MemTotal` in /proc/meminfo, rounded down."""
+    if sys.platform == "linux":
+        found = _meminfo()
+        if "unknown" in found:
+            return found
+        if not {"MemTotal", "MemAvailable"} <= found.keys() or not found["MemTotal"]:
+            return unknown("/proc/meminfo has no MemTotal or MemAvailable")
+        return found["MemAvailable"] * 100 // found["MemTotal"]
     if sys.platform != "darwin":
         return unknown(f"memory probe not implemented for {sys.platform}")
     level = _sysctl("kern.memorystatus_level")
@@ -149,11 +160,31 @@ def memory_free_percent() -> int | dict[str, str]:
 
 
 def swap_usage() -> dict[str, Any]:
-    """Swap file size and use. A rise during a run means the run paged."""
+    """Swap size and use in MiB, the unit `vm.swapusage` prints. A rise during a run means the run paged.
+    Linux: `SwapTotal`, and `SwapTotal` less `SwapFree`, from /proc/meminfo."""
+    if sys.platform == "linux":
+        found = _meminfo()
+        if "unknown" in found:
+            return found
+        if not {"SwapTotal", "SwapFree"} <= found.keys():
+            return unknown("/proc/meminfo has no SwapTotal or SwapFree")
+        return {"total_mb": found["SwapTotal"] / 1024, "used_mb": (found["SwapTotal"] - found["SwapFree"]) / 1024}
     if sys.platform != "darwin":
         return unknown(f"swap probe not implemented for {sys.platform}")
     text = _sysctl("vm.swapusage")
     return parse_swapusage(text) if text else unknown("sysctl vm.swapusage failed")
+
+
+def _meminfo() -> dict[str, Any]:
+    try:
+        return parse_meminfo(MEMINFO.read_text())
+    except OSError as error:
+        return unknown(f"{MEMINFO} unreadable: {type(error).__name__}")
+
+
+def parse_meminfo(text: str) -> dict[str, int]:
+    """`MemTotal:       32858692 kB` lines as {name: kB}; lines without a kB value (HugePages_Total) are left out."""
+    return {name: int(value) for name, value in re.findall(r"^(\w+):\s+(\d+) kB$", text, re.MULTILINE)}
 
 
 def parse_swapusage(text: str) -> dict[str, Any]:

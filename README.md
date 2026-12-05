@@ -229,7 +229,7 @@ uv run sweep --concurrency 1,2,4,8,16 --repeats 5 --requests-per-worker 8
 | `--server-manifest` | `.server/manifest.json` |
 | `--min-free-memory` | 0（不檢查） |
 
-`--min-free-memory` 大於 0 時，每次執行開始前讀取可用記憶體百分比（與 `memory_pressure` 印出的值相同），低於該值就停止掃描，結束碼為 3。vLLM-Metal 在第一個請求時就占用整個 KV cache pool，之後可用記憶體會一直維持在低檔，這是預期的現象，不代表執行無效。判斷執行期間是否發生換頁要看 `SWAP_MB`（swap 用量的增加）。有請求失敗時結束碼為 1。
+`--min-free-memory` 大於 0 時，每次執行開始前讀取可用記憶體百分比（macOS 上與 `memory_pressure` 印出的值相同；Linux 上是 `MemAvailable` 佔 `MemTotal` 的百分比，2026-12-05 起才生效），低於該值就停止掃描，結束碼為 3。vLLM-Metal 在第一個請求時就占用整個 KV cache pool，之後可用記憶體會一直維持在低檔，這是預期的現象，不代表執行無效。判斷執行期間是否發生換頁要看 `SWAP_MB`（swap 用量的增加）。有請求失敗時結束碼為 1。
 
 #### 負載模式
 
@@ -296,7 +296,7 @@ Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workloa
 
 百分位數用 nearest-rank：把 n 個值排序，取第 `ceil(p/100 × n)` 個。n 小時 p95 等於最大值或第二大的值，所以表格會印出 n。
 
-`observations` 記錄執行開始與結束時的可用記憶體百分比與 swap 用量（`vm.swapusage` 的 `total_mb` 與 `used_mb`），以及結束時的電源。可用記憶體低只代表記憶體被占用，swap 用量上升才代表執行期間發生了換頁，這樣的執行量到的不只是引擎。這些是觀察值，`runs diff` 不比對。`sweep` 記錄掃描識別碼 `id`、重複序號 `repeat`、重複次數與併發數清單，同一次掃描的執行有相同的 `id`。這些也不在 `environment` 或 `workload` 中，所以同一個併發數的兩次重複，`runs diff` 印出 `identical`；同一次掃描中兩個不同併發數的執行，`runs diff` 只印出 `workload.load.concurrency` 一行。
+`observations` 記錄執行開始與結束時的可用記憶體百分比與 swap 用量（`total_mb` 與 `used_mb`，單位 MiB），以及結束時的電源。macOS 上可用記憶體是 `kern.memorystatus_level`（`memory_pressure` 最後印的值），swap 是 `vm.swapusage`。Linux 上兩者都讀 `/proc/meminfo`：可用記憶體是 `MemAvailable` 佔 `MemTotal` 的百分比（無條件捨去成整數），swap 是 `SwapTotal` 與 `SwapTotal` 減 `SwapFree`，從 kB 換成 MiB。兩種系統的可用記憶體定義不同，跨系統只能看各自的變化。2026-12-05 之前 Linux 上的紀錄（例如 VM 上的執行）這兩項是 `unknown`。電源只在 macOS 上記錄。可用記憶體低只代表記憶體被占用，swap 用量上升才代表執行期間發生了換頁，這樣的執行量到的不只是引擎。這些是觀察值，`runs diff` 不比對。`sweep` 記錄掃描識別碼 `id`、重複序號 `repeat`、重複次數與併發數清單，同一次掃描的執行有相同的 `id`。這些也不在 `environment` 或 `workload` 中，所以同一個併發數的兩次重複，`runs diff` 印出 `identical`；同一次掃描中兩個不同併發數的執行，`runs diff` 只印出 `workload.load.concurrency` 一行。
 
 #### 輸出
 
