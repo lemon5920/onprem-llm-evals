@@ -1217,6 +1217,8 @@ REASON: 一句話
 
 對照組 `questions/judge-control.jsonl`（納入版控，與標註分開）有 40 對刻意錯配的 (回答, 事實)：同一次生成執行中每份語料 10 個不是放棄句子的回答，各配上另一份語料的一個關鍵事實，所以正確的判斷必然是 `NOT_STATED`。`eval-judge --control questions/judge-control.jsonl` 另外判斷這 40 對，結果記在 run record 的 `results.control`，報告印出 judge 在對照組上判為 `STATED` 或 `CONTRADICTED` 的比例。`rag questions check` 也驗證對照組：欄位齊全、兩題都在題庫中且在不同語料、事實取自英文原題且文字相同、預期判斷是 `not_stated`、每個回答只出現一次。
 
+對照組只適用於它所對應的那次生成執行：每一對記下回答所在的生成執行（`generation_run`，目前是 `20261202T162432361Z-acede8`）與回答的 sha256。同一個題庫的另一次生成執行，回答不同，對照組就不適用；判斷其他生成執行時不要加 `--control`。`eval-judge` 在送出任何判斷之前先比對：對照組的題目不在這次生成執行中，或回答的 sha256 不符時，立即以結束碼 2 停止，不寫紀錄，訊息寫出不符的對數與對照組是為哪一次生成執行做的。
+
 #### 量測結果
 
 在 Apple M1 Pro（32 GB 記憶體）上，三個模型伺服器與 Qdrant 同時執行，以預設 pipeline 跑完整個題庫（150 題）。耗時的執行是 `20261202T111919459Z-b2abc2`（`--no-rerank-cache`）。答案與檢查的數字不受記憶體狀況影響：較早一次在不同的記憶體狀況下執行，150 個回答逐字相同（見下面的確定性）。

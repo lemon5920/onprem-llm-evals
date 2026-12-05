@@ -210,6 +210,31 @@ def write_generation_run(runs: Path, questions: list[dict]) -> str:
     return run_id
 
 
+@pytest.mark.parametrize("pair, message", [
+    ({"id": "a", "answer_sha256": "0" * 64, "generation_run": "20261202T162432361Z-acede8"},
+     "control a: the generation run's answer is not the one the control names (1 of 1 pairs differ); "),
+    ({"id": "zz", "answer_sha256": "0" * 64, "generation_run": "x"}, "control: zz not in generation run"),
+])
+def test_a_control_file_made_for_another_generation_run_fails_before_any_judge_request(tmp_path, capsys, pair, message):
+    facts = tmp_path / "facts.jsonl"
+    facts.write_text(json.dumps({"id": "a", "facts": [{"fact": "Fact a0."}]}) + "\n")
+    runs = tmp_path / "runs"
+    gen = write_generation_run(runs, [generated("a", "Answer a [1].")])
+    control = tmp_path / "control.jsonl"
+    control.write_text(json.dumps({"fact_from": "b", "fact_index": 0, "fact": "Fact b0.", "expected": "not_stated",
+                                   **pair}) + "\n")
+    server = FakeJudge({"Fact a0.": "VERDICT: STATED", "Fact b0.": "VERDICT: NOT_STATED"})
+    code = cli.main(["eval-judge", gen, "--model", JUDGE_MODEL, "--facts", str(facts), "--runs-dir", str(runs),
+                     "--control", str(control), "--server-manifest", str(tmp_path / "none.json")],
+                    transport=httpx.MockTransport(server.handle))
+    assert code == 2 and server.bodies == []
+    assert [d.name for d in runs.iterdir()] == [gen]
+    err = capsys.readouterr().err
+    assert message in err
+    if pair["id"] == "a":
+        assert f"made from generation run(s) 20261202T162432361Z-acede8, not {gen}" in err
+
+
 def test_eval_judge_asks_one_question_per_fact_and_records_outcomes(tmp_path, capsys):
     facts = tmp_path / "facts.jsonl"
     facts.write_text("\n".join(json.dumps({"id": qid, "facts": [{"fact": f} for f in texts]})

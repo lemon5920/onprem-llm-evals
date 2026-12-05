@@ -175,11 +175,34 @@ async def _ask(
     }
 
 
+def read_control(path: Path, generation: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """The control pairs and the file they came from; raises ValueError, before anything is judged, when a
+    pair names a question the generation run lacks or an answer other than the run's.
+
+    A control file pairs the answers of one generation run (its `generation_run`); a later run of the same
+    bank gives other answers, so the file does not apply to it."""
+    data = path.read_bytes()
+    lines = list(jsonl.records(data.decode()))
+    by_id = {q["id"]: q for q in generation["results"]["questions"]}
+    missing = [line["id"] for line in lines if line["id"] not in by_id]
+    if missing:
+        raise ValueError(f"control: {', '.join(missing)} not in generation run {generation['run_id']}")
+    differ = [line["id"] for line in lines if sha256(by_id[line["id"]]["answer"]) != line["answer_sha256"]]
+    if differ:
+        made_for = sorted({line.get("generation_run", "?") for line in lines})
+        raise ValueError(
+            f"control {differ[0]}: the generation run's answer is not the one the control names "
+            f"({len(differ)} of {len(lines)} pairs differ); {path} was made from generation run(s) "
+            f"{', '.join(made_for)}, not {generation['run_id']}; leave out --control for this run")
+    return lines, {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 async def judge(
     settings: JudgeSettings, client: httpx.AsyncClient, server_manifest: Path, runs_dir: Path,
 ) -> int:
     generation = read_generation_run(runs_dir, settings.generation_run)
     facts, facts_file = read_facts(settings.facts)
+    control_lines, control_file = read_control(settings.control, generation) if settings.control else ([], None)
     server, warning = await describe_server(client, server_manifest)
     if warning:
         print(warning, file=sys.stderr)
@@ -217,15 +240,11 @@ async def judge(
         if number % 25 == 0 or number == len(generated):
             print(f"judged {number}/{len(generated)}", file=sys.stderr)
 
-    control, control_file = [], None
-    if settings.control is not None:
+    control = []
+    if control_lines:
         by_id = {q["id"]: q for q in generated}
-        data = settings.control.read_bytes()
-        control_file = {"path": str(settings.control), "sha256": hashlib.sha256(data).hexdigest()}
-        for line in jsonl.records(data.decode()):
+        for line in control_lines:
             q = by_id[line["id"]]
-            if sha256(q["answer"]) != line["answer_sha256"]:
-                raise ValueError(f"control {line['id']}: the generation run's answer is not the one the control names")
             with tracer.span("rag.judge_control", attributes={"id": line["id"]}) as root:
                 asked = await _ask(client, request, tracer, root, q["question"], line["fact"], q["answer"])
             control.append({**{key: line[key] for key in ("id", "fact_from", "fact_index")}, **asked})
