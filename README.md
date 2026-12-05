@@ -450,7 +450,7 @@ uv run rag fetch
 uv run rag fetch --corpus react
 ```
 
-`rag fetch` 以 blobless 的 partial clone 與 sparse checkout 只取出 `paths`，放在 `.corpora/<語料>/`（不納入版控）。已經在正確 commit 的語料不會重抓；commit 或路徑不同時移到 `corpora.toml` 的狀態。語料的檔案是路徑下所有 `.md` 與 `.mdx`。
+`rag fetch` 以 blobless 的 partial clone 與 sparse checkout 只取出 `paths`，放在 `.corpora/<語料>/`（不納入版控）。已經在正確 commit 的語料不會重抓；commit 或路徑不同時移到 `corpora.toml` 的狀態，訊息寫出哪一項不同。路徑是否相同，比對的是 `fetch` 上次取出後寫下的 `.git/onprem-llm-evals-fetched.json`（commit 與 `paths`），不是 `git sparse-checkout list` 的輸出；沒有這個檔的舊 checkout 才用 git 的列表。語料的檔案是路徑下所有 `.md` 與 `.mdx`。
 
 #### 解析
 
@@ -2873,6 +2873,8 @@ uv run python -m onprem_llm_evals.gcp_usage
 ```bash
 uv run pytest
 ```
+
+一個測試超過 120 秒還沒結束時，pytest 會把每個 thread 的堆疊寫到 stderr（`pyproject.toml` 的 `faulthandler_timeout`；不會中止測試），用來看卡在哪裡。
 
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 

@@ -5,6 +5,7 @@ checks out only the corpus paths, with a blobless partial clone, so the
 Kubernetes website repository does not have to be downloaded whole.
 """
 
+import json
 import subprocess
 import tomllib
 from dataclasses import dataclass
@@ -78,18 +79,37 @@ def _git(cwd: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+# What `fetch` last checked out, written after the checkout succeeds: the commit and the paths as
+# corpora.toml gives them. Convergence compares against this rather than against git's own listing of the
+# sparse-checkout patterns, whose form fetch does not control.
+FETCHED = "onprem-llm-evals-fetched.json"
+
+
+def _fetched_paths(target: Path) -> list[str]:
+    """The paths of the last checkout: from `FETCHED`, or, for a checkout from before that file, git's listing."""
+    marker = target / ".git" / FETCHED
+    if marker.is_file():
+        return json.loads(marker.read_text())["paths"]
+    return _git(target, "sparse-checkout", "list").splitlines()
+
+
 def fetch(corpus: Corpus, corpora_dir: Path) -> str:
     """Check out the corpus paths at its commit. Returns what was done.
 
     Converges: an existing checkout at the right commit is left alone, and one
-    at another commit or with other paths is moved to the pinned state.
+    at another commit or with other paths is moved to the pinned state; the
+    message then says which of the two differed.
     """
     target = checkout_dir(corpus, corpora_dir)
+    was = ""
     if (target / ".git").is_dir():
         head = _git(target, "rev-parse", "HEAD")
-        paths = _git(target, "sparse-checkout", "list").splitlines()
+        paths = _fetched_paths(target)
         if head == corpus.commit and paths == list(corpus.paths):
             return "up to date"
+        differs = ([f"HEAD was {head[:12]}"] if head != corpus.commit else []) + (
+            [f"paths were {paths}"] if paths != list(corpus.paths) else [])
+        was = f" ({'; '.join(differs)})"
     else:
         target.mkdir(parents=True, exist_ok=True)
         _git(target, "init", "--quiet")
@@ -97,7 +117,8 @@ def fetch(corpus: Corpus, corpora_dir: Path) -> str:
     _git(target, "sparse-checkout", "set", "--no-cone", *corpus.paths)
     _git(target, "fetch", "--quiet", "--depth", "1", "--filter=blob:none", "origin", corpus.commit)
     _git(target, "checkout", "--quiet", "--detach", corpus.commit)
-    return f"checked out {corpus.commit[:12]}"
+    (target / ".git" / FETCHED).write_text(json.dumps({"commit": corpus.commit, "paths": list(corpus.paths)}) + "\n")
+    return f"checked out {corpus.commit[:12]}{was}"
 
 
 def source_files(corpus: Corpus, corpora_dir: Path) -> list[tuple[str, Path]]:

@@ -17,7 +17,7 @@ from onprem_llm_evals.agent import cli as agent_cli
 from onprem_llm_evals.agent.docs import RetrievalDocsSearch
 from onprem_llm_evals.agent.tools import search_docs_tool
 from onprem_llm_evals.mcp.protocol import CallContext
-from onprem_llm_evals.rag import bm25, cli, generation_eval, prompt
+from onprem_llm_evals.rag import bm25, cli, corpus, generation_eval, prompt
 from onprem_llm_evals.rag.ask import IndexMismatch, check_embedding_server
 from onprem_llm_evals.rag.qdrant import Hit
 from onprem_llm_evals.rag.strategies import fuse
@@ -273,6 +273,28 @@ def test_fetch_checks_out_only_corpus_paths_and_converges(workspace, capsys):
     assert out.count("up to date") == 2
     assert (workspace / ".corpora/beta/docs/pods.md").is_file()
     assert not (workspace / ".corpora/beta/unrelated.txt").exists()
+
+
+def test_fetch_converges_whatever_form_git_lists_the_patterns_in(workspace, capsys, monkeypatch):
+    """Convergence reads what fetch recorded, not `git sparse-checkout list`, whose output fetch does not
+    control (on a 2026-12-05 Ubuntu VM the second fetch checked out again; the listing there was not seen)."""
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    real = corpus._git
+    monkeypatch.setattr(corpus, "_git", lambda cwd, *args: "/" + real(cwd, *args) if args[:2] == (
+        "sparse-checkout", "list") else real(cwd, *args))
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    assert capsys.readouterr().out.count("up to date") == 2
+
+
+def test_fetch_moves_a_checkout_without_the_record_and_says_what_differed(workspace, capsys):
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    (workspace / ".corpora/beta/.git" / corpus.FETCHED).unlink()  # a checkout from before the record
+    corpus._git(workspace / ".corpora/beta", "sparse-checkout", "set", "--no-cone", "other/")
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    out = capsys.readouterr().out
+    assert "beta: checked out" in out and "(paths were ['other/'])" in out
+    assert cli.main(["fetch", *corpus_flags(workspace)]) == 0
+    assert capsys.readouterr().out.count("up to date") == 2
 
 
 def test_index_writes_offsets_counts_and_a_run_record(workspace, capsys):
