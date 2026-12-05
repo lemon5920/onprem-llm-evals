@@ -194,6 +194,8 @@ Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 s
 
 **舊紀錄**：沒有 `model.generation_config` 的 manifest（2026-12-05 之前），以及 `workload.request` 沒有 `repetition_penalty` 的紀錄，代表套用 server 的預設，值沒有記錄。2026-12-05 之前 VM 上的生成評測與 judge 都屬於這一種；依 vLLM 的行為，用的是各模型 `generation_config.json` 的值，但紀錄本身無法證明這一點。
 
+2026-12-05 在 VM 上的實測（manifest 與啟動訊息的值、1.05 對 1.0）見 [2026-12-05 在 VM 上比較取樣預設值與 AWQ](#2026-12-05-在-vm-上比較取樣預設值與-awq)。
+
 `trace.jsonl` 每行是一個 span，欄位是 `trace_id`、`span_id`、`parent_id`、`name`、`start_time`、`end_time`、`start_ns`、`end_ns`、`status`、`attributes` 與 `events`。一個請求是一棵 span 樹：
 
 | Span | 範圍 |
@@ -2470,6 +2472,127 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 - 未命中但正確（標註）：`lodash-019`、`lodash-019-zh`、`react-004`、`react-021-zh`、`react-hook-form-001`、`react-hook-form-003`、`react-hook-form-007`、`react-hook-form-017`、`react-hook-form-001-zh`、`kubernetes-008`、`kubernetes-015`。其中 3 題的段落含有 `indirect` 答案，`react-004` 的段落與 `direct` 答案部分重疊（段落切在答案中間，不算命中），其餘的段落來自答案所在的文件但不含答案，或完全來自其他文件；這些回答是從相鄰的內容推得，還是來自模型本身的知識，沒有逐題確認。`lodash-019-zh` 的回答明說資料來源中沒有 `_.pull`，由 `_.remove` 的描述類推。
 - 命中而放棄的 3 題是 `lodash-012`、`lodash-013`、`lodash-025`；沒有回答接上放棄的句子。停在 `max_tokens` 的 `react-033` 照原樣判斷，judge 與標註都判為正確。
 - judge 對繁體中文回答寫的理由是簡體中文；判斷的格式不受影響。
+
+#### 2026-12-05 在 VM 上比較取樣預設值與 AWQ
+
+**條件**：
+
+- **硬體與位置**：2026-12-05（UTC 06:28 起，最後一次 G5 在 08:10 開始）在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，VM 在 `us-east4-c`。
+- **引擎與程式**：vLLM 0.33.0，commit `485b0ba`（每筆紀錄的 `environment.client.git`，`dirty: false`），用戶端也在 VM 上。
+- **評測設定**：`rag-paragraph` 索引（`20261203T183018671Z-11230e`），hybrid 加重排序，前 5 段，限定語料，150 題，temperature 0，`max_tokens` 512。
+- **LLM server**：以 `rag-stack-cuda.sh` 啟動，`--max-model-len 8192 --gpu-memory-utilization 0.75 --disable-prefix-caching`。
+- **judge**：`Qwen/Qwen2.5-14B-Instruct-AWQ`，單獨啟動（`--max-model-len 4096 --gpu-memory-utilization 0.92 --disable-prefix-caching`），不帶 `--control`（對照組只適用於它對應的那次生成執行，見[判斷答案是否正確](#判斷答案是否正確llm-judge)）。
+- **次數**：每種設定只跑一次。
+
+| 代號 | 設定 | 生成執行 | judge 執行 |
+| --- | --- | --- | --- |
+| G1 | `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`），請求不帶 `repetition_penalty` | `20261205T062834714Z-b52f0f` | `20261205T073429475Z-93df28` |
+| G2 | 同 G1 的 server，`--repetition-penalty 1.0` | `20261205T064559543Z-e7d6f3` | `20261205T073918704Z-dc978b` |
+| G3 | `Qwen/Qwen2.5-7B-Instruct-AWQ`（4-bit，group size 128，revision `b250375`），`CHAT_MODEL` 換掉 LLM，其他伺服器不變 | `20261205T070432493Z-1cf9b1` | `20261205T074404764Z-b41655` |
+| G4 | 同 G1 的設定，整個 stack 重新啟動（LLM 最後啟動） | `20261205T075326202Z-0b1cad` | 無 |
+| G5 | 同 G4 的 server 再跑一次 | `20261205T081051364Z-0ede9c` | 無 |
+
+##### 取樣預設值的實測
+
+- **各 server 的 manifest**：三個 LLM server（G1/G2、G3、G4/G5）與 judge 的 manifest，`model.generation_config.server_defaults` 都是 `repetition_penalty 1.05, temperature 0.7, top_k 20, top_p 0.8`。
+- **與啟動訊息一致**：vLLM 啟動時印出的 `Default vLLM sampling parameters have been overridden by ...` 是同一組值。
+- **兩份 `generation_config.json`**：bf16 與 AWQ 只差 `transformers_version`（4.37.0 對 4.41.1）。
+- **請求實際生效的值**：請求都送 `temperature`（0），所以 `temperature`、`top_k`、`top_p` 的預設值不起作用。沒送 `repetition_penalty` 的請求套用 1.05。
+- **judge 也套用 1.05**：judge 的請求同樣沒有送 `repetition_penalty`。
+- **2026-12-05 之前的紀錄**：生成與 judge 都沒有這個欄位，見[取樣參數的預設值](#取樣參數的預設值)的舊紀錄讀法。
+
+##### 1.05 對 1.0，bf16 對 AWQ
+
+| | G1 bf16（預設 1.05） | G2 bf16，1.0 | G3 AWQ（預設 1.05） |
+| --- | --- | --- | --- |
+| judge：`correct`／`wrong`／`abstained` | 130／14／6 | 124／19／7 | 127／21／2 |
+| `wrong` 中與事實矛盾／沒說出事實 | 2／12 | 0／19 | 4／17 |
+| 命中且正確／命中但錯／未命中且錯／未命中但正確 | 118／11／3／12 | 115／14／5／9 | 120／11／10／7 |
+| 命中而放棄／未命中而放棄 | 3／3 | 3／4 | 1／1 |
+| `answered`／停在 `max_tokens` | 149／1 | 150／0 | 150／0 |
+| `abstained`（確定性檢查） | 6 | 7 | 3 |
+| `cites_direct_gold` | 104 | 104 | 105 |
+| 繁體中文題 `no_simplified` | 22/30 | 22/30 | 17/30 |
+| 平均輸出 token | 107 | 99 | 118 |
+| 每個 token 的 decode 毫秒（中位數） | 56.2 | 56.0 | 19.0 |
+| 每題 decode 毫秒（平均／中位數） | 5,959／4,433 | 5,503／4,152 | 2,222／1,789 |
+| 每題總時間毫秒（平均） | 6,883 | 6,426 | 3,158 |
+
+**怎麼讀這張表**：
+
+- 「命中」是 5 個段落含有 `direct` 答案。三次執行的 5 個段落與 prompt token 數 150 題都相同（`eval-generation-compare`），所以命中都是 132 題，差別只在生成。
+- 交叉表與 `wrong` 的兩種原因來自 `eval-judge-report`。這個 judge 幾乎不判 `CONTRADICTED`，所以兩種原因不能以它區分（見[2026-12-02 的評選](#2026-12-02-在-vm-上評選-judge-與歸因)）。
+
+**逐題比較**（`eval-generation-compare`，給了兩邊的 judge 執行）：
+
+- **G1 對 G2**：
+  - 逐字相同 28/150。
+  - judge 結果改變 6 題：`correct` → `wrong` 5 題（`lodash-010`、`lodash-017`、`lodash-019-zh`、`react-035`、`kubernetes-015`），`correct` → `abstained` 1 題（`kubernetes-008`）。沒有一題反方向改變。
+- **G1 對 G3**：
+  - 逐字相同 2/150。
+  - judge 結果改變 14 題，其中由對變錯 7 題、由錯或放棄變對 4 題：
+    - `correct` → `wrong` 7 題（`lodash-019`、`lodash-033`、`react-035`、`react-021-zh`、`react-hook-form-007`、`react-hook-form-017-zh`、`kubernetes-015`）；
+    - `abstained` → `wrong` 3 題（`lodash-025`、`react-hook-form-004`、`react-hook-form-035`）；
+    - `wrong` → `correct` 3 題（`lodash-018`、`react-013`、`react-032`）；
+    - `abstained` → `correct` 1 題（`lodash-012`）。
+
+**各階段耗時**（每題平均毫秒，`eval-generation-report`）：
+
+| 階段 | G1 | G2 | G3 |
+| --- | --- | --- | --- |
+| 檢索（embedding、Qdrant、BM25、融合） | 94.8 | 93.6 | 93.4 |
+| 重排序（50 對） | 375.1 | 375.6 | 373.0 |
+| prefill | 394.9 | 394.8 | 447.6 |
+| decode | 5,959.1 | 5,503.3 | 2,222.2 |
+| 其餘 | 58.7 | 59.0 | 21.4 |
+| 總計 | 6,882.6 | 6,426.3 | 3,157.5 |
+
+AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 53 毫秒。decode 佔總時間的比例由 87% 降到 70%，重排序與 prefill 的比例相對變大（12% 與 14%）。
+
+##### 跨主機的可重現性
+
+**拿 2026-12-02 的基準與 G1 比**：
+
+- **兩次執行**：#8 的基準 `20261202T162432361Z-acede8`（2026-12-02，VM 在 `us-central1-b`，commit `6f0b059`，關閉 prefix caching，judge `20261202T200838521Z-bd63f2`）對 G1。
+- **輸入相同**：5 個段落 150/150 相同，prompt token 數 150/150 相同。
+- **回答不同**：逐字相同的回答只有 82/150。
+- **judge 結果相同**：兩邊都是 130／14／6，交叉表每一格都相同，0 題改變。
+
+**兩筆紀錄的差異**：
+
+- `environment` 的差異：commit、三個伺服器的啟動時間，以及這一版新增的 `generation_config` 欄位（舊紀錄沒有）。
+- `workload` 的差異：只有索引。G1 用的是 2026-12-03 重建的 `rag-paragraph`（`20261203T183018671Z-11230e`），基準用的是 `20261202T135719687Z-7fec52`。設定相同，取出的段落 150 題相同。
+- 引擎版本、套件、驅動、權重 revision 與 `--disable-prefix-caching` 都相同。
+
+**同一天在這台 VM 上的重跑**：
+
+| 比較 | 逐字相同的回答 |
+| --- | --- |
+| G1 對 G4（整個 stack 重新啟動，LLM 最後啟動） | 150/150 |
+| G4 對 G5（同一個 server 再跑一次） | 150/150 |
+| 基準 `acede8` 對 G1（不同天、不同 VM） | 82/150 |
+
+**歷次的 zone**：2026-12-02 時，在同一台 VM 上重新開機後另外啟動的 server 也 150/150 相同（見[2026-12-02 的生成評測](#2026-12-02-在-vm-上的生成評測)）。之後 VM 依 `.gcp/usage.tsv` 換過 zone：2026-12-03 在 `us-central1-c`，2026-12-04 在 `northamerica-northeast2-a`，2026-12-05 在 `us-east4-c`。換 zone 是以磁碟快照搬過去，權重、索引與服務是同一份，但實體主機不同。紀錄中沒有能分辨實體主機的欄位。
+
+**目前能說的**：
+
+- 今天同一台 VM 上，重新啟動 server、改變啟動順序、同一個 server 連跑，回答都逐字相同。
+- 與 12-02 的差異不是啟動順序造成的。
+- 是程式（commit）還是主機造成的，下面一列的重跑才能分辨。
+
+以基準的 commit `6f0b059` 在今天的 VM 上重跑（G6）：待補。
+
+**限制**：
+
+- 每種設定只跑一次，只有一個 judge（14B AWQ）；judge 本身與標註的差異見 [2026-12-02 的評選](#2026-12-02-在-vm-上評選-judge-與歸因)。上表正確數的差（例如 130 對 124 對 127）在這個誤差之內與否，這次沒有估計。
+- AWQ 與 bf16 只比了一組權重（Qwen 官方的 AWQ），在一張 L4 上，vLLM 選用的 AWQ kernel 沒有記錄。
+- 1.0 只比了 `repetition_penalty` 一個欄位；judge 在三組中都套用 1.05。
+
+##### 待決定（#25）
+
+- 之後的評測是否明確送出 `repetition_penalty`（目前不送，套用模型 `generation_config.json` 的 1.05）。
+- 生成評測是否改用 AWQ。
+- vLLM 的 `--generation-config` 是否改為 `vllm`（不讀模型的 `generation_config.json`）。
 
 #### 2026-12-02 在 VM 上執行 agent
 
