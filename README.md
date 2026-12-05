@@ -2698,7 +2698,7 @@ gcloud compute instances list --project="$GCP_PROJECT" --account="$GCP_ACCOUNT"
 scripts/gcp/delete.sh
 ```
 
-`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。停機時間讀的是 GCP 的 `lastStopTimestamp`。因執行時間上限自動停機時沒有人執行 `stop.sh`，所以 `start.sh` 與 `delete.sh` 在動作前，若 VM 是 `TERMINATED`，會先補記這次停機；再跑一次 `stop.sh` 也會補記。已記過的停機不會重複寫入，停機期間不會算成執行時數。磁碟以每顆開機磁碟從建立（刪除後的第一筆紀錄）到刪除的時數加總計費，最後一顆尚未刪除時算到現在。紀錄的 zone 決定區域，機器與磁碟各依區域的價格計費，每個區域一列；價格表在 `src/onprem_llm_evals/gcp_usage.py`，紀錄中出現不在表中的區域時報錯。累計時數與估算費用：
+`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。停機時間讀的是 GCP 的 `lastStopTimestamp`。因執行時間上限自動停機時沒有人執行 `stop.sh`，所以 `start.sh` 與 `delete.sh` 在動作前，若 VM 是 `TERMINATED`，會先補記這次停機；再跑一次 `stop.sh` 也會補記。已記過的停機不會重複寫入，停機期間不會算成執行時數。磁碟以每顆開機磁碟從建立到刪除的時數加總計費。每顆磁碟屬於一個 zone：那個 zone 在上次刪除之後的第一筆紀錄是建立，同一個 zone 的 `delete` 是刪除；尚未刪除的磁碟算到現在，每顆各印一行 `note`。所以以快照把 VM 搬到另一個 zone 時（2026-12-04 從 us-central1-c 搬到 northamerica-northeast2-a），舊 zone 的磁碟照算，直到記下它的刪除。不經 `delete.sh` 刪除的磁碟（例如在主控台刪除），要手動在 `.gcp/usage.tsv` 補一行 `<UTC 時間>	delete	<instance>	<zone>`，與 `delete.sh` 寫的格式相同。快照的費用不計入。紀錄的 zone 決定區域，機器與磁碟各依區域的價格計費，每個區域一列；價格表在 `src/onprem_llm_evals/gcp_usage.py`，紀錄中出現不在表中的區域時報錯。累計時數與估算費用：
 
 ```bash
 uv run python -m onprem_llm_evals.gcp_usage

@@ -3,10 +3,13 @@
 Each line of the log is `<UTC time>\t<event>\t<instance>\t<zone>`, where the
 event is `start`, `stop`, or `delete` and the time is the one GCP recorded.
 The machine is billed from each start to the next stop. Each boot disk is billed
-from its creation to its deletion, whether the VM runs or not; creation is the
-first event after the previous deletion, the start that create.sh logs. Both
-are priced in the region of the zone the log names, since a stockout can mean
-recreating the VM in another region.
+from its creation to its deletion, whether the VM runs or not. A disk belongs to
+one zone: it is created by the first event in its zone after that zone's
+previous deletion (the start that create.sh logs) and ends at a deletion in its
+zone, so a disk left in one zone while the VM runs in another (moved by a
+snapshot) is billed until its own deletion is logged. Both are priced in the
+region of the zone the log names, since a stockout can mean recreating the VM in
+another region.
 """
 
 import argparse
@@ -103,20 +106,19 @@ def running(events: list[Event], now: datetime) -> list[Interval]:
 
 
 def disks(events: list[Event], now: datetime) -> list[Interval]:
-    """Creation-to-deletion spans, one per boot disk. The last runs until now
-    when it has no deletion yet."""
+    """Creation-to-deletion spans, one per boot disk, at most one open per zone,
+    in order of creation. A disk with no deletion yet runs until now."""
     spans = []
-    created: Event | None = None
+    created: dict[str, Event] = {}
     for event in events:
         if event.kind == "delete":
-            if created is not None:
-                spans.append(Interval(created.at, event.at, open=False, region=region(created.zone)))
-            created = None
-        elif created is None:
-            created = event
-    if created is not None:
-        spans.append(Interval(created.at, now, open=True, region=region(created.zone)))
-    return spans
+            first = created.pop(event.zone, None)
+            if first is not None:
+                spans.append(Interval(first.at, event.at, open=False, region=region(first.zone)))
+        elif event.zone not in created:
+            created[event.zone] = event
+    spans += [Interval(first.at, now, open=True, region=region(first.zone)) for first in created.values()]
+    return sorted(spans, key=lambda span: span.start)
 
 
 def _price(name: str) -> Price:
@@ -155,8 +157,9 @@ def report(events: list[Event], now: datetime) -> list[str]:
         lines.append(
             f"disk:    {DISK_GIB} GiB x {hours:.3f} h x US${price}/GiB-h = US${cost:.2f} ({name}{_disk_flag(name)})"
         )
-    if disk_spans and disk_spans[-1].open:
-        lines.append(f"note: the disk in {disk_spans[-1].region} still exists and is billed until deleted")
+    for span in disk_spans:
+        if span.open:
+            lines.append(f"note: the disk in {span.region} still exists and is billed until deleted")
     lines.append(f"total:   US${total:.2f}")
     if intervals and intervals[-1].open:
         lines.append(
