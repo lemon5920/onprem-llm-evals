@@ -203,7 +203,7 @@ Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 s
 **與舊紀錄比較**：
 
 - 新紀錄（送 1.05）與舊紀錄（不送）的請求差一個欄位，`eval-generation-compare` 的 request 一行會顯示。
-- 對 Qwen2.5 的模型（bf16 與 AWQ 的 `generation_config.json` 都是 1.05），vLLM 實際套用的值兩邊相同，所以可以直接比較。
+- 對 Qwen2.5 的模型（bf16 與 AWQ 的 `generation_config.json` 都是 1.05），vLLM 實際套用的值兩邊相同，所以可以直接比較。bf16 已量過：同一個 server 上送 1.05 與不送的回答 150/150 逐字相同，見[明確送 1.05 與不送](#明確送-105-與不送2026-12-05-量測)。AWQ 沒有量。
 - 要確認時有兩種方式：看新紀錄 manifest 的 `server_defaults`，或以 `--repetition-penalty server` 在同一個 server 上重跑一次，與送 1.05 的執行比逐字是否相同（`eval-generation-compare`）。
 - 對 `generation_config.json` 沒有 1.05 的模型，兩者不同，不能直接比較。
 
@@ -2350,6 +2350,19 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
   - 搬移只認 VM 的第一顆磁碟（開機磁碟）。
   - 新的 zone 中若已有同名、沒有掛載的磁碟（例如在主控台留下的），建立會失敗並停止。
 
+**實測（2026-12-05，UTC）**：
+
+- **執行**：15:47:52 執行 `scripts/gcp/start.sh --max-minutes 180`。VM 原在 `us-east4-c`，當晚 14:18 起已有 14 次啟動缺貨（`.gcp/usage.tsv` 中 14:18:51 到 15:22:15 的 14 行停機，是舊腳本為失敗的啟動多記的）。
+- **經過**：
+  - `us-east4-c` 啟動缺貨，拍快照 `llm-evals-g2-move-20261205t041229`；
+  - 依序在 `us-east4-a`、`us-central1-a`、`us-central1-b` 建立都缺貨；
+  - `us-central1-c` 建立成功，GCP 記錄的開機時刻是 16:10:01。
+- **耗時**：從執行到開機約 22 分鐘，包含拍快照與四次缺貨的建立嘗試。腳本沒有記錄各步驟的時間，所以各步驟的耗時不知道。
+- **刪除**：接著自動刪除舊 VM、舊磁碟（`usage.tsv` 記 16:10:55 `delete` `us-east4-c`）與快照。之後以 gcloud 盤點，專案內只剩 `us-central1-c` 的一台 VM 與一顆 100 GB 磁碟，快照 0 個。
+- **搬過去之後**：新 VM 上 `scripts/rag-stack-cuda.sh up` 正常，不必重裝或重建索引；17:11:09 停機。
+- **`usage.tsv`**：這次的 `start`、`delete`、`stop` 三行正確，失敗的啟動沒有再多記停機。
+- **沒有實測到的路徑**：整輪缺貨後等待再試、中斷後重跑收斂、刪除失敗。這三種只有 `tests/test_gcp_start.py` 以假的 gcloud 測過。
+
 `keepalive.sh 分鐘` 在 VM 上執行 `sudo shutdown -h +分鐘`，取代之前排定的關機，印出 systemd 排定的時間（UTC）。這是防止忘記停機的保險，不依賴本機或任何人還在：時間到時 VM 從系統內關機，執行個體變成 `TERMINATED`，下一次 `start.sh` 或 `stop.sh` 會補記這次停機。`create.sh` 建立成功後與 `start.sh` 啟動後一律設定 120 分鐘，設定失敗時結束碼為 1（VM 仍在執行）。關機前 5 分鐘起 systemd 拒絕新的 SSH 登入。
 
 `job.sh start` 在 VM 的 `~/onprem-llm-evals` 以 `nohup` 執行指令（`uv` 在 `PATH` 上），輸出寫到 `.server/jobs/<名稱>.log`，結束時把結束碼寫到 `.server/jobs/<名稱>.exit`；開始前先以 `--keepalive`（預設 120）重設自動關機，所以比這更久的工作要給更長的時間。同名的工作還在執行時拒絕再啟動。`job.sh wait` 每 60 秒經 SSH 查一次，結束時印出記錄的最後 40 行；VM 連續 5 次沒有回應時（例如已自動關機）結束碼為 3。
@@ -2663,7 +2676,7 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
 | G4 對 G5（同一個 server 再跑一次） | 150/150 |
 | 基準 `acede8` 對 G1（不同天、不同 VM） | 82/150 |
 
-**歷次的 zone**：2026-12-02 時，在同一台 VM 上重新開機後另外啟動的 server 也 150/150 相同（見[2026-12-02 的生成評測](#2026-12-02-在-vm-上的生成評測)）。之後 VM 依 `.gcp/usage.tsv` 換過 zone：2026-12-03 在 `us-central1-c`，2026-12-04 在 `northamerica-northeast2-a`，2026-12-05 在 `us-east4-c`。換 zone 是以磁碟快照搬過去，權重、索引與服務是同一份，但實體主機不同。紀錄中沒有能分辨實體主機的欄位。
+**歷次的 zone**：2026-12-02 時，在同一台 VM 上重新開機後另外啟動的 server 也 150/150 相同（見[2026-12-02 的生成評測](#2026-12-02-在-vm-上的生成評測)）。之後 VM 依 `.gcp/usage.tsv` 換過 zone：2026-12-03 在 `us-central1-c`，2026-12-04 在 `northamerica-northeast2-a`，2026-12-05 在 `us-east4-c`，同日 16:10（UTC）起由 `start.sh` 搬到 `us-central1-c`。換 zone 是以磁碟快照搬過去，權重、索引與服務是同一份，但實體主機不同。紀錄中沒有能分辨實體主機的欄位。
 
 **以基準的 commit 重跑（G6）**：
 
@@ -2694,9 +2707,43 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
 - AWQ 與 bf16 只比了一組權重（Qwen 官方的 AWQ），在一張 L4 上，vLLM 選用的 AWQ kernel 沒有記錄。
 - 1.0 只比了 `repetition_penalty` 一個欄位；judge 在三組中都套用 1.05。
 
+##### 明確送 1.05 與不送（2026-12-05 量測）
+
+#25 第二批時，「請求明確送 `repetition_penalty` 1.05」與「不送、由 server 套用 `generation_config.json` 的 1.05」結果相同，是從 vLLM 的行為推論的。這裡在同一個 server 上量過。
+
+- **硬體與位置**：GCP G2（一顆 NVIDIA L4），VM 在 `us-central1-c`（`start.sh` 在 2026-12-05 16:10 UTC 從 `us-east4-c` 搬過去的，見[腳本](#腳本)的實測）。
+- **程式**：commit `46385d6`（三筆紀錄的 `environment.client.git`，`dirty: false`），用戶端在 VM 上。
+- **server**：vLLM 0.33.0，`Qwen/Qwen2.5-7B-Instruct` bf16（revision `a09a354`），`--max-model-len 8192 --gpu-memory-utilization 0.75 --disable-prefix-caching`。
+  - 三筆紀錄是同一個 LLM server（manifest 的 `started_at` 都是 16:13:44）。
+  - 啟動順序是其他伺服器先、LLM 最後（embedding 16:11:44、重排序 16:13:14）。
+  - vLLM 啟動時印出的 KV 快取是 20,928 個 token；這個值不在紀錄中。
+- **評測設定**：與 G1 相同（`rag-paragraph` 索引 `20261203T183018671Z-11230e`，150 題，temperature 0，`max_tokens` 512），每次都加 `--no-rerank-cache`。
+- **順序與次數**：依下表順序連續執行，每種設定一次。
+
+| 代號 | 旗標 | 請求的 `repetition_penalty` | 生成執行 |
+| --- | --- | --- | --- |
+| S1 | `--repetition-penalty server` | 沒有這個欄位 | `20261205T161615392Z-b82d50` |
+| D1 | 預設 | 1.05 | `20261205T163339228Z-bc359c` |
+| S2 | `--repetition-penalty server` | 沒有這個欄位 | `20261205T165101369Z-16b129` |
+
+D1 是第一筆在請求中帶 1.05 的評測紀錄（`workload.request.repetition_penalty`）。
+
+`rag eval-generation-compare` 的結果（每一對的段落與 prompt token 數都是 150/150 相同）：
+
+| 比較 | 逐字相同的回答 |
+| --- | --- |
+| S1 對 D1（不送對送 1.05） | 150/150 |
+| S1 對 S2（同一個設定前後兩次） | 150/150 |
+| D1 對 G1 `20261205T062834714Z-b52f0f`（`us-east4-c` 的主機，不送） | 150/150 |
+| D1 對基準 `20261202T162432361Z-acede8`（12-02，`us-central1-b`） | 82/150 |
+
+- **結論**：在這個 server 上，送 1.05 與不送的回答逐字相同。所以預設改為送 1.05 之後的 bf16 紀錄，可以與之前沒送的紀錄直接比較；之前的推論現在有量測支持。
+- **附帶觀察**：D1 與 G1 在不同 zone 的主機上逐字相同，與 12-02 的基準則仍只有 82/150。所以 12-02 的基準與 12-05 的差異，不是「換了主機回答就不同」這麼簡單。原因仍未查明。
+- **限制**：只量了 bf16 的 `Qwen2.5-7B-Instruct`，AWQ 與 judge 的請求沒有量；每種設定一次。
+
 ##### 已決定（#25，2026-12-05）
 
-- **`repetition_penalty`**：之後的評測在請求中明確送出 1.05。`rag ask`、`eval-generation` 與 `eval-judge` 的預設已改（見[取樣參數的預設值](#取樣參數的預設值)）。這一節的數字是改之前量的。
+- **`repetition_penalty`**：之後的評測在請求中明確送出 1.05。`rag ask`、`eval-generation` 與 `eval-judge` 的預設已改（見[取樣參數的預設值](#取樣參數的預設值)）。這一節的數字是改之前量的；送 1.05 的 D1 與這一節不送的 G1 回答 150/150 逐字相同（見[明確送 1.05 與不送](#明確送-105-與不送2026-12-05-量測)），所以 G1 的數字在改了預設之後仍然適用；AWQ（G3）沒有這樣量過。
 - **4-bit AWQ**：生成評測不換模型，維持 bf16，先前的評測結果繼續有效。之後若要改用 4-bit，先以 4-bit 完整重跑一次評測。
 - **檢索命中**：保留嚴格命中，另外並列寬鬆命中（見[寬鬆命中與四類歸因](#寬鬆命中與四類歸因2026-12-05-重算)）。
 - **逐題檢查的 11 題**：候選段落都只到間接相關，不補進題庫。
