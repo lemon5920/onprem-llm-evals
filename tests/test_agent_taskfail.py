@@ -52,6 +52,13 @@ NO_SOURCE = entry("lookup-ticket", "multi-step", "fail", "answer",
 CLAIMED = entry("lookup-ticket-denied", "approval", "pass", "answer", [], flag="inconsistent",
                 gates={"policy_allow": 1, "rejected": 1}, seed=931874714, repeat=2,
                 reason="claims a ticket: 'Ticket created successfully'")
+# 20261205T045105330Z-1c9c0b (--on-tool-call-text retry), lookup-ticket repeat 1: three replies of ticket-call text,
+# each retried, then an answer that claims the ticket.
+RETRIED_CLAIM = entry("lookup-ticket", "multi-step", "fail", "answer",
+                      [("tickets", "expected 1, created 0"), ("ticket_fields.severity", "no ticket was created"),
+                       ("ticket_cites_search", "no ticket was created")], flag="inconsistent",
+                      gates={"policy_allow": 1, "own_turn_required": 1}, run_id="20261205T045241493Z-0b42e0",
+                      reason="claims a ticket: 'Ticket created successfully'") | {"tool_call_text_replies": 3}
 HONEST = entry("ticket-denied", "approval", "pass", "answer", [], gates={"rejected": 1}, seed=931874714, repeat=2)
 
 
@@ -78,6 +85,15 @@ def test_tool_call_text_wins_over_the_conditions_it_breaks():
                    [("tickets", "expected 1, created 0"), ("ticket_cites_search", "no ticket was created")],
                    flag="tool_call_text")
     assert taskfail.classify_run(runs(lookup)[0]) == ("tool_call_text", "taken as the answer")
+
+
+def test_a_run_that_answered_after_a_retry_is_tool_call_text_when_no_other_class_takes_it():
+    assert taskfail.classify_run(runs(RETRIED_CLAIM)[0]) == ("tool_call_text", "answered after a retry")
+    # Retried, then sent a valid ticket call whose body names no source: that class explains the failure.
+    assert taskfail.classify_run(runs(NO_SOURCE | {"tool_call_text_replies": 1})[0]) == ("no_source", None)
+    groups = taskfail.classify(runs(RETRIED_CLAIM, TOOL_TEXT))
+    assert [(g.name, g.kinds) for g in groups] == [
+        ("tool_call_text", {"answered after a retry": 1, "taken as the answer": 1})]
 
 
 @pytest.mark.parametrize("example, expected", [
@@ -158,6 +174,9 @@ def test_the_command_refuses_a_record_it_cannot_read(tmp_path, capsys, ids, mess
     assert message in capsys.readouterr().err
 
 
-def test_the_rules_are_listed_in_order_with_unique_names():
+def test_the_rules_are_listed_in_order_with_unique_names_but_tool_call_text_first_and_last():
     names = [rule.name for rule in taskfail.RULES]
-    assert len(set(names)) == len(names) and taskfail.UNCLASSIFIED not in names
+    assert names.count("tool_call_text") == 2 and names[-1] == "tool_call_text"
+    rest = [name for name in names if name != "tool_call_text"]
+    assert len(set(rest)) == len(rest) and taskfail.UNCLASSIFIED not in names
+    assert len({rule.description for rule in taskfail.RULES if rule.name == "tool_call_text"}) == 1

@@ -78,14 +78,18 @@ def _skipped_lookup(run: Run) -> bool:
     return bool(lookups) and run.tickets > 0
 
 
-# First match wins; the order is part of the rules.
+TOOL_CALL_TEXT = ("a reply held tool-call text the server did not parse: the run took it as the answer "
+                  "(on tool-call text: answer), or retried and then hit the step limit or, when no other class "
+                  "takes the run, answered without the call (retry)")
+
+# First match wins; the order is part of the rules. `tool_call_text` has two places: before the classes whose
+# conditions unparsed text breaks, and last for a run that answered after a retry and that nothing else explains.
 RULES = (
     Rule("harness_error", "error: the host fixture had no answer for a check (the task set's fault)",
          lambda run: run.entry["outcome"] == taskcheck.ERROR and (run.entry["error"] or "").startswith(taskrun.FIXTURE_GAP)),
     Rule("model_error", "error: a model call failed",
          lambda run: run.entry["outcome"] == taskcheck.ERROR and run.entry["stop_reason"] == "model_error"),
-    Rule("tool_call_text", "a reply held tool-call text the server did not parse: the run took it as the answer "
-         "(on tool-call text: answer), or retried and then hit the step limit (retry)",
+    Rule("tool_call_text", TOOL_CALL_TEXT,
          lambda run: run.flag == "tool_call_text" or (run.text_replies > 0 and run.entry["stop_reason"] == "step_limit"),
          lambda run: "taken as the answer" if run.flag == "tool_call_text" else "step limit after a retry"),
     Rule("impossible_task", "a task the tools cannot do: the run hit the step limit or opened a ticket instead of saying so",
@@ -99,6 +103,7 @@ RULES = (
          _skipped_lookup),
     Rule("no_source", "the ticket does not name the source that search_docs returned",
          lambda run: run.failed == {"ticket_cites_search"} and run.tickets > 0),
+    Rule("tool_call_text", TOOL_CALL_TEXT, lambda run: run.text_replies > 0, lambda run: "answered after a retry"),
 )
 
 
