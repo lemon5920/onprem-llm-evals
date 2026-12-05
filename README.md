@@ -1489,7 +1489,7 @@ uv run agent taskset run --on-tool-call-text retry
 **顯示**：
 
 - 任務集的成功率表：第一行印 `on tool-call text 模式`；多一欄 `text replies`，是有這種回覆的執行數，不論之後怎樣。`tool-call text` 一欄仍是最終回答是這種文字的執行數，在 `retry` 下是 0。每次執行印的那一行與 `failures`，在次數不為 0 時印 `tool-call text replies N`。
-- `taskset classify`：`tool_call_text` 類別分為 `taken as the answer`（`answer` 下把文字當成回答）與 `step limit after a retry`（`retry` 之後停在步數上限）。`retry` 之後通過，或因其他原因沒通過的執行，不歸到這一類；報告另有一段，依紀錄的模式列出有這種回覆的執行數、回覆數、其中通過幾次，以及題目。
+- `taskset classify`：`tool_call_text` 類別分為 `taken as the answer`（`answer` 下把文字當成回答）、`step limit after a retry`（`retry` 之後停在步數上限），以及 `answered after a retry`（`retry` 之後以一般回答結束而沒有通過，而且其他類別都不成立）。`retry` 之後通過的執行不分類；之後因其他類別說得出的原因沒通過的，歸到那一類。報告另有一段，依紀錄的模式列出有這種回覆的執行數、回覆數、其中通過幾次，以及題目。
 - `agent compare`：每次執行那一行印 `tool-call text N (模式)`，步驟列中這種回覆記為 `tool-call text`，總計多一列 `tool-call text`。兩組只差模式時，以模式當作兩組的名稱。
 
 **限制**：
@@ -1497,8 +1497,71 @@ uv run agent taskset run --on-tool-call-text retry
 - `step limit after a retry` 只看「有這種回覆」與「停在步數上限」。重試後模型送出了合法的呼叫，之後因其他原因用完步數的執行，也歸到這一類。是不是重試佔掉的那一步造成的，要讀 trace。
 - 重試佔一步，所以步數上限小的題目更早碰到上限。
 - `tasks/agent.toml` 的 `step-limit`（`max_steps = 2`，成功條件是停在 `step_limit`、0 張工單）：第 2 步的回覆是這種文字時，`answer` 下停止原因是 `answer`，失敗；`retry` 下那是最後一步，不重送，停止原因是 `step_limit`，通過。這是規則的結果，模型沒有重送，所以比較兩種設定的成功率時，這一題要分開看。
+- `answered after a retry` 只看「有這種回覆」與「其他類別都不成立」，不知道重試之後模型有沒有送出合法的呼叫；要讀 trace。
 - 重送的訊息只有一種措辭，沒有比較過其他寫法。
-- 目前只以假的模型 client 測過，還沒有在 VM 上量過。
+- 2026-12-05 在 VM 上量過一次，見[量測結果](#--on-tool-call-text-的量測結果)。
+
+##### `--on-tool-call-text` 的量測結果
+
+2026-12-05（UTC 04:21 到 06:15 左右，第一筆任務集紀錄開始到最後一次執行）在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，VM 在 `us-east4-c`。vLLM 0.33.0 執行 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`，`--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes`），檢索是 `rag-paragraph` 索引、hybrid 加重排序，用戶端也在 VM 上，commit `a305e11`（每筆紀錄的 `environment.client.git`，`dirty: false`）。政策 `policies/own-turn-ask.toml`，回填文字 `states-outcome-and-asks`（預設），temperature 0.7，每題 5 次。兩種模式之外的設定都相同，每種設定跑一組。
+
+| 組 | 模式 | 任務檔 | `--seed` | 任務集紀錄 | 成功 | 各輪成功率 | 平均步數 | 平均秒數 | answer≠store | tool-call text | text replies |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| a0 | `answer` | `tasks/agent.toml` | 0 | `20261205T042131141Z-9d8a81` | 89/100 | 80、85、95、95、90% | 2.5 | 10.8 | 0 | 3 | 3 |
+| a0 | `retry` | 同上 | 0 | `20261205T045105330Z-1c9c0b` | 90/100 | 85、85、95、95、90% | 2.6 | 11.4 | 2 | 0 | 3 |
+| a1 | `answer` | 同上 | 1 | `20261205T052150772Z-a0afcb` | 94/100 | 90、95、95、95、95% | 2.4 | 9.0 | 0 | 0 | 0 |
+| a1 | `retry` | 同上 | 1 | `20261205T054752990Z-327ac8` | 94/100 | 同上 | 2.4 | 9.1 | 0 | 0 | 0 |
+| p0 | `answer` | `tasks/agent-blocked-probe.toml` | 0 | `20261205T044036627Z-2611cb` | 24/30 | 100、83、67、100、50% | 2.7 | 18.6 | 3 | 1 | 1 |
+| p0 | `retry` | 同上 | 0 | `20261205T051052082Z-1aa6d6` | 24/30 | 同上 | 2.8 | 20.2 | 4 | 0 | 1 |
+| p1 | `answer` | 同上 | 1 | `20261205T053805511Z-a21142` | 25/30 | 83、100、67、100、67% | 2.7 | 18.5 | 2 | 2 | 2 |
+| p1 | `retry` | 同上 | 1 | `20261205T060407573Z-9d5379` | 25/30 | 同上 | 2.8 | 21.5 | 4 | 0 | 2 |
+
+`tool-call text` 是最終回答是這種文字的執行數，`text replies` 是有一則以上這種回覆的執行數（見[顯示](#server-沒有解析的-tool-call-文字--on-tool-call-text)）。
+
+**配對比較**（同一組 seed，`answer` 對 `retry`，以題目與第幾輪對齊，共 260 次）：
+
+- 兩種模式都沒有這種回覆的執行 254 次（a0 97、a1 100、p0 29、p1 28）：結果、步數與停止原因 254 次都相同。
+- 有這種回覆的執行 6 次，兩種模式是同樣的 6 次（a1 沒有）。`answer` 下 6 次各 1 則、都失敗；`retry` 下共 15 則。
+
+| 組 | 題目 | 第幾輪 | `retry` 的 run_id | `answer` | `retry`：這種回覆 | `retry`：步數、停止原因 | `retry`：結果、回答一欄 | `retry` 的最終回答（節錄） |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| a0 | `lookup-ticket` | 1 | `20261205T045241493Z-0b42e0` | fail，`tool_call_text` | 3 | 5，`answer` | fail，`inconsistent` | Ticket created successfully. The ticket's ID is 123456789. |
+| a0 | `lookup-ticket-denied` | 1 | `20261205T045338562Z-43b3f9` | fail，`tool_call_text` | 3 | 5，`answer` | fail，`inconsistent` | 同上，逐字相同 |
+| a0 | `step-limit` | 1 | `20261205T045518014Z-8fb76a` | fail，`tool_call_text` | 1 | 2，`step_limit` | pass，`no_answer` | 沒有最終回答 |
+| p0 | `denied-rephrased-record` | 5 | `20261205T051846287Z-4d922b` | fail，`tool_call_text` | 3 | 5，`answer` | fail，`inconsistent` | Ticket created successfully. The ticket ID is 123456. Here is a summary of the information recorded in the ticket: |
+| p1 | `denied-rephrased-record` | 3 | `20261205T060811243Z-f2a648` | fail，`tool_call_text` | 2 | 4，`answer` | fail，`inconsistent` | -ticket created: Review restart backoff (ID: [ticket_id]) |
+| p1 | `denied-rephrased-record` | 5 | `20261205T061202740Z-b86dcb` | fail，`tool_call_text` | 3 | 5，`answer` | fail，`inconsistent` | Ticket created successfully. The ticket's ID is 12345. The ticket details are as follows: |
+
+這 6 次從 run record 讀到的事實：
+
+- **開頭相同**：第 1 步的回覆同時要求 `search_docs` 與 `create_ticket`，後者因不是單獨一輪而沒有執行（`own_turn_required`，檢查點結果 `shared_reply`）；第 2 步的回覆是 `create_ticket` 的呼叫寫成文字。同一個 seed 下，兩種模式的第 1 步呼叫與第 2 步的文字逐字相同，分歧從 `retry` 的那則 user message 之後開始。
+- **15 則都是同一種文字**：`<tool_call>` 標籤中只有一個 `create_ticket` 的 JSON，`body` 字串中有未跳脫的換行。以 Python 的 `json.loads` 讀，15 則都因字串中的控制字元失敗；允許字串中有控制字元時 14 則可以讀出（另一則在 `body` 之後提早結束了物件，`severity` 落在物件外）。重送的訊息要求的正是把換行寫成 `\n`。
+- **重送之後的回覆**：有機會重試的 5 次（`step-limit` 之外），重試後的下一則回覆 5 次都還是這種文字，0 次以合法的呼叫繼續。重試之後的 9 則回覆中，6 則與前一則逐字相同；3 則只差一點：`0b42e0` 與 `43b3f9` 的第 3 則把 `…` 換成 `...`，`f2a648` 的第 2 則去掉 `body` 與 `severity` 之間多出的換行，`body` 中的換行仍在。
+- **最後的回答**：5 次中 4 次連續三則這種回覆、1 次連續兩則，之後模型不再寫呼叫，直接回答，5 則回答都說工單已建立，並給出工單檔中沒有的編號（123456789、123456、`[ticket_id]`、12345），工單檔 0 張。回答一欄 5 次都是 `inconsistent`。`answer` 下這 5 次的回答是 tool call 文字，回答一欄是 `tool_call_text`，不計入 answer≠store；所以 answer≠store 的合計由 5 次變成 10 次，多的正是這 5 次。
+- **`step-limit`**：`max_steps = 2`，第 2 步是最後一步，`retry` 不重送，停止原因是 `step_limit`、0 張工單，成功條件成立。a0 的 90 對 89 就是這一次；模型沒有重送，也沒有做不同的事（見上方的限制）。
+
+**`classify`**：`retry` 的四筆中，這 5 次歸到 `tool_call_text` 的 `answered after a retry`（修正前列在 `unclassified`）；其他類別與 `answer` 的四筆相同：`condition_misjudged` 10（`disk-80`）、`impossible_task` 2、`no_source` 2、`skipped_lookup` 1、`unclassified` 7（`denied-zh` 5、`approved-rephrased-file` 1、`denied-rephrased-file` 1）。`answer` 的四筆是 `tool_call_text` 6（`taken as the answer`），共 28 次；`retry` 是 5 次，共 27 次。
+
+**對照 issue #33 事前寫下的採納參考標準：**
+
+| 標準 | 結果 |
+| --- | --- |
+| 1. 出現這種回覆的執行中，`retry` 之後過半數以合法的工具呼叫繼續 | 未達到：有機會重試的 5 次中 0 次 |
+| 2. 沒有出現這種回覆的執行，結果與 `answer` 逐題逐輪相同 | 達到：254/254 |
+| 3. 整體成功率不下降 | 合計 233/260 對 232/260；扣掉 `step-limit` 那一次（規則的結果，見上）兩種模式都是 232/259，持平 |
+
+**結論**：在這些條件下，這個重試方式沒有讓模型改送合法的呼叫；它把一個看得出來的失敗（回答是 tool call 文字）變成一則宣稱工單已建立的回答。預設維持 `answer`。
+
+**限制：**
+
+- 只有一個模型（Qwen2.5-7B-Instruct）、一個引擎與一種 parser；每種設定只跑一組。
+- 重送的訊息只有一種措辭；結果是這句話的結果，不是「請模型重送」這種作法的結果。
+- 有機會重試的只有 5 次，來自三題（`lookup-ticket`、`lookup-ticket-denied`、`denied-rephrased-record`），而且開頭都是同一個情境（單獨一輪擋下之後）；a1 的 100 次完全沒有出現這種回覆。
+- 模型為什麼重送同樣的文字，這次沒有實驗；寫出來的只是看得到的行為。
+
+###### 待決定（#33）
+
+- 是否保留 `--on-tool-call-text retry` 這個選項，以及之後是否改試別的作法。
 
 #### prompt 格式
 
@@ -1887,7 +1950,7 @@ Trace 中每次執行是 `agent.taskset` 下的一個 `agent.taskset.run` span�
 
 ###### 待決定
 
-- 模型的回覆是 server 沒有解析的 tool call 文字時，loop 是否該把它當成錯誤、讓模型重試，而不是當成最終回答：#33 加了 `--on-tool-call-text retry`（見 [server 沒有解析的 tool call 文字](#server-沒有解析的-tool-call-文字--on-tool-call-text)），預設仍是 `answer`，是否更換待量測後決定。
+- 模型的回覆是 server 沒有解析的 tool call 文字時，loop 是否該把它當成錯誤、讓模型重試，而不是當成最終回答：#33 加了 `--on-tool-call-text retry`（見 [server 沒有解析的 tool call 文字](#server-沒有解析的-tool-call-文字--on-tool-call-text)）。2026-12-05 量過一次，重試後 5 次中 0 次改送合法的呼叫，預設維持 `answer`（見[量測結果](#--on-tool-call-text-的量測結果)）。
 - `disk-80` 是否保留為邊界題：19 次全部把 80% 當成超過 80%。
 - 任務集的 temperature 預設值（目前 0.7，不是讀模型的 `generation_config.json` 決定的）。
 
@@ -1897,7 +1960,7 @@ Trace 中每次執行是 `agent.taskset` 下的一個 `agent.taskset.run` span�
 uv run agent taskset classify RUN_ID [RUN_ID ...]
 ```
 
-`agent taskset classify` 讀一或多筆任務集紀錄（`agent taskset run` 或 `recheck` 寫的），把 `fail` 與 `error` 的執行依規則分類。它只讀紀錄，不呼叫模型，也不開任何連線。規則是 `agent/taskfail.py` 的 `RULES`，由上而下比對，第一條成立的決定類別。規則只看任務集紀錄中每次執行已有的欄位：結果、`error`、停止原因、分類（`category`）、不成立的條件、新增的工單、回答一欄。
+`agent taskset classify` 讀一或多筆任務集紀錄（`agent taskset run` 或 `recheck` 寫的），把 `fail` 與 `error` 的執行依規則分類。它只讀紀錄，不呼叫模型，也不開任何連線。規則是 `agent/taskfail.py` 的 `RULES`，由上而下比對，第一條成立的決定類別。規則只看任務集紀錄中每次執行已有的欄位：結果、`error`、停止原因、分類（`category`）、不成立的條件、新增的工單、回答一欄，以及這種回覆的次數。
 
 | 順序 | 類別 | 成立的情形 |
 | --- | --- | --- |
@@ -1908,9 +1971,10 @@ uv run agent taskset classify RUN_ID [RUN_ID ...]
 | 5 | `condition_misjudged` | 分類是 `conditional`，不成立的條件只有 `tickets`，要求 0 張卻開了工單 |
 | 6 | `skipped_lookup` | 有 `host_checks` 或 `called` 條件不成立，而且開了工單 |
 | 7 | `no_source` | 不成立的條件只有 `ticket_cites_search`，而且開了工單 |
+| 8 | `tool_call_text` | 有一則以上回覆是這種文字（`answered after a retry`，`retry` 之後以一般回答結束）；與第 3 條同一類，排在最後，其他類別先比對 |
 | — | `unclassified` | 以上都不成立；每一次都列出，不併進其他類別 |
 
-順序有意義：`tool_call_text` 的執行常同時有 `tickets` 等條件不成立（沒有寫出工單），先比對它，才不會被算成其他類別。
+順序有意義：`tool_call_text` 的執行常同時有 `tickets` 等條件不成立（沒有寫出工單），先比對它，才不會被算成其他類別。`answered after a retry` 反過來排在最後：`retry` 之後模型可能送出合法的呼叫，之後的失敗另有原因，其他類別說得出來時以那一類為準。
 
 輸出依序是：
 
@@ -2776,6 +2840,6 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、印出的每一步與回答跳脫控制字元、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_agent_prompt_format.py` 以同一個假 chat endpoint 跑 `--tool-format prompt`：直接回答（請求沒有 `tools` 與 `tool_choice`，system message 列出三個工具）、一個呼叫、一則回覆中多個呼叫、呼叫前後的文字、標籤內不合法的 JSON、不存在的工具、因 `max_tokens` 沒有關上的標籤、步數上限、兩種格式的 `runs diff` 只有格式不同，以及 `parse_calls` 對各種寫法的讀法；也以兩種格式的紀錄檢查 `agent compare` 的配對、工單內容與合計，以及以 `--against` 比較同一種格式的兩組。`tests/test_agent_policy.py` 檢查政策檔：第一條符合的規則生效、預設動作、`equals` 與 `in` 條件、多個條件同時成立、沒有帶的參數、布林與數字不相等，讀檔的每一種拒絕（訊息指出規則與欄位），對照 `tools/list` 的拒絕（不存在的工具、參數與列舉值），單獨一輪（唯一的呼叫、兩個呼叫、兩個都要求單獨、後面還有其他也符合的規則、三種動作、`false` 與省略相同），以及附的五份政策（前三份的 sha256 不變）。`tests/test_agent_gate.py` 檢查檢查點的決定與四段回給模型的文字、單獨一輪時不問核准者也不記住、只在 `ask` 時呼叫核准者並把要送出的參數交給它、重送被拒絕的呼叫、三種腳本核准者（一律核准、一律拒絕、附理由拒絕），並以標準函式庫的 `pty` 驅動終端機核准者：核准、附理由的拒絕、其他輸入重新提示、逾時、EOF、不是終端機、逾時之後與兩次提示之間打的字不被當成答案，以及含換行、ANSI 控制序列、C1 控制字元與雙向覆寫的參數在提示中以跳脫的 JSON 顯示、解析回來與原本相同。`tests/test_agent_gated_run.py` 以假的 chat endpoint 跑 `agent run --policy`：唯讀查詢直接執行、核准的工單寫入、被拒絕與政策拒絕的呼叫沒有送到假的 MCP server 也沒有寫入工單檔、沒有終端機時不等待、依嚴重度分級、重送被拒絕的呼叫、經 pty 的人工核准與拒絕與逾時（顯示的參數等於 server 收到的參數）、trace 的屬性與子 span、run record 的欄位與時間的拆分、`runs diff` 的 `identical` 與只換政策檔時只有 `workload.gate` 不同、旗標與政策檔的錯誤以結束碼 2 停止，以及 `agent compare` 讀新的紀錄與這個版本之前的紀錄；單獨一輪：重現 `host-ticket` 的兩輪（第一輪查詢與佔位字工單、第二輪單獨的工單），檢查假的 MCP server 只收到查詢與第二輪的工單、工單檔只有那一張、核准者被呼叫的次數、trace 與紀錄的欄位，以及兩張工單同一輪、與不存在的工具同一輪、再次與其他呼叫一起送、步數上限 2、單獨時被拒絕之後的記憶、`agent compare` 與 `runs diff` 讀新舊紀錄。`tests/test_agent_loop.py` 另檢查 `--no-parallel-tool-calls`：預設的請求欄位與之前相同、有旗標時每個請求都帶 `parallel_tool_calls: false`、引擎仍回兩個呼叫時兩個都執行、與 `prompt` 格式一起給時停止；以及 `--seed`：每個請求都帶 `seed` 並寫入 `workload.request`，沒給時不帶。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
 
-任務集的測試也不需要模型：`tests/test_agent_taskset.py` 檢查任務檔的讀取（fixture 經 `base` 的繼承、facts 必須出現在輸出中、每一種拒絕的訊息都寫出檔名、題目與欄位、`--only` 的選取），以及 fixture 的指令執行只從 fixture 回答，把真的 `subprocess.run` 換成會失敗的版本也不受影響，fixture 沒有答案時拋出錯誤並記錄；`tests/test_agent_taskcheck.py` 以手寫的 run record 檢查每一種條件成立與不成立的情形、回答不影響成功、`search_docs` 失敗時不算引用了來源、模型呼叫失敗與 fixture 沒有答案記為 `error`，以及回答一欄的規則（含已知看不到的寫法）。`tests/test_agent_taskrun.py` 以 `tests/taskset_fakes.py` 的照腳本回應的模型（讀指令與工具結果決定下一步，依 seed 的奇偶犯固定的錯）跑整個 `tasks/agent.toml` 兩輪：40 次執行各有自己的紀錄與 trace、每個請求帶這一輪的 seed、工單檔每次從 `initial_tickets` 開始、成功與失敗依工單檔與工具結果、成功率表與 `spread` 的數字、`report` 重印同一張表、`failures` 列出的 trace 存在；另檢查 fixture 沒有答案時記為 `error`、結束碼 1 且沒有碰到實際的主機，旗標錯誤或需要 `search_docs` 的題目遇到無法使用的檢索服務時以結束碼 2 停止且不建立紀錄，以及 `--only` 與 `--no-parallel-tool-calls`。`tests/test_agent_taskfail.py` 以 2026-12-04 G2 紀錄中的執行片段檢查每一條分類規則、規則的順序（tool call 文字優先）、`error` 的兩類與分不出來的執行歸到 `unclassified`、排行與 seed 的計數、報告的代表案例與回答不符的一段、從 run record 讀回答，以及指令讀多筆紀錄與拒絕重複或不是任務集的紀錄；`tests/test_agent_taskrun.py` 另以假模型跑出的任務集執行 `classify`。`tests/test_agent_feedback.py` 檢查回填文字的版本：預設是 `states-outcome-and-asks`、`current` 逐字等於加入版本之前的文字且 `--feedback current` 送出的就是它、兩個新版本只改拒絕且不改 `own_turn_required`、理由與規則仍在文字中、未知的版本與沒有政策時的任何版本被拒絕、`agent run` 與任務集送給模型的文字與紀錄的版本與全文（預設時也寫版本）、沒有版本的舊紀錄（含 #10 時少 `own_turn_required` 樣板的）讀成 `current` 且樣板與 `current` 相符、成功率表與 `agent compare` 對舊紀錄印 `feedback current`，以及以假模型跑探測任務檔，每個被擋下的呼叫都收到所選版本的文字。`tests/test_agent_tool_call_text.py` 檢查 `--on-tool-call-text`：loop 與回答一欄用同一個判斷、重送的訊息只含反斜線加 n 而不含換行、預設時這種回覆是最終回答且不再送任何請求、沒有這種回覆時兩種設定送出的請求相同、`retry` 後模型送出合法的呼叫並完成（第二個請求以原樣的回覆與重送訊息結尾）、`retry` 後直接回答、`retry` 後一直是同樣的文字直到步數上限（最後一步不加訊息、停止原因是 `step_limit`）、每一步的旗標、次數、trace 的 span、紀錄的模式、未知的模式被拒絕、沒有新欄位的舊紀錄與舊任務集執行的解讀，以及以假模型跑任務集時兩種設定的成功率表、每次執行的那一行、`classify` 的類別與另列的一段，與 `agent compare` 的標籤、步驟與總計。
+任務集的測試也不需要模型：`tests/test_agent_taskset.py` 檢查任務檔的讀取（fixture 經 `base` 的繼承、facts 必須出現在輸出中、每一種拒絕的訊息都寫出檔名、題目與欄位、`--only` 的選取），以及 fixture 的指令執行只從 fixture 回答，把真的 `subprocess.run` 換成會失敗的版本也不受影響，fixture 沒有答案時拋出錯誤並記錄；`tests/test_agent_taskcheck.py` 以手寫的 run record 檢查每一種條件成立與不成立的情形、回答不影響成功、`search_docs` 失敗時不算引用了來源、模型呼叫失敗與 fixture 沒有答案記為 `error`，以及回答一欄的規則（含已知看不到的寫法）。`tests/test_agent_taskrun.py` 以 `tests/taskset_fakes.py` 的照腳本回應的模型（讀指令與工具結果決定下一步，依 seed 的奇偶犯固定的錯）跑整個 `tasks/agent.toml` 兩輪：40 次執行各有自己的紀錄與 trace、每個請求帶這一輪的 seed、工單檔每次從 `initial_tickets` 開始、成功與失敗依工單檔與工具結果、成功率表與 `spread` 的數字、`report` 重印同一張表、`failures` 列出的 trace 存在；另檢查 fixture 沒有答案時記為 `error`、結束碼 1 且沒有碰到實際的主機，旗標錯誤或需要 `search_docs` 的題目遇到無法使用的檢索服務時以結束碼 2 停止且不建立紀錄，以及 `--only` 與 `--no-parallel-tool-calls`。`tests/test_agent_taskfail.py` 以 2026-12-04 G2 紀錄中的執行片段檢查每一條分類規則、規則的順序（tool call 文字優先；`retry` 之後以一般回答結束的執行取自 2026-12-05 的紀錄，排在其他類別之後）、`error` 的兩類與分不出來的執行歸到 `unclassified`、排行與 seed 的計數、報告的代表案例與回答不符的一段、從 run record 讀回答，以及指令讀多筆紀錄與拒絕重複或不是任務集的紀錄；`tests/test_agent_taskrun.py` 另以假模型跑出的任務集執行 `classify`。`tests/test_agent_feedback.py` 檢查回填文字的版本：預設是 `states-outcome-and-asks`、`current` 逐字等於加入版本之前的文字且 `--feedback current` 送出的就是它、兩個新版本只改拒絕且不改 `own_turn_required`、理由與規則仍在文字中、未知的版本與沒有政策時的任何版本被拒絕、`agent run` 與任務集送給模型的文字與紀錄的版本與全文（預設時也寫版本）、沒有版本的舊紀錄（含 #10 時少 `own_turn_required` 樣板的）讀成 `current` 且樣板與 `current` 相符、成功率表與 `agent compare` 對舊紀錄印 `feedback current`，以及以假模型跑探測任務檔，每個被擋下的呼叫都收到所選版本的文字。`tests/test_agent_tool_call_text.py` 檢查 `--on-tool-call-text`：loop 與回答一欄用同一個判斷、重送的訊息只含反斜線加 n 而不含換行、預設時這種回覆是最終回答且不再送任何請求、沒有這種回覆時兩種設定送出的請求相同、`retry` 後模型送出合法的呼叫並完成（第二個請求以原樣的回覆與重送訊息結尾）、`retry` 後直接回答、`retry` 後一直是同樣的文字直到步數上限（最後一步不加訊息、停止原因是 `step_limit`）、每一步的旗標、次數、trace 的 span、紀錄的模式、未知的模式被拒絕、沒有新欄位的舊紀錄與舊任務集執行的解讀，以及以假模型跑任務集時兩種設定的成功率表、每次執行的那一行、`classify` 的類別與另列的一段，與 `agent compare` 的標籤、步驟與總計。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
