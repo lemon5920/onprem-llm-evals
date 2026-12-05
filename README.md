@@ -454,9 +454,19 @@ uv run rag fetch --corpus react
 
 `rag fetch` 以 blobless 的 partial clone 與 sparse checkout 只取出 `paths`，放在 `.corpora/<語料>/`（不納入版控）。已經在正確 commit 的語料不會重抓；commit 或路徑不同時移到 `corpora.toml` 的狀態，訊息寫出哪一項不同。路徑是否相同，比對的是 `fetch` 上次取出後寫下的 `.git/onprem-llm-evals-fetched.json`（commit 與 `paths`）；沒有這個檔的舊 checkout 才讀 `.git/info/sparse-checkout`。
 
-`fetch` 不用 `git sparse-checkout` 指令，而是 git 一直支援的寫法（`git read-tree` 文件的 SPARSE CHECKOUT 一節）：設定 `core.sparseCheckout=true` 與 `core.sparseCheckoutCone=false`，把 `paths` 寫進 `.git/info/sparse-checkout`，再 checkout 並以 `git read-tree -mu HEAD` 套用。原因是 git 2.34 的 `sparse-checkout set` 沒有 `--no-cone` 選項，會把它當成一個 pattern 寫進檔案，之前的 `fetch` 因此在 git 2.34 上永遠不會判為 up to date。這個寫法在 git 2.54.0（Mac）上測過，用到的設定與檔案在 git 2.34 的文件中都有；在 VM 的 git 2.34.1 上還沒有跑過。`--filter=blob:none` 與以 SHA 取單一 commit 也需要 remote 允許（GitHub 允許）。
+`fetch` 不用 `git sparse-checkout` 指令，而是 git 一直支援的寫法（`git read-tree` 文件的 SPARSE CHECKOUT 一節）：設定 `core.sparseCheckout=true` 與 `core.sparseCheckoutCone=false`，把 `paths` 寫進 `.git/info/sparse-checkout`，再 checkout 並以 `git read-tree -mu HEAD` 套用。原因是 git 2.34 的 `sparse-checkout set` 沒有 `--no-cone` 選項，會把它當成一個 pattern 寫進檔案，之前的 `fetch` 因此在 git 2.34 上永遠不會判為 up to date。這個寫法在 git 2.54.0（Mac）與 git 2.34.1（2026-12-05，GCP VM `us-east4-c`，Ubuntu）上都跑過：VM 上全套測試通過，包括 `fetch` 的測試。`--filter=blob:none` 與以 SHA 取單一 commit 也需要 remote 允許（GitHub 允許）。
 
-在 git 2.34 上由之前的 `fetch` 建立的 checkout，pattern 檔第一行是多出來的 `--no-cone`。依 gitignore 的規則它只符合名稱剛好是 `--no-cone` 的路徑，`corpora.toml` 四個語料的固定 commit 中都沒有這種路徑（`git ls-tree -r -t` 確認），所以取出的檔案與沒有這一行時相同。比對路徑時忽略這一行，這樣的 checkout 判為 up to date，不會重新取出。語料的檔案是路徑下所有 `.md` 與 `.mdx`。
+**既有的 checkout**（沒有 `.git/onprem-llm-evals-fetched.json`，也就是由加入這個檔之前的 `fetch` 建立的）：
+
+- **怎麼比對**：讀 `.git/info/sparse-checkout`，略過空行、註解，以及多出來的 `--no-cone` 那一行，再與 `paths` 比對。不再用 `git sparse-checkout list`。
+- **那一行從哪來**：在 git 2.34 上建立的 checkout，pattern 檔第一行是多出來的 `--no-cone`。依 gitignore 的規則，它只符合名稱剛好是 `--no-cone` 的路徑。`corpora.toml` 四個語料的固定 commit 中都沒有這種路徑（`git ls-tree -r -t` 確認），所以取出的檔案與沒有這一行時相同。
+- **結果**：commit 與路徑相同時判為 up to date，什麼都不改：pattern 檔中那一行留著，也不寫紀錄檔。只有 commit 或 `paths` 真的不同時，才照上面的寫法重寫 pattern 檔並取出。
+- **VM 上的實測**（2026-12-05，git 2.34.1）：
+  - 四份語料的 `git sparse-checkout list` 第一行都是 `--no-cone`；
+  - `rag fetch` 跑兩次都印 `up to date`；
+  - `.corpora/` 下（不含 `.git`）2,043 個檔案的 sha256 在執行前後都相同。
+
+語料的檔案是路徑下所有 `.md` 與 `.mdx`。
 
 #### 解析
 
