@@ -36,6 +36,16 @@ shift 2
 exec "$FAKE_PYTHON" -m onprem_llm_evals.sweep --concurrency 1,2 --repeats 1 --requests-per-worker 1 "$@"
 """
 
+# Compiles anything: writes the file after -o.
+FAKE_CXX = """#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && : > "$2"; shift; done
+"""
+# Compiles, but cannot link.
+BROKEN_CXX = """#!/usr/bin/env bash
+echo "/usr/bin/ld: cannot find -lstdc++" >&2
+exit 1
+"""
+
 
 def free_port() -> int:
     with socket.socket() as sock:
@@ -64,11 +74,27 @@ def bench(tmp_path):
     (bin_dir / "nvidia-smi").write_text("#!/bin/sh\necho '3 MiB, 23034 MiB'\n")
     for name in ("uv", "nvidia-smi"):
         (bin_dir / name).chmod(0o755)
+    # The engine environments the script looks for before starting, and a C++ compiler for SGLang's check.
+    for engine in ("vllm", "sglang"):
+        python = tmp_path / ".engines" / f"{engine}-cuda" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+    shutil.copy(REPO / "scripts" / "check-cxx.sh", tmp_path / "scripts")
+    for name in ("g++", "c++"):
+        (bin_dir / name).write_text(FAKE_CXX)
+        (bin_dir / name).chmod(0o755)
     port = free_port()
     args_file = tmp_path / "args"
 
     class Bench:
         def __call__(self, *args, **env):
+            result = self.run_only(*args, **env)
+            (self.dir,) = (tmp_path / ".server" / "bench").iterdir()
+            self.notes = [line.split(": ", 1) for line in (self.dir / "bench.txt").read_text().splitlines()]
+            return result
+
+        def run_only(self, *args, **env):
+            """Runs the script, without reading what it wrote: for a run that stops before making its directory."""
             args_file.write_text("")
             result = subprocess.run(
                 ["bash", str(tmp_path / "scripts" / "bench-cuda.sh"), *args], capture_output=True, text=True,
@@ -76,8 +102,6 @@ def bench(tmp_path):
                 env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "BENCH_PORT": str(port),
                      "FAKE_ARGS": str(args_file), "FAKE_PYTHON": sys.executable,
                      "FAKE_SERVER": str(REPO / "tests" / "fake_engine_server.py"), **env})
-            (self.dir,) = (tmp_path / ".server" / "bench").iterdir()
-            self.notes = [line.split(": ", 1) for line in (self.dir / "bench.txt").read_text().splitlines()]
             self.calls = args_file.read_text().splitlines()
             return result
 
@@ -122,7 +146,8 @@ def test_sglang_gets_the_extra_engine_args_and_reports_its_kv_cache(bench):
     assert {r["environment"]["server"]["kv_cache"]["tokens"] for r in bench.records()} == {27000}
 
 
-@pytest.mark.parametrize("mode, cause", [("oom", "out of GPU memory"), ("kv", "no memory left for the KV cache")])
+@pytest.mark.parametrize("mode, cause", [("oom", "out of GPU memory"), ("kv", "no memory left for the KV cache"),
+                                         ("cxx", "no C++ compiler; run scripts/install-cxx.sh")])
 def test_a_server_that_exits_while_loading_is_recorded_with_its_cause(bench, mode, cause):
     result = bench("vllm", MODEL, FAKE_MODE=mode)
     assert result.returncode == 1
@@ -162,3 +187,18 @@ def test_an_unknown_engine_prints_the_usage(bench):
     result = subprocess.run(["bash", str(bench.root / "scripts" / "bench-cuda.sh"), "tgi", MODEL],
                             capture_output=True, text=True)
     assert result.returncode == 2 and "Usage: scripts/bench-cuda.sh vllm|sglang MODEL" in result.stderr
+
+
+def test_sglang_does_not_start_without_a_cxx_that_links(bench):
+    (bench.root / "bin" / "c++").write_text(BROKEN_CXX)
+    result = bench.run_only("sglang", MODEL)
+    assert result.returncode == 1
+    assert "cannot find -lstdc++" in result.stderr and "c++" in result.stderr and "install-cxx.sh" in result.stderr
+    assert not (bench.root / ".server").exists() and not bench.calls
+
+
+def test_nothing_starts_without_the_engine_environment(bench):
+    shutil.rmtree(bench.root / ".engines" / "vllm-cuda")
+    result = bench.run_only("vllm", MODEL)
+    assert result.returncode == 1 and "run scripts/install-vllm-cuda.sh" in result.stderr
+    assert not (bench.root / ".server").exists() and not bench.calls

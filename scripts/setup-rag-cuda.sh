@@ -10,10 +10,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 export PATH="$HOME/.local/bin:$PATH"
 
-# SGLang's kernels need a C++ compiler; the image has gcc but not g++.
-if ! command -v g++ >/dev/null; then
-  echo "=== Installing g++"
-  sudo apt-get install -y "g++-$(gcc -dumpversion | cut -d. -f1)"
+# SGLang's kernels need a C++ compiler, as `g++` and as `c++`; the image has
+# gcc only.
+if ! scripts/check-cxx.sh 2>/dev/null; then
+  scripts/install-cxx.sh
 fi
 
 echo "=== uv sync"

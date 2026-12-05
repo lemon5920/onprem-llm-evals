@@ -4,7 +4,8 @@ streams four tokens at once, and the engine's own KV cache report (vLLM's GET /m
 /server_info), with the startup lines the engine logs.
 
 Usage: fake_engine_server.py PORT MODE, where MODE is vllm or sglang, or a failure: oom (out of GPU memory
-while loading), kv (no memory left for the KV cache), or hang (never answers).
+while loading), kv (no memory left for the KV cache), cxx (no C++ compiler for a JIT kernel), or hang (never
+answers).
 """
 
 import json
@@ -29,6 +30,7 @@ STARTUP = {
 FAILURE = {
     "oom": "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 270.00 MiB.",
     "kv": "ValueError: No available memory for the cache blocks. Try increasing `gpu_memory_utilization`.",
+    "cxx": "/bin/sh: 1: c++: not found",
 }
 METRICS = (
     "# TYPE vllm:cache_config_info gauge\n"

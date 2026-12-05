@@ -15,13 +15,16 @@
 #              the sweep id and exit code, and `outcome`.
 # A server that exits before it answers, or never answers within the timeout
 # (1200 s by default), is a result too: `outcome` says which, with the cause
-# found in serve.log (out of GPU memory, no memory left for the KV cache), and
-# the logs stay. The sweep records the KV cache capacity the server reports
+# found in serve.log (out of GPU memory, no memory left for the KV cache, no
+# C++ compiler, engine environment not installed), and the logs stay. The
+# sweep records the KV cache capacity the server reports
 # (environment.server.kv_cache).
 #
-# Starts nothing when the port (BENCH_PORT, 8000) already answers. Stops the
-# server however the script ends. Exits 0 when the sweep ran with no failed
-# request, 1 otherwise.
+# Starts nothing when the port (BENCH_PORT, 8000) already answers, when the
+# engine's environment (.engines/<engine>-cuda) is not installed, or, for
+# SGLang, when scripts/check-cxx.sh finds no working `g++` and `c++` (a VM
+# rebuilt from the image has neither). Stops the server however the script
+# ends. Exits 0 when the sweep ran with no failed request, 1 otherwise.
 set -uo pipefail
 
 PORT="${BENCH_PORT:-8000}"
@@ -29,7 +32,7 @@ READY_TIMEOUT=1200
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [[ $# -lt 2 || ! "$1" =~ ^(vllm|sglang)$ ]]; then
-  sed -n '2,24p' "$0" >&2
+  sed -n '2,27p' "$0" >&2
   exit 2
 fi
 ENGINE="$1"
@@ -50,6 +53,14 @@ extra_text=""
 BASE="http://127.0.0.1:$PORT"
 if curl -s -o /dev/null --max-time 5 "$BASE/v1/models"; then
   echo "error: something already answers on port $PORT; stop it first" >&2
+  exit 1
+fi
+
+if [[ ! -x "$REPO_ROOT/.engines/$ENGINE-cuda/bin/python" ]]; then
+  echo "error: .engines/$ENGINE-cuda is not installed; run scripts/install-$ENGINE-cuda.sh" >&2
+  exit 1
+fi
+if [[ "$ENGINE" == sglang ]] && ! "$REPO_ROOT/scripts/check-cxx.sh"; then
   exit 1
 fi
 
@@ -81,6 +92,10 @@ cause() {
     echo "no memory left for the KV cache"
   elif grep -qE "CUDA out of memory|OutOfMemoryError" "$DIR/serve.log"; then
     echo "out of GPU memory"
+  elif grep -qE "(c\+\+|g\+\+): not found|cannot execute 'cc1plus'" "$DIR/serve.log"; then
+    echo "no C++ compiler; run scripts/install-cxx.sh"
+  elif grep -qE "bin/python not found; run scripts/install-" "$DIR/serve.log"; then
+    echo "engine environment not installed"
   else
     echo "see serve.log"
   fi

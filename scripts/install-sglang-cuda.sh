@@ -27,6 +27,8 @@ if ! nvidia-smi >/dev/null; then
   echo "error: nvidia-smi failed; the NVIDIA driver is not working" >&2
   exit 1
 fi
+# SGLang links its JIT kernels with `c++` when the server starts.
+"$REPO_ROOT/scripts/check-cxx.sh"
 # SGLang compiles some kernels at startup with the system CUDA toolkit's nvcc,
 # which hands host code to the C++ compiler matching gcc. Check that the pair
 # works now rather than when the server starts.
@@ -43,7 +45,7 @@ printf '#include <vector>\nint main() { return std::vector<int>{0}[0]; }\n' >"$p
 if ! "$NVCC" -std=c++20 "$probe_dir/probe.cu" -o "$probe_dir/probe" >"$probe_dir/log" 2>&1; then
   cat "$probe_dir/log" >&2
   gcc_major="$(gcc -dumpversion 2>/dev/null | cut -d. -f1)"
-  echo "error: $NVCC cannot compile C++; install the CUDA toolkit and the g++ matching gcc, e.g. sudo apt-get install g++-${gcc_major:-<gcc version>}" >&2
+  echo "error: $NVCC cannot compile C++; install the CUDA toolkit and the g++ matching gcc (scripts/install-cxx.sh installs g++-${gcc_major:-<gcc version>})" >&2
   rm -rf "$probe_dir"; exit 1
 fi
 rm -rf "$probe_dir"

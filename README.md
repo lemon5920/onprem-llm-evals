@@ -2383,7 +2383,7 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
 scripts/gcp/ssh.sh
 cd onprem-llm-evals
 export PATH="$HOME/.local/bin:$PATH"
-sudo apt-get install -y g++-"$(gcc -dumpversion | cut -d. -f1)"
+scripts/install-cxx.sh
 scripts/install-vllm-cuda.sh
 scripts/install-sglang-cuda.sh
 uv sync
@@ -2393,7 +2393,7 @@ uv sync
 
 兩個安裝腳本最後都執行 `install-flashinfer-kernels.sh`，從 FlashInfer 的 wheel 索引（`flashinfer.ai/whl`）安裝與 `flashinfer-python` 同版的預先編譯 kernel：`flashinfer-cubin`、`flashinfer-jit-cache`，以及本機 GPU 架構的 jit-cache wheel（L4 是 `sm89`）。這與 `vllm download-kernels` 裝的相同。少了它們，FlashInfer 會在第一次使用時編譯 kernel，vLLM 0.33.0 啟動時會因找不到 `ninja` 而失敗。
 
-SGLang 啟動時另外以系統 CUDA toolkit 的 `nvcc`（`CUDA_HOME`，否則 `PATH` 上的 `nvcc`，否則 `/usr/local/cuda`）與環境內的 `ninja` 編譯部分 kernel（例如 RoPE），所以需要 C++ 編譯器。Deep Learning VM 映像檔只有 `gcc` 沒有 `g++`，上面的 `apt-get` 補上與 `gcc` 同版的 `g++`；`install-sglang-cuda.sh` 開始時先用 `nvcc` 編譯一個小程式，失敗就印出這個指令並結束。映像檔的 CUDA toolkit 是 12.9，而 Torch 是 CUDA 13.0 版；SGLang 的這些 kernel 只連結 CUDA runtime，不連結 Torch。
+SGLang 啟動時另外以系統 CUDA toolkit 的 `nvcc`（`CUDA_HOME`，否則 `PATH` 上的 `nvcc`，否則 `/usr/local/cuda`）與環境內的 `ninja` 編譯部分 kernel（例如 RoPE），所以需要 C++ 編譯器：`nvcc` 呼叫 `g++` 編譯主機端的程式，`ninja` 呼叫 `c++` 連結 JIT kernel（例如 AWQ 權重的 `awq_marlin_repack`）。Deep Learning VM 映像檔只有 `gcc`，沒有 `g++` 也沒有 `c++`。`install-cxx.sh` 以 `apt-get` 安裝與 `gcc` 同版的 `g++-<主版本>`（安裝失敗時先 `apt-get update` 再試一次），這個套件只提供 `/usr/bin/g++-12` 這樣帶版本的指令，所以腳本在 `/usr/local/bin` 建立 `g++` 與 `c++` 兩個指向它的連結，最後執行 `check-cxx.sh`。不安裝 `g++` 這個套件，因為在 Ubuntu 22.04 上它裝的是 `g++-11`，並把 `gcc` 本身換成 11（2026-11-29 在 VM 上實測）。`check-cxx.sh` 確認 `g++` 與 `c++` 都在 `PATH` 上，並用 `c++` 編譯並連結一個小程式，失敗時印出原因並結束。`install-sglang-cuda.sh` 開始時先執行 `check-cxx.sh`，再用 `nvcc` 編譯一個小程式，任一個失敗就結束。映像檔的 CUDA toolkit 是 12.9，而 Torch 是 CUDA 13.0 版；SGLang 的這些 kernel 只連結 CUDA runtime，不連結 Torch。
 
 ```bash
 scripts/serve-vllm-cuda.sh
@@ -2419,7 +2419,7 @@ Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA �
 
 2026-12-02 在 L4（23,034 MiB）上量到的 `nvidia-smi` 每個行程的用量：LLM 16,176 到 17,396 MiB（權重 14.29 GiB，KV 快取 0.6 或 1.12 GiB，見下面的生成評測），embedding 1,612 到 1,756 MiB，重排序 2,450 到 2,460 MiB；四個一起時最多 21,631 MiB。份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載靜態連結的 `qdrant-x86_64-unknown-linux-musl.tar.gz`（glibc 版需要 glibc 2.38，Ubuntu 22.04 只有 2.35），比對 GitHub 列出的 SHA-256（`7c3e956b…`）後解到 `.engines/qdrant-v1.20.2-musl/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
 
-`setup-rag-cuda.sh` 在 VM 上安裝缺少的部分，不假設 VM 上已有任何東西（例如重建 VM 之後）：沒有 `g++` 時以 `apt-get` 安裝與 `gcc` 同版的 `g++`、`uv sync`、引擎環境無法匯入 vLLM 或 Infinity 時執行 `install-vllm-cuda.sh` 或 `install-infinity-cuda.sh`，最後確認 Docker 可用（直接或經 `sudo`）並印出版本與 GPU。
+`setup-rag-cuda.sh` 在 VM 上安裝缺少的部分，不假設 VM 上已有任何東西（例如重建 VM 之後）：`check-cxx.sh` 不通過時執行 `install-cxx.sh`、`uv sync`、引擎環境無法匯入 vLLM 或 Infinity 時執行 `install-vllm-cuda.sh` 或 `install-infinity-cuda.sh`，最後確認 Docker 可用（直接或經 `sudo`）並印出版本與 GPU。
 
 ```bash
 scripts/gcp/start.sh        # 或第一次的 scripts/gcp/create.sh
@@ -3215,10 +3215,11 @@ scripts/bench-cuda.sh sglang Qwen/Qwen2.5-14B-Instruct-AWQ -- --mem-fraction-sta
   - `serve.log`：server 從下載到關閉的輸出。
   - `sweep.log`：`sweep` 的輸出。
   - `bench.txt`：每行一項 `key: value`，依序是指令、就緒時間與花了幾秒、暖機後、掃描後與停止後的 GPU 記憶體用量、server 自己記錄的權重、KV 快取與載入時間（`load` 行）、sweep id、`sweep` 的結束碼與 `outcome`。
-- **啟動失敗**：server 在就緒前結束，或超過 `--ready-timeout`（預設 1200 秒）仍未回應時，`outcome` 寫明是哪一種，並從 `serve.log` 判斷原因（GPU 記憶體不足，或沒有記憶體可給 KV 快取），紀錄保留，結束碼為 1。
+- **啟動失敗**：server 在就緒前結束，或超過 `--ready-timeout`（預設 1200 秒）仍未回應時，`outcome` 寫明是哪一種，並從 `serve.log` 判斷原因（GPU 記憶體不足、沒有記憶體可給 KV 快取、找不到 C++ 編譯器，或引擎環境沒有安裝），紀錄保留，結束碼為 1。
 - **其他行為**：
   - `--` 之後的參數原樣交給引擎。
   - port（環境變數 `BENCH_PORT`，預設 8000）已有 server 回應時不啟動。
+  - 啟動前先檢查前置條件，不通過時立刻以結束碼 1 停止，不建立紀錄資料夾：引擎環境（`.engines/<引擎>-cuda`）要已安裝；SGLang 另外要通過 `check-cxx.sh`。重建後的 VM 兩者都沒有，不檢查時 SGLang 要到載入權重、編譯 JIT kernel 時才失敗。
   - 不論腳本怎麼結束都會停止 server：先送 SIGTERM，60 秒後送 SIGKILL。
 - **拷回**：`pull.sh` 把 VM 的 `.server/bench/` 拷到本機的 `.server/gcp-bench/`，已有的不覆寫。表頭的 `hardware`、`backend`、`weights` 與 `client` 幾列標明兩邊的硬體、運算後端、權重的量化格式，以及從哪台機器量測。
 
@@ -3292,9 +3293,11 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 - 啟動與量測的指令，以及 `--` 之後的參數交給引擎；
 - `bench.txt` 的內容，以及 run record 中的 `kv_cache`；
-- 載入時記憶體不足與沒有記憶體給 KV 快取時，記下的原因；
+- 載入時記憶體不足、沒有記憶體給 KV 快取與找不到 `c++` 時，記下的原因；
 - 一直沒有回應的 server 在逾時後被停止；
-- port 已被占用時什麼都不啟動。
+- port 已被占用、引擎環境沒有安裝，或 SGLang 的 `c++` 無法連結時什麼都不啟動。
+
+`tests/test_cxx_setup.py` 在沒有真正編譯器的 `PATH` 上，以假的 `gcc`、`sudo`、`apt-get` 與編譯器檢查 `install-cxx.sh` 與 `check-cxx.sh`：映像檔的狀態（只有 `gcc`）下安裝 `g++-12` 並建立 `g++` 與 `c++` 兩個連結、套件清單過期時先 `apt-get update` 再裝、已有 `g++-12` 時不呼叫 `apt-get`、已有 `g++` 與 `c++` 時什麼都不改、`apt-get` 一直失敗時結束碼不為 0，以及 `check-cxx.sh` 對兩個指令都缺少與 `c++` 無法連結的訊息。
 
 `tests/test_kv_cache.py` 檢查兩種引擎回報 KV 快取的解析，以及兩者都查不到時的 unknown。
 
