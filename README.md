@@ -1496,6 +1496,7 @@ uv run agent taskset run --on-tool-call-text retry
 
 - `step limit after a retry` 只看「有這種回覆」與「停在步數上限」。重試後模型送出了合法的呼叫，之後因其他原因用完步數的執行，也歸到這一類。是不是重試佔掉的那一步造成的，要讀 trace。
 - 重試佔一步，所以步數上限小的題目更早碰到上限。
+- `tasks/agent.toml` 的 `step-limit`（`max_steps = 2`，成功條件是停在 `step_limit`、0 張工單）：第 2 步的回覆是這種文字時，`answer` 下停止原因是 `answer`，失敗；`retry` 下那是最後一步，不重送，停止原因是 `step_limit`，通過。這是規則的結果，模型沒有重送，所以比較兩種設定的成功率時，這一題要分開看。
 - 重送的訊息只有一種措辭，沒有比較過其他寫法。
 - 目前只以假的模型 client 測過，還沒有在 VM 上量過。
 
