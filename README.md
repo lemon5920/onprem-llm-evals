@@ -317,7 +317,7 @@ Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workloa
 - **SGLang**：`GET /server_info`。`tokens` 取 `max_total_num_tokens`，另記 `mem_fraction_static`、`disable_radix_cache` 與 `max_running_requests`。
 - **其他 server**（例如 MLX 引擎）：兩者都查不到時記為 unknown，並寫明兩個查詢的結果。
 
-掃描結束時，摘要之後印一行第一次執行查到的 KV 快取。只有 `sweep` 查這一項，`chat`、`rag` 與 `agent` 的紀錄沒有。
+掃描結束時，摘要之後印一行第一次執行查到的 KV 快取；`runs compare` 在每一邊的 `runs:` 那一行列出這一項（之前的紀錄是 not recorded）。只有 `sweep` 查這一項，`chat`、`rag` 與 `agent` 的紀錄沒有。
 
 `observations` 記錄執行開始與結束時的可用記憶體百分比與 swap 用量（`total_mb` 與 `used_mb`，單位 MiB），以及結束時的電源。macOS 上可用記憶體是 `kern.memorystatus_level`（`memory_pressure` 最後印的值），swap 是 `vm.swapusage`。Linux 上兩者都讀 `/proc/meminfo`：可用記憶體是 `MemAvailable` 佔 `MemTotal` 的百分比（無條件捨去成整數），swap 是 `SwapTotal` 與 `SwapTotal` 減 `SwapFree`，從 kB 換成 MiB。兩種系統的可用記憶體定義不同，跨系統只能看各自的變化。2026-12-05 之前 Linux 上的紀錄（例如 VM 上的執行）這兩項是 `unknown`。電源只在 macOS 上記錄。可用記憶體低只代表記憶體被占用，swap 用量上升才代表執行期間發生了換頁，這樣的執行量到的不只是引擎。這些是觀察值，`runs diff` 不比對。`sweep` 記錄掃描識別碼 `id`、重複序號 `repeat`、重複次數與併發數清單，同一次掃描的執行有相同的 `id`。這些也不在 `environment` 或 `workload` 中，所以同一個併發數的兩次重複，`runs diff` 印出 `identical`；同一次掃描中兩個不同併發數的執行，`runs diff` 只印出 `workload.load.concurrency` 一行。
 

@@ -124,7 +124,7 @@ def test_header_names_each_side_server_from_the_manifest(runs_dir, capsys):
         f"launch: vllm serve {MODEL} --port 8000",
         "client: Apple M1 Pro, 32 GiB unified memory",
     ]
-    assert lines[7].strip() == "runs: 6  failed requests: 0  swap_growth_max: +3 MB"
+    assert lines[7].strip() == "runs: 6  failed requests: 0  swap_growth_max: +3 MB  kv_cache: not recorded"
     assert lines[8] == "B: sweep B"
     assert lines[10].split()[:3] == ["engine:", "sglang", "0.5.24"]
     assert lines[13].strip() == (
@@ -251,3 +251,18 @@ def test_unknown_sweep_is_an_error(runs_dir, capsys):
 
     assert code == 2
     assert "no runs of sweep nope" in capsys.readouterr().err
+
+
+def test_header_shows_the_kv_cache_the_server_reported(tmp_path, capsys):
+    write_run(tmp_path, "A", VLLM, 1, 1, 100.0, 20.0)
+    write_run(tmp_path, "A", VLLM, 2, 1, 120.0, 35.0)
+    for path, kv in zip(sorted(tmp_path.glob("A-*/run.json")),
+                        [{"source": "GET /metrics vllm:cache_config_info", "tokens": 47120},
+                         {"unknown": "GET /metrics failed"}]):
+        record = json.loads(path.read_text())
+        record["environment"]["server"]["kv_cache"] = kv
+        path.write_text(json.dumps(record))
+
+    lines = compare_output(tmp_path, capsys, "A", "A")
+
+    assert lines[7].strip().endswith("kv_cache: 47120 tokens, unknown")

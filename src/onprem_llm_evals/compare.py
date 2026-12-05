@@ -147,7 +147,19 @@ def _observations(records: list[dict[str, Any]]) -> str:
     growth = [g for g in (swap_growth_mb(r) for r in records) if g is not None]
     failed = sum(r["results"]["summary"]["failed"] for r in records)
     swap = f"{max(growth):+.0f} MB" if growth else "unknown"
-    return f"runs: {len(records)}  failed requests: {failed}  swap_growth_max: {swap}"
+    return (f"runs: {len(records)}  failed requests: {failed}  swap_growth_max: {swap}  "
+            f"kv_cache: {_kv_cache(records)}")
+
+
+def _kv_cache(records: list[dict[str, Any]]) -> str:
+    """The KV cache capacity the server reported (sweeps from before it was recorded: not recorded)."""
+    shown = []
+    for record in records:
+        kv = record["environment"]["server"].get("kv_cache")
+        text = "not recorded" if kv is None else "unknown" if "unknown" in kv else f"{kv['tokens']} tokens"
+        if text not in shown:
+            shown.append(text)
+    return ", ".join(shown)
 
 
 def settings_diff(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> list[str]:
