@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from onprem_llm_evals import jsonl
-from onprem_llm_evals.agent.gate import GATE_OUTCOMES
+from onprem_llm_evals.agent.gate import GATE_OUTCOMES, recorded_feedback
 from onprem_llm_evals.agent.loop import ERROR_KINDS
 from onprem_llm_evals.run_record import RUN_FILE, read_run
 
@@ -83,6 +83,11 @@ def gate_name(record: dict[str, Any]) -> str | None:
     return f"{Path(gate['policy']['path']).stem}/{gate['approver']}"
 
 
+def feedback_name(record: dict[str, Any]) -> str | None:
+    """The version of the text a blocked call returned, or None when every call was allowed."""
+    return recorded_feedback(record["workload"].get("gate", {}))
+
+
 def call_text(entry: dict[str, Any]) -> str:
     """A tool call as `name[gate decision]:outcome`; the decision is left out when nothing was checked."""
     gate = entry.get("gate")
@@ -106,7 +111,7 @@ def describe_run(label: str, record: dict[str, Any], width: int = 8) -> list[str
         f"tokens {results['tokens']['prompt']}/{results['tokens']['completion']}"
         + (f"  {seconds:.1f} s" if seconds is not None else "")
         + (f" (approval {waited:.1f} s)" if waited else "")
-        + (f"  policy {policy}" if policy else ""),
+        + (f"  policy {policy} feedback {feedback_name(record)}" if policy else ""),
         f"  {'':<{width}} {' | '.join(steps)}",
     ]
     for ticket in tickets(record):
@@ -155,9 +160,9 @@ def compare(groups: dict[str, list[dict[str, Any]]]) -> tuple[int, list[str]]:
 
 
 def _default_labels(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[str]:
-    """Each set's format when they differ, else each set's policy and approver when they differ,
-    otherwise "first" and "second"."""
-    for name in (format_name, lambda r: gate_name(r) or "allow_all"):
+    """Each set's format when they differ, else each set's policy and approver when they differ, else
+    each set's feedback version when it differs, otherwise "first" and "second"."""
+    for name in (format_name, lambda r: gate_name(r) or "allow_all", lambda r: feedback_name(r) or "allow_all"):
         values = [sorted({name(r) for r in records}) for records in (first, second)]
         if all(len(v) == 1 for v in values) and values[0] != values[1]:
             return [values[0][0], values[1][0]]

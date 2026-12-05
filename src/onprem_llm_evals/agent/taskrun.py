@@ -110,8 +110,7 @@ async def run_set(
     total = len(tasks.tasks) * config.repeats
     emit(f"task set {tasks.path} (sha256 {tasks.sha256[:12]}): {len(tasks.tasks)} task(s) x {config.repeats} "
          f"repeat(s) = {total} run(s); policy {config.policy_path}; temperature {config.settings.temperature:g}; "
-         f"base seed {config.base_seed}; "
-         + (f"feedback {config.feedback}; " if config.feedback != gate.DEFAULT_FEEDBACK else "") + f"record {set_dir}")
+         f"base seed {config.base_seed}; feedback {config.feedback}; record {set_dir}")
     plan = [(repeat, seed, task) for repeat, seed in enumerate(seeds, start=1) for task in tasks.tasks]
     with tracer.span("agent.taskset", attributes={"run_id": set_id, "runs": total}) as root:
         for index, (repeat, seed, task) in enumerate(plan, start=1):
@@ -199,12 +198,17 @@ def _set_record(set_id: str, tracer: Tracer, tasks: TaskSet, config: Config, see
             "policy": config.policy.describe(),
             "approval_timeout_s": config.approval_timeout_s,
             "search_docs": docs.describe(),
+            "feedback": {"version": config.feedback, "templates": dict(gate.FEEDBACK_VERSIONS[config.feedback])},
         },
         "results": {"complete": False, "runs": []},
     }
-    if config.feedback != gate.DEFAULT_FEEDBACK:  # a default record stays as it was before versions existed
-        record["workload"]["feedback"] = {"version": config.feedback, "templates": dict(gate.FEEDBACK_VERSIONS[config.feedback])}
     return record
+
+
+def feedback_version(workload: dict[str, Any]) -> str:
+    """The feedback version of a task-set record. One without `feedback` is from before 2026-12-05,
+    when it was written only for a version other than `current`."""
+    return workload["feedback"]["version"] if "feedback" in workload else gate.UNNAMED_FEEDBACK
 
 
 def _run_line(entry: dict[str, Any], index: int, total: int) -> str:
@@ -357,7 +361,7 @@ def table(record: dict[str, Any]) -> str:
         f"temperature {workload['request']['temperature']:g}, base seed {workload['base_seed']}; "
         f"policy {workload['policy']['path']}"
         + ('; parallel_tool_calls false' if workload['tool_format'].get('parallel_tool_calls') is False else '')
-        + (f"; feedback {workload['feedback']['version']}" if 'feedback' in workload else ''),
+        + f"; feedback {feedback_version(workload)}",
         f"record {record['run_id']}" + ("" if record["results"]["complete"] else " (incomplete)")
         + (f"; rechecked from {workload['derived_from']['run_id']}" if workload.get("derived_from") else ""),
         "",

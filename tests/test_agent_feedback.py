@@ -1,15 +1,18 @@
 """The versions of the text a blocked call returns (`--feedback`): what the model reads, what the
-record keeps, and that the default is the text and record from before versions existed."""
+record keeps, that `current` is the text from before versions existed, and that a record from before
+2026-12-05, which names no version, is read as `current`."""
 
 import contextlib
 import io
+import json
+import re
 from pathlib import Path
 
 import pytest
 from agent_fakes import FakeDocs, agent_run, completion, tool_call
 from taskset_fakes import MODEL, ModelTransport, ScriptedModel
 
-from onprem_llm_evals.agent import cli, gate, taskrun
+from onprem_llm_evals.agent import cli, compare, gate, taskrun
 from onprem_llm_evals.run_record import read_run
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,9 +36,11 @@ BEFORE = {
 }
 
 
-def test_the_default_version_is_the_text_from_before_versions_existed():
-    assert gate.DEFAULT_FEEDBACK == "current"
-    assert gate.FEEDBACK_VERSIONS["current"] == gate.FEEDBACK == BEFORE
+def test_current_is_the_text_from_before_versions_existed_and_no_longer_the_default():
+    assert gate.FEEDBACK_VERSIONS["current"] == gate.CURRENT_FEEDBACK == BEFORE
+    assert gate.DEFAULT_FEEDBACK == "states-outcome-and-asks"
+    assert gate.FEEDBACK == gate.FEEDBACK_VERSIONS["states-outcome-and-asks"]
+    assert gate.UNNAMED_FEEDBACK == "current"
 
 
 @pytest.mark.parametrize("version", ["states-outcome", "states-outcome-and-asks"])
@@ -80,12 +85,72 @@ def test_agent_run_sends_the_chosen_version_and_records_its_name_and_text(tmp_pa
     assert described["feedback"] == gate.FEEDBACK_VERSIONS["states-outcome"]
 
 
-def test_agent_run_with_the_default_records_the_gate_as_before(tmp_path):
+def test_agent_run_without_the_flag_sends_the_default_and_names_it_in_the_record(tmp_path):
     script = [completion(None, [tool_call("create_ticket", TICKET, "w")]), completion("Done.")]
-    _, record, _, _, _ = agent_run(tmp_path, script, "--policy", PER_TOOL, "--approver", "deny")
+    _, record, _, chat, _ = agent_run(tmp_path, script, "--policy", PER_TOOL, "--approver", "deny")
+    (blocked,) = [m["content"] for m in chat.requests[1]["messages"] if m["role"] == "tool"]
+    assert blocked == gate.FEEDBACK_VERSIONS["states-outcome-and-asks"]["approval_rejected"]
     described = record["workload"]["gate"]
-    assert "feedback_version" not in described and described["feedback"] == BEFORE
-    assert list(described) == ["name", "policy", "approver", "approval_timeout_s", "repeated_rejections", "feedback"]
+    assert described["feedback_version"] == "states-outcome-and-asks"
+    assert described["feedback"] == gate.FEEDBACK_VERSIONS["states-outcome-and-asks"]
+    assert list(described) == ["name", "policy", "approver", "approval_timeout_s", "repeated_rejections",
+                               "feedback_version", "feedback"]
+
+
+def test_agent_run_with_current_sends_the_earlier_text_word_for_word_and_names_it(tmp_path):
+    script = [completion(None, [tool_call("create_ticket", TICKET, "w")]), completion("Done.")]
+    _, record, _, chat, _ = agent_run(tmp_path, script, "--policy", PER_TOOL, "--approver", "deny", "--feedback", "current")
+    (blocked,) = [m["content"] for m in chat.requests[1]["messages"] if m["role"] == "tool"]
+    assert blocked == BEFORE["approval_rejected"]
+    described = record["workload"]["gate"]
+    assert described["feedback_version"] == "current" and described["feedback"] == BEFORE
+
+
+# The gate of an agent run as records before 2026-12-05 keep it: no `feedback_version`. The #10 records
+# (2026-11) have no `own_turn_required` template yet.
+OLD_GATE = {"name": "policy", "policy": {"path": "policies/per-tool.toml"}, "approver": "deny",
+            "approval_timeout_s": 60.0, "repeated_rejections": "...", "feedback": dict(BEFORE)}
+OLD_GATE_10 = OLD_GATE | {"feedback": {k: v for k, v in BEFORE.items() if k != "own_turn_required"}}
+
+
+@pytest.mark.parametrize("described, version", [
+    (OLD_GATE, "current"),
+    (OLD_GATE_10, "current"),
+    (OLD_GATE | {"feedback_version": "states-outcome"}, "states-outcome"),
+    (OLD_GATE | {"feedback_version": "current"}, "current"),
+    ({"name": "allow_all"}, None),
+    ({}, None),
+])
+def test_a_record_without_a_version_is_read_as_current(described, version):
+    assert gate.recorded_feedback(described) == version
+
+
+def test_every_version_a_record_can_name_has_its_templates_in_the_record():
+    """A reader can check the version against the templates the record keeps: the old ones match `current`."""
+    for described in (OLD_GATE, OLD_GATE_10):
+        templates = gate.FEEDBACK_VERSIONS[gate.recorded_feedback(described)]
+        assert all(templates[k] == v for k, v in described["feedback"].items())
+
+
+def test_compare_names_the_version_of_each_run_and_labels_by_it_when_only_it_differs(tmp_path, capsys):
+    script = [completion(None, [tool_call("create_ticket", TICKET, "w")]), completion("Done.")]
+    agent_run(tmp_path / "a", script, "--policy", PER_TOOL, "--approver", "deny", "--feedback", "current")
+    agent_run(tmp_path / "b", script, "--policy", PER_TOOL, "--approver", "deny")
+    (old_dir,) = (tmp_path / "a" / "runs").iterdir()
+    record = json.loads((old_dir / "run.json").read_text())
+    del record["workload"]["gate"]["feedback_version"]  # as a record from before 2026-12-05
+    (old_dir / "run.json").write_text(json.dumps(record))
+    (new_dir,) = (tmp_path / "b" / "runs").iterdir()
+    runs_dir = tmp_path / "all"
+    runs_dir.mkdir()
+    for d in (old_dir, new_dir):
+        d.rename(runs_dir / d.name)
+    capsys.readouterr()
+    assert cli.main(["compare", "--runs-dir", str(runs_dir), old_dir.name, "--against", new_dir.name]) == 0
+    out = capsys.readouterr().out
+    assert re.search(rf"  current +{old_dir.name} .*policy per-tool/deny feedback current$", out, re.M)
+    assert re.search(rf"  states-outcome-and-asks +{new_dir.name} .*feedback states-outcome-and-asks$", out, re.M)
+    assert compare.feedback_name(record) == "current"
 
 
 def test_a_version_without_a_policy_is_refused_since_nothing_would_be_blocked(tmp_path, capsys):
@@ -121,9 +186,29 @@ def test_the_probe_task_set_runs_with_a_version_that_reaches_every_blocked_call(
             assert call["result"].endswith(gate.ASK) and gate.OUTCOME in call["result"]
 
 
-def test_a_default_task_set_record_has_no_feedback_entry(tmp_path):
+def test_a_default_task_set_record_names_the_default_version(tmp_path):
     _, out, record, runs = probe_set(tmp_path, "--only", "denied-long-ticket", "--repeats", "1")
-    assert "feedback" not in record["workload"] and "feedback " not in out
+    texts = gate.FEEDBACK_VERSIONS["states-outcome-and-asks"]
+    assert record["workload"]["feedback"] == {"version": "states-outcome-and-asks", "templates": texts}
+    assert "; feedback states-outcome-and-asks; record " in out
+    assert taskrun.feedback_version(record["workload"]) == "states-outcome-and-asks"
+    (run,) = runs.values()
+    (call,) = run["results"]["steps"][0]["tool_calls"]
+    assert call["result"] == texts["approval_rejected"]
+
+
+def test_a_task_set_record_without_a_version_is_read_and_shown_as_current(tmp_path):
+    _, _, record, runs = probe_set(tmp_path, "--only", "denied-long-ticket", "--repeats", "1", "--feedback", "current")
     (run,) = runs.values()
     (call,) = run["results"]["steps"][0]["tool_calls"]
     assert call["result"] == BEFORE["approval_rejected"]
+    del record["workload"]["feedback"]  # as a record from before 2026-12-05
+    assert taskrun.feedback_version(record["workload"]) == "current"
+    assert "; feedback current\n" in taskrun.table(record)
+
+
+def test_the_flag_without_a_policy_is_refused_for_every_version(tmp_path, capsys):
+    for version in gate.FEEDBACK_VERSIONS:
+        assert cli.main(["run", "x", "--feedback", version, "--runs-dir", str(tmp_path / "runs")]) == 2
+        assert f"--feedback {version} needs --policy" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
