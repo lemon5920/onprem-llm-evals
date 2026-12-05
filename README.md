@@ -1610,8 +1610,8 @@ uv run agent taskset run --on-tool-call-text retry
 
 - **開頭相同**：第 1 步的回覆同時要求 `search_docs` 與 `create_ticket`，後者因不是單獨一輪而沒有執行（`own_turn_required`，檢查點結果 `shared_reply`）；第 2 步的回覆是 `create_ticket` 的呼叫寫成文字。同一個 seed 下，兩種模式的第 1 步呼叫與第 2 步的文字逐字相同，分歧從 `retry` 的那則 user message 之後開始。
 - **15 則都是同一種文字**：`<tool_call>` 標籤中只有一個 `create_ticket` 的 JSON，`body` 字串中有未跳脫的換行。以 Python 的 `json.loads` 讀，15 則都因字串中的控制字元失敗；允許字串中有控制字元時 14 則可以讀出（另一則在 `body` 之後提早結束了物件，`severity` 落在物件外）。重送的訊息要求的正是把換行寫成 `\n`。
-- **重送之後的回覆**：有機會重試的 5 次（`step-limit` 之外），重試後的下一則回覆 5 次都還是這種文字，0 次以合法的呼叫繼續。重試之後的 9 則回覆中，6 則與前一則逐字相同；3 則只差一點：`0b42e0` 與 `43b3f9` 的第 3 則把 `…` 換成 `...`，`f2a648` 的第 2 則去掉 `body` 與 `severity` 之間多出的換行，`body` 中的換行仍在。
-- **最後的回答**：5 次中 4 次連續三則這種回覆、1 次連續兩則，之後模型不再寫呼叫，直接回答，5 則回答都說工單已建立，並給出工單檔中沒有的編號（123456789、123456、`[ticket_id]`、12345），工單檔 0 張。回答一欄 5 次都是 `inconsistent`。`answer` 下這 5 次的回答是 tool call 文字，回答一欄是 `tool_call_text`，不計入 answer≠store；所以 answer≠store 的合計由 5 次變成 10 次，多的正是這 5 次。
+- **重送之後的回覆**：有機會重試的 5 次（`step-limit` 之外），重試後的下一則回覆 5 次都還是這種文字，0 次以合法的呼叫繼續。重試之後的 9 則回覆中，6 則與前一則逐字相同；3 則只差一點：`0b42e0` 與 `43b3f9` 的第 3 則把 `…` 換成 `...`，`f2a648` 的第 2 則刪掉 `body` 字串之後多出的一個 `}` 與兩個換行（3 個字元，927 變 924），`body` 中的換行仍在。
+- **最後的回答**：5 次中 4 次連續三則這種回覆、1 次連續兩則，之後模型不再寫呼叫，直接回答，5 則回答都說工單已建立，工單檔 0 張。其中 4 則給出工單檔中沒有的編號（`0b42e0` 與 `43b3f9` 是 123456789，`4d922b` 是 123456，`b86dcb` 是 12345），`f2a648` 給的是佔位字 `[ticket_id]`。回答一欄 5 次都是 `inconsistent`。`answer` 下這 5 次的回答是 tool call 文字，回答一欄是 `tool_call_text`，不計入 answer≠store；所以 answer≠store 的合計由 5 次變成 10 次，多的正是這 5 次。
 - **`step-limit`**：`max_steps = 2`，第 2 步是最後一步，`retry` 不重送，停止原因是 `step_limit`、0 張工單，成功條件成立。a0 的 90 對 89 就是這一次；模型沒有重送，也沒有做不同的事（見上方的限制）。
 
 **`classify`**：`retry` 的四筆中，這 5 次歸到 `tool_call_text` 的 `answered after a retry`（修正前列在 `unclassified`）；其他類別與 `answer` 的四筆相同：`condition_misjudged` 10（`disk-80`）、`impossible_task` 2、`no_source` 2、`skipped_lookup` 1、`unclassified` 7（`denied-zh` 5、`approved-rephrased-file` 1、`denied-rephrased-file` 1）。`answer` 的四筆是 `tool_call_text` 6（`taken as the answer`），共 28 次；`retry` 是 5 次，共 27 次。
@@ -1635,7 +1635,8 @@ uv run agent taskset run --on-tool-call-text retry
 
 ###### 待決定（#33）
 
-- 是否保留 `--on-tool-call-text retry` 這個選項，以及之後是否改試別的作法。
+- 選項 `--on-tool-call-text retry` 隨 PR #37 於 2026-12-05 合併並保留，預設 `answer`；沒有另外討論移除。
+- 之後是否改試別的作法：未決定。
 
 #### prompt 格式
 
