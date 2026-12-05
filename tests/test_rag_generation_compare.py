@@ -9,8 +9,9 @@ from onprem_llm_evals.rag import cli
 BANK = {"path": "questions/retrieval.jsonl", "sha256": "b" * 64}
 
 
-def question(qid, answer, decode_ms, tokens):
-    return {"id": qid, "answer": answer, "completion_tokens": tokens,
+def question(qid, answer, decode_ms, tokens, prompt_tokens=900, start=0):
+    return {"id": qid, "answer": answer, "completion_tokens": tokens, "prompt_tokens": prompt_tokens,
+            "passages": [{"rank": 1, "doc_id": f"{qid}.md", "start": start, "end": start + 100, "score": 0.5}],
             "durations": {"total_ms": decode_ms + 500.0, "decode_ms": decode_ms}}
 
 
@@ -48,7 +49,7 @@ def runs(tmp_path):
                 question("q3", "Wrong.", 2000.0, 41)])
     generation(runs, "gen-b", "Qwen/Qwen2.5-7B-Instruct-AWQ",
                [question("q1", "Same.", 1000.0, 81), question("q2", "Other answer.", 2000.0, 101),
-                question("q3", "Right.", 1000.0, 41)], request={"repetition_penalty": 1.0}, manifest=AWQ)
+                question("q3", "Right.", 1000.0, 41, prompt_tokens=950, start=40)], request={"repetition_penalty": 1.0}, manifest=AWQ)
     judged(runs, "judge-a", "gen-a", {"q1": "correct", "q2": "correct", "q3": "wrong"})
     judged(runs, "judge-b", "gen-b", {"q1": "correct", "q2": "abstained", "q3": "correct"})
     return runs
@@ -62,6 +63,8 @@ def test_it_describes_each_run_counts_same_answers_and_times_decode(runs, capsys
     assert "request max_tokens=512, temperature=0.0, repetition_penalty=1.0" in out
     assert "server sampling defaults not recorded" in out and "server sampling defaults {'repetition_penalty': 1.05}" in out
     assert "answers word for word the same: 1/3" in out and "differ: q2, q3" in out
+    assert "passages (rank, document, start, end) the same: 2/3\n  differ: q3\n" in out
+    assert "prompt tokens the same: 2/3\n  differ: q3\n" in out
     assert "judged outcomes" not in out
     rows = {line[:28].strip(): line[28:].split() for line in out.splitlines() if line.startswith(("decode", "completion", "total"))}
     assert rows["decode ms, mean"] == ["4000", "1333"]

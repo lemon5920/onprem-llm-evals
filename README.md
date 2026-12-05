@@ -1173,6 +1173,7 @@ uv run rag eval-generation-compare <run_a> <run_b> --judge-a <run_a 的 judge_ru
 `rag eval-generation-compare` 並列同一題庫（SHA-256 相同）的兩次 `eval-generation`，用在只差一項設定的兩次執行，例如換了權重或送了不同的取樣欄位。它只讀紀錄，不呼叫模型。印出的內容依序是：
 
 - 每次執行的模型與權重（manifest 的 `quantization` 與 `torch_dtype`；沒有 manifest 時記為 unknown）、請求送出的欄位（含 `repetition_penalty`），以及 manifest 記下的 server 取樣預設值（沒有記錄時寫明）。
+- 輸入模型的內容是否相同：前 k 段（每段的名次、文件、起訖位置）相同的題數，以及 prompt token 數相同的題數；不同時列出題目 ID。
 - 回答逐字相同的題數，以及不同的題目 ID（前 30 個）。
 - 兩邊都給了 judge 執行時：兩邊各類結果（`correct`、`wrong`、`abstained`、`unjudged`、`no_answer`）的題數，以及結果改變的題目，依「A 的結果 → B 的結果」分組。每個 judge 執行必須是判斷對應那次生成執行的；只給一邊時拒絕執行。
 - 每題的 decode 毫秒（平均與中位數）、completion token 數的平均、每個 token 的 decode 毫秒的中位數（decode 時間除以 completion token 數減 1：decode 從第一個文字 chunk 算到最後一個），以及每題總時間的平均。

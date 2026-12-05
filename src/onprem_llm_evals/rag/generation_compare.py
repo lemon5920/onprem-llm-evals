@@ -2,7 +2,9 @@
 
 For runs that differ in one setting (the model's weights, a sampling field):
 what each run was (model, weights, request, the server's sampling defaults when
-the manifest records them), how many answers are word for word the same, the
+the manifest records them), how many questions had the same passages and the
+same prompt token count (the input to the model), how many answers are word
+for word the same, the
 judged outcomes and how they moved question by question (given a judge run of
 each), and the decode time.
 """
@@ -56,6 +58,11 @@ def timing(record: dict[str, Any]) -> dict[str, Any]:
     return {"decode": decode, "tokens": tokens, "per_token": per_token, "total": total}
 
 
+def _passages(question: dict[str, Any]) -> list[tuple[Any, ...]]:
+    """The passages the answer was generated from, as positions; the same positions mean the same text."""
+    return [(p["rank"], p["doc_id"], p["start"], p["end"]) for p in question.get("passages") or []]
+
+
 def _ids(ids: list[str]) -> str:
     shown = ", ".join(ids[:LISTED])
     return shown + (f", and {len(ids) - LISTED} more" if len(ids) > LISTED else "")
@@ -72,8 +79,15 @@ def compare(a: dict[str, Any], b: dict[str, Any], outcomes: tuple[dict[str, Any]
     for name, record in (("A", a), ("B", b)):
         lines.append(f"{name} {record['run_id']}")
         lines += [f"  {line}" for line in describe(record)]
+    lines.append("")
+    for label, key in (("passages (rank, document, start, end) the same", _passages),
+                       ("prompt tokens the same", lambda q: q.get("prompt_tokens"))):
+        unlike = [i for i in ids if key(first[i]) != key(second[i])]
+        lines.append(f"{label}: {len(ids) - len(unlike)}/{len(ids)}")
+        if unlike:
+            lines.append(f"  differ: {_ids(unlike)}")
     differ = [i for i in ids if first[i]["answer"] != second[i]["answer"]]
-    lines += ["", f"answers word for word the same: {len(ids) - len(differ)}/{len(ids)}"]
+    lines.append(f"answers word for word the same: {len(ids) - len(differ)}/{len(ids)}")
     if differ:
         lines.append(f"  differ: {_ids(differ)}")
     if outcomes is not None:
