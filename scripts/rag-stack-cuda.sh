@@ -11,17 +11,20 @@
 # and waits until it answers; `down` stops the ones this script started.
 # The three model servers share the GPU, so each gets an explicit share of its
 # memory (the *_GPU_SHARE variables below; override them in the environment).
-# Logs go to .server/logs/<server>.log. For example, a fresh chat server
-# without prefix caching:
+# Logs go to .server/logs/<server>.log. CHAT_MODEL picks the chat model
+# (default Qwen/Qwen2.5-7B-Instruct, the serve script's default). For example,
+# a fresh chat server without prefix caching, then the 4-bit AWQ model:
 #
 #   scripts/rag-stack-cuda.sh down chat
 #   scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching
+#   CHAT_MODEL=Qwen/Qwen2.5-7B-Instruct-AWQ scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="$REPO_ROOT/.server"
 LOG_DIR="$STATE_DIR/logs"
 ALL=(qdrant chat embedding reranker)
+CHAT_MODEL="${CHAT_MODEL:-Qwen/Qwen2.5-7B-Instruct}"
 # Shares of the GPU's memory. Qwen2.5-7B-Instruct in bf16 is 15.2 GB of
 # weights; bge-m3 and bge-reranker-v2-m3 are 1.1 GB each in float16.
 CHAT_GPU_SHARE="${CHAT_GPU_SHARE:-0.75}"
@@ -53,7 +56,7 @@ answers() {
 # Sets `cmd` to the serve script and its share of the GPU.
 command_of() {
   case "$1" in
-    chat) cmd=("$REPO_ROOT/scripts/serve-vllm-cuda.sh" -- --gpu-memory-utilization "$CHAT_GPU_SHARE") ;;
+    chat) cmd=("$REPO_ROOT/scripts/serve-vllm-cuda.sh" --model "$CHAT_MODEL" -- --gpu-memory-utilization "$CHAT_GPU_SHARE") ;;
     embedding) cmd=("$REPO_ROOT/scripts/serve-embedding-cuda.sh" --gpu-memory-utilization "$EMBEDDING_GPU_SHARE") ;;
     reranker) cmd=("$REPO_ROOT/scripts/serve-reranker-cuda.sh" --memory-fraction "$RERANKER_GPU_SHARE") ;;
   esac
@@ -153,5 +156,5 @@ case "$action" in
     done
     ;;
   status) status ;;
-  *) sed -n '2,19p' "$0"; exit 2 ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

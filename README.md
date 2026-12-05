@@ -1056,6 +1056,7 @@ Trace 的根是 `rag.eval_retrieval`，每題一個 `rag.question`（屬性有 I
 rag eval-generation         每題：embedding → 檢索策略 → 一種範圍的 top-k → prompt → LLM（:8000）→ run record
 rag eval-generation-report  確定性檢查、檢索命中表與階段耗時表（離線）
 rag eval-answers            列出某一格的題目、回答、段落與 trace（離線）
+rag eval-generation-compare 並列同一題庫的兩次生成執行：回答、judge 的結果、decode 耗時（離線）
 ```
 
 #### 執行
@@ -1161,6 +1162,20 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 `eval-generation-report` 先印出策略、k、範圍與模板雜湊，再印出三張表：確定性檢查（每份語料的每種語言、語料內合計、每種語言跨語料，以及全部；每格是通過數／適用題數）；交給模型的 k 個段落是否含有 `direct` 答案（`hit`）與回答的情況：命中時放棄回答的題數與引用了答案段落的題數，沒命中時放棄回答的題數與沒有放棄、照常回答的題數，最後一欄是以全部段落計算的命中數；以及階段耗時表。有任何重排序的段落來自快取時，表下另印一行說明，因為那時的重排序耗時不是伺服器的延遲。
 
 `eval-answers` 列出某一格的題目，條件可以組合：`--corpus`、`--language`、`--hit yes|no`（以 `--gold`，預設 `direct`）、可重複的 `--check 名稱=true|false`。每題印出 ID、`trace_id`、命中情況、`finish_reason`、token 數、各項檢查、k 個段落（標出被引用的）、各階段耗時與完整的回答；`--trace` 另外從 `trace.jsonl` 印出這一題的 span 樹與每個 span 的耗時。
+
+#### 比較兩次生成執行
+
+```bash
+uv run rag eval-generation-compare <run_a> <run_b>
+uv run rag eval-generation-compare <run_a> <run_b> --judge-a <run_a 的 judge_run> --judge-b <run_b 的 judge_run>
+```
+
+`rag eval-generation-compare` 並列同一題庫（SHA-256 相同）的兩次 `eval-generation`，用在只差一項設定的兩次執行，例如換了權重或送了不同的取樣欄位。它只讀紀錄，不呼叫模型。印出的內容依序是：
+
+- 每次執行的模型與權重（manifest 的 `quantization` 與 `torch_dtype`；沒有 manifest 時記為 unknown）、請求送出的欄位（含 `repetition_penalty`），以及 manifest 記下的 server 取樣預設值（沒有記錄時寫明）。
+- 回答逐字相同的題數，以及不同的題目 ID（前 30 個）。
+- 兩邊都給了 judge 執行時：兩邊各類結果（`correct`、`wrong`、`abstained`、`unjudged`、`no_answer`）的題數，以及結果改變的題目，依「A 的結果 → B 的結果」分組。每個 judge 執行必須是判斷對應那次生成執行的；只給一邊時拒絕執行。
+- 每題的 decode 毫秒（平均與中位數）、completion token 數的平均、每個 token 的 decode 毫秒的中位數（decode 時間除以 completion token 數減 1：decode 從第一個文字 chunk 算到最後一個），以及每題總時間的平均。
 
 #### 判斷答案是否正確（LLM judge）
 
@@ -2309,8 +2324,11 @@ scripts/rag-stack-cuda.sh up                 # 依序啟動 Qdrant、LLM、embed
 scripts/rag-stack-cuda.sh status             # 各伺服器是否回應，以及 nvidia-smi 的每個行程的 GPU 記憶體
 scripts/rag-stack-cuda.sh down chat          # 只停 LLM server
 scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching   # `--` 之後的參數交給 vLLM
+CHAT_MODEL=Qwen/Qwen2.5-7B-Instruct-AWQ scripts/rag-stack-cuda.sh up chat -- --disable-prefix-caching   # 換 LLM
 scripts/rag-stack-cuda.sh down               # 全部停止
 ```
+
+`CHAT_MODEL` 選擇 LLM server 的模型，預設是 `Qwen/Qwen2.5-7B-Instruct`（與 `serve-vllm-cuda.sh` 相同），會傳給 `serve-vllm-cuda.sh --model`。不能用 `up chat -- --model ...`：`--` 之後的參數交給 vLLM，與 `vllm serve` 的模型參數衝突。
 
 `up` 跳過已經回應的伺服器，其餘以 `nohup setsid` 在背景啟動，記錄寫到 `.server/logs/<伺服器>.log`，行程編號寫到 `.server/<伺服器>.pid`，每 5 秒檢查一次 `/v1/models`（Qdrant 是 `/readyz`），最多等 1200 秒（第一次啟動要下載 15 GB 的權重；可用 `READY_TIMEOUT_S` 改變）；伺服器在回應前結束時印出記錄的最後 30 行。`down` 依反序停止：三個模型伺服器只停這個腳本啟動的（依 `.server/<伺服器>.pid`），對整個行程群組送 `SIGINT`，60 秒內沒結束再送 `SIGTERM`、`SIGKILL`；Qdrant 以 `qdrant.sh stop` 停止，保留資料。
 

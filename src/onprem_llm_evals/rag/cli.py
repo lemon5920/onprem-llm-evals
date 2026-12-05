@@ -14,6 +14,7 @@ from onprem_llm_evals.rag import (
     chunk_stats,
     embed,
     eval_compare,
+    generation_compare,
     generation_eval,
     judge,
     qdrant,
@@ -284,6 +285,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     generation_report_parser.add_argument("run_id")
     generation_report_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    generation_compare_parser = commands.add_parser(
+        "eval-generation-compare",
+        help="two generation runs of the same bank side by side: answers, judged outcomes, decode time",
+    )
+    generation_compare_parser.add_argument("run_a")
+    generation_compare_parser.add_argument("run_b")
+    generation_compare_parser.add_argument("--judge-a", help="a judge run of run_a; with --judge-b, compare outcomes")
+    generation_compare_parser.add_argument("--judge-b", help="a judge run of run_b")
+    generation_compare_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
 
     answers_parser = commands.add_parser(
         "eval-answers", help="list the answers of a generation eval run in one cell, with trace ids"
@@ -349,6 +359,8 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
                 args.runs_dir, args.rag_dir, args.run_id, args.scope, args.k, args.criterion,
                 args.corpus, args.excerpt, args.gold,
             )
+        if args.command == "eval-generation-compare":
+            return generation_compare.print_compare(args.runs_dir, args.run_a, args.run_b, args.judge_a, args.judge_b)
         if args.command == "eval-generation-report":
             return generation_eval.print_report(args.runs_dir, args.run_id)
         if args.command == "eval-answers":
