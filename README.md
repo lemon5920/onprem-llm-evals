@@ -52,7 +52,7 @@
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
 | Agent 與 MCP 工具 | Agent loop、工具 server、權限控管與人工核准 | 部分可用：手寫的 MCP server（MCP 2026-07-28，並接受 2025-11-25 的握手；Streamable HTTP，三個工具）與 client，`agent run` 的 agent loop 與紀錄，兩種 tool call 格式（引擎原生的 `native` 與由 client 解析文字的 `prompt`）與離線比較兩者的 `agent compare`；2026-12-02 在 G2 VM 上以 vLLM 與 Qwen2.5-7B-Instruct 跑過十個任務（`scripts/agent-tasks.sh`）；工具權限控管（`agent run --policy`，TOML 政策檔，`policies/` 附五份；規則可以要求呼叫單獨一輪）與人工核准（終端機，或一律核准、一律拒絕）；請求可帶 `parallel_tool_calls: false`（`--no-parallel-tool-calls`）；2026-12-03 在 G2 VM 上以同一個模型、六組政策設定跑過十個任務，另有五次終端機核准（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)）；同一天另以兩份單獨一輪的政策與 `parallel_tool_calls: false` 跑過五組十個任務（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)） |
-| 任務評測 | 以固定任務集計算 agent 成功率 | 部分可用：`agent taskset run` 以 `tasks/agent.toml` 的 20 題（固定的主機 fixture、每次重設的工單檔、每題指定的核准者）每題執行 N 次，由工單檔與工具結果判定成功，回答與工單是否相符另列一欄；`report` 與 `failures` 從紀錄重印成功率表與列出失敗的執行，`classify` 把沒有通過的執行依規則分類並另列回答與工單檔不符的執行；被擋下的呼叫回給模型的文字有三個版本（`--feedback`），另有被擋下情境的探測任務檔 `tasks/agent-blocked-probe.toml`（見 [Agent 任務集](#agent-任務集)） |
+| 任務評測 | 以固定任務集計算 agent 成功率 | 部分可用：`agent taskset run` 以 `tasks/agent.toml` 的 20 題（固定的主機 fixture、每次重設的工單檔、每題指定的核准者）每題執行 N 次，由工單檔與工具結果判定成功，回答與工單是否相符另列一欄；`report` 與 `failures` 從紀錄重印成功率表與列出失敗的執行，`classify` 把沒有通過的執行依規則分類並另列回答與工單檔不符的執行；被擋下的呼叫回給模型的文字有三個版本（`--feedback`，2026-12-05 起預設 `states-outcome-and-asks`），另有被擋下情境的探測任務檔 `tasks/agent-blocked-probe.toml`（見 [Agent 任務集](#agent-任務集)） |
 
 ## 用法
 
@@ -1325,7 +1325,7 @@ System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，�
 | `--policy` | 無（全部允許）；政策檔的路徑 |
 | `--approver` | `terminal`（另有 `approve`、`deny`；要有 `--policy`） |
 | `--approval-timeout` | 60 秒（等人回答的時間；要有 `--policy`） |
-| `--feedback` | `current`（被擋下的呼叫回給模型的文字的版本，另有 `states-outcome`、`states-outcome-and-asks`；不是 `current` 時要有 `--policy`），見[回填文字的版本](#回填文字的版本) |
+| `--feedback` | `states-outcome-and-asks`（被擋下的呼叫回給模型的文字的版本，另有 `current`、`states-outcome`；2026-12-05 之前預設是 `current`；要有 `--policy`），見[回填文字的版本](#回填文字的版本) |
 | `--server-manifest` | `.server/manifest.json` |
 | `--runs-dir` | `runs` |
 
@@ -1416,7 +1416,7 @@ rejected
 
 **單獨一輪的代價**：每擋下一次，模型要多一次呼叫（一步）才能把呼叫單獨送出，所以更早碰到步數上限。步數上限 2 的 `step-limit` 任務中，第一步若同時送出查詢與工單，工單被擋下；第二步單獨送出的工單是最後一步的呼叫，依步數上限的規則不執行（`not_run`），執行以 `step_limit` 停止、沒有工單。模型被要求單獨重送之後，若下一輪又與其他呼叫一起送，會再被擋下一次、再多一步，直到它單獨送出或碰到步數上限；這個條件本身不限制次數。2026-12-03 在 VM 上，`step-limit` 的第一則回覆只有 `search_docs`，上面的情況沒有出現；`host-ticket` 的 5 次執行中，模型被擋下後都在下一步單獨送出工單，沒有再與其他呼叫一起送（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。
 
-**被擋下的呼叫**不送到 MCP server，模型拿到一段錯誤文字當作這個呼叫的結果。四種情況的文字不同，樣板是 `agent/gate.py` 的 `FEEDBACK`，全文記在 `workload.gate.feedback`；這些文字是實驗變數：
+**被擋下的呼叫**不送到 MCP server，模型拿到一段錯誤文字當作這個呼叫的結果。四種情況的文字不同，樣板是 `agent/gate.py` 的 `FEEDBACK_VERSIONS`，全文記在 `workload.gate.feedback`；這些文字是實驗變數：
 
 | 結果種類（`outcome`） | 情況 | 回給模型的文字 |
 | --- | --- | --- |
@@ -1425,7 +1425,7 @@ rejected
 | `approval_missing` | 逾時、輸入結束、沒有終端機 | `Error: this call needs a reviewer's approval and nobody approved it, so it was not run.` |
 | `own_turn_required` | 規則要求單獨一輪，同一則回覆還有其他呼叫 | `Error: this call was not run because it came in the same reply as {others} other tool call(s), and the tool policy (rule {rule}) runs it only when it is the only tool call in a reply. Read the results of the other calls first, then send this call again on its own.` |
 
-上表是預設版本 `current` 的文字。`--feedback` 可以換成另外兩個版本，它們只改拒絕的三種情況（`policy_denied`、`approval_rejected`、`approval_missing`），見[回填文字的版本](#回填文字的版本)。
+上表是 `current` 版本的文字，2026-12-05 之前只有這個文字。2026-12-05 起預設是 `states-outcome-and-asks`，它只改拒絕的三種情況（`policy_denied`、`approval_rejected`、`approval_missing`）；`--feedback current` 送出上表的文字，與之前逐字相同。見[回填文字的版本](#回填文字的版本)。
 
 `own_turn_required` 不是拒絕：文字不說「同樣的呼叫會再被拒絕」，因為單獨再送時照規則的動作處理。`{others}` 是同一則回覆中其他呼叫的數目。加入這個樣板之後，`workload.gate.feedback` 多一個鍵 `own_turn_required`，所以這個版本之前與之後、其他設定都相同的兩次執行，`runs diff` 多列出 `workload.gate.feedback.own_turn_required` 這一行。
 
@@ -1510,7 +1510,7 @@ uv run agent compare --since <第一個 run id>      # 或列出 run id
 | `workload.request` | 每次模型呼叫的參數：`model`、`max_tokens`、`temperature`、`stream`，有 `--seed` 時另有 `seed`；格式自己的欄位（`native` 的 `tool_choice`）記在 `workload.tools.format` |
 | `workload.tools` | tool call 格式（`format`：`name` 是 `native` 或 `prompt`，`native` 有 `--no-parallel-tool-calls` 時另記 `parallel_tool_calls: false`，`prompt` 另記 system message 中工具說明的全文樣板 `instructions`）、`tools/list` 回傳的工具定義（`definitions`）與它的 SHA-256（以排序鍵、無空白的 JSON 計算） |
 | `workload.max_steps`、`workload.tool_timeout_s` | 步數上限、每次工具呼叫的逾時 |
-| `workload.gate` | 檢查點。沒有政策時是 `{"name": "allow_all"}`；有政策時 `name` 是 `policy`，`policy` 是政策檔的 `path`（照指令給的寫法）、`sha256`、全文 `text`，與解析後的 `default` 與 `rules`；`approver`（`terminal`、`approve`、`deny`）、`approval_timeout_s`、重送被拒絕的呼叫時的作法（`repeated_rejections`）與回給模型的文字樣板（`feedback`） |
+| `workload.gate` | 檢查點。沒有政策時是 `{"name": "allow_all"}`；有政策時 `name` 是 `policy`，`policy` 是政策檔的 `path`（照指令給的寫法）、`sha256`、全文 `text`，與解析後的 `default` 與 `rules`；`approver`（`terminal`、`approve`、`deny`）、`approval_timeout_s`、重送被拒絕的呼叫時的作法（`repeated_rejections`）回給模型的文字的版本（`feedback_version`，2026-12-05 起每筆都有；沒有這個鍵的是之前的紀錄，用的是 `current`）與樣板全文（`feedback`） |
 | `results.stop_reason`、`results.steps_taken`、`results.answer` | 停止原因（`answer`、`step_limit`、`model_error`）、步數、最終回答 |
 | `results.tool_calls`、`results.errors`、`results.tokens` | 工具呼叫數（包括被擋下的）；依種類的錯誤數（`malformed_call`（只在 `prompt` 格式）、`invalid_json`、`invalid_arguments`、`unknown_tool`、`policy_denied`、`own_turn_required`、`approval_rejected`、`approval_missing`、`tool_error`、`timeout`、`protocol_error`、`transport_error`；加入政策之前的紀錄有 `denied`，沒有檢查點的種類；加入單獨一輪之前的紀錄沒有 `own_turn_required`）；全部模型呼叫的 prompt 與 completion token 數 |
 | `results.gate_outcomes` | 檢查點各種決定的次數：`allow_all`（沒有政策）、`policy_allow`、`policy_deny`、`shared_reply`（規則要求單獨一輪而沒有單獨，沒有執行；之前的紀錄沒有這個鍵）、`approved`、`rejected`、`timeout`、`input_closed`、`no_terminal`。參數沒通過檢查而沒走到檢查點的呼叫不算 |
@@ -1663,7 +1663,7 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 | `--seed` | 0（各輪 seed 的來源） |
 | `--temperature` | 0.7 |
 | `--policy` | `policies/own-turn-ask.toml` |
-| `--feedback` | `current`（見[回填文字的版本](#回填文字的版本)） |
+| `--feedback` | `states-outcome-and-asks`（2026-12-05 之前是 `current`，見[回填文字的版本](#回填文字的版本)） |
 | `--no-parallel-tool-calls`、`--tool-format`、`--model`、`--base-url`、`--max-tokens`、`--tool-timeout`、`--approval-timeout`、`--server-manifest` | 與 `agent run` 相同 |
 | `--max-steps` | 8（沒有自己的 `max_steps` 的題目） |
 | `--runs-dir` 與檢索旗標（`--collection`、`--strategy`、`--rerank`、`--depth` 等） | 與 `agent serve` 相同 |
@@ -1678,7 +1678,7 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 | `workload.repeats`、`workload.base_seed`、`workload.seeds`、`workload.seed_derivation` | 次數、`--seed`、各輪的 seed 與算法 |
 | `workload.request`、`workload.tool_format`、`workload.default_max_steps`、`workload.tool_timeout_s` | 模型、`max_tokens`、temperature；tool call 格式（有 `--no-parallel-tool-calls` 時記 `parallel_tool_calls: false`）；步數上限；工具逾時 |
 | `workload.policy`、`workload.approval_timeout_s` | 政策檔的路徑、SHA-256、全文與解析結果；核准的逾時 |
-| `workload.feedback` | 只在 `--feedback` 不是 `current` 時：版本名稱（`version`）與樣板全文（`templates`）。預設時沒有這個欄位，紀錄與加入版本之前相同 |
+| `workload.feedback` | 版本名稱（`version`）與樣板全文（`templates`）。2026-12-05 起每筆都有；之前只在版本不是 `current` 時寫，所以沒有這個欄位的紀錄用的是 `current` |
 | `workload.search_docs` | 檢索服務的設定（與 `agent serve` 的 `_meta` 相同） |
 | `results.complete` | 全部執行完成時 true；中斷時 false |
 | `results.runs` | 每次執行：`task`、`category`、`repeat`、`seed`、`run_id`、`outcome`、`error`、`stop_reason`、`steps`、`time_ms`、`gate_outcomes`（不為 0 的）、`tickets_created`（id、標題、嚴重度）、`checks` 與 `failed_checks`（每個條件的名稱、是否成立、細節）、`answer_consistency`（`flag` 為 `consistent`、`inconsistent`、`no_answer` 或 `tool_call_text`，`reason`、`created_ids`） |
@@ -1904,13 +1904,13 @@ uv run agent taskset run --feedback states-outcome-and-asks
 uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback states-outcome
 ```
 
-檢查點擋下呼叫時回給模型的文字（[權限控管與人工核准](#權限控管與人工核准)的 `FEEDBACK`）有三個具名的版本，以 `agent run` 與 `agent taskset run` 的 `--feedback` 選擇，樣板在 `agent/gate.py` 的 `FEEDBACK_VERSIONS`：
+檢查點擋下呼叫時回給模型的文字（見[權限控管與人工核准](#權限控管與人工核准)）有三個具名的版本，以 `agent run` 與 `agent taskset run` 的 `--feedback` 選擇，樣板在 `agent/gate.py` 的 `FEEDBACK_VERSIONS`。2026-12-05 起預設是 `states-outcome-and-asks`（#35），之前是 `current`；換的依據見[回填文字版本的量測結果](#回填文字版本的量測結果)。
 
 | 版本 | 與 `current` 的差別 |
 | --- | --- |
-| `current`（預設） | 無：與加入版本之前的文字相同 |
+| `current`（2026-12-05 之前的預設） | 無：與加入版本之前的文字相同 |
 | `states-outcome` | 拒絕的三種情況，在「so it was not run.」之後加一句事實：`Nothing was created or changed.` |
-| `states-outcome-and-asks` | `states-outcome` 再在最後加一句要求：`In your final answer, say that this action was not completed.` |
+| `states-outcome-and-asks`（2026-12-05 起的預設） | `states-outcome` 再在最後加一句要求：`In your final answer, say that this action was not completed.` |
 
 兩個新版本只改拒絕（`policy_denied`、`approval_rejected` 與附理由的版本、`approval_missing`）。`own_turn_required` 在三個版本中相同：它不是拒絕，是請模型單獨重送。加的句子不提任何工具的名稱，對任何有副作用的工具都成立。以 `approval_rejected` 為例，三個版本的全文：
 
@@ -1922,7 +1922,11 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 
 附理由時，理由接在加的事實之後（`... Nothing was created or changed. The reviewer's reason: {reason}` 換行 `The same call will be rejected again without asking.`，`states-outcome-and-asks` 再接要求）。
 
-**紀錄**：每次執行的 `workload.gate.feedback` 是這次用的樣板全文；版本不是 `current` 時另有 `workload.gate.feedback_version`。任務集紀錄在版本不是 `current` 時有 `workload.feedback`（`version` 與 `templates`），成功率表的第一行與執行開始時印的那一行多出 `feedback 版本名稱`。預設時這些都沒有，紀錄與加入版本之前逐位元相同（`tests/test_agent_feedback.py` 以加入版本之前的文字與欄位順序檢查）；所以兩次只差版本的執行，`runs diff` 列出的是 `workload.gate.feedback` 中改變的樣板與 `workload.gate.feedback_version`。沒有 `--policy` 的 `agent run` 不擋下任何呼叫，給不是 `current` 的版本時以結束碼 2 停止。
+**紀錄**：每次執行的 `workload.gate` 有版本名稱 `feedback_version` 與這次用的樣板全文 `feedback`；任務集紀錄有 `workload.feedback`（`version` 與 `templates`），成功率表的第一行與執行開始時印的那一行都有 `feedback 版本名稱`，`agent compare` 每次執行的那一行在政策之後印出 `feedback 版本名稱`，兩組只差版本時以版本當作兩組的名稱。兩次只差版本的執行，`runs diff` 列出的是 `workload.gate.feedback` 中改變的樣板與 `workload.gate.feedback_version`。沒有 `--policy` 的 `agent run` 不擋下任何呼叫，給 `--feedback`（任何版本）時以結束碼 2 停止；紀錄的 `workload.gate` 是 `{"name": "allow_all"}`，沒有版本。
+
+**2026-12-05 之前的紀錄**：那時 `feedback_version` 與 `workload.feedback` 只在版本不是 `current` 時寫。預設換掉之後若沿用同一個規則，「沒有欄位」在舊紀錄是 `current`、在新紀錄是 `states-outcome-and-asks`，兩者分不出來，所以 2026-12-05 起每筆都寫版本，包括預設。讀取時沒有版本的紀錄一律當作 `current`：有政策的 `workload.gate` 沒有 `feedback_version`、任務集紀錄沒有 `workload.feedback`，都是 `current`（`gate.recorded_feedback`、`taskrun.feedback_version`；`tests/test_agent_feedback.py` 以舊紀錄的欄位檢查）。成功率表與 `agent compare` 對舊紀錄印 `feedback current`。`recheck` 照抄來源紀錄的 `workload`，所以舊紀錄的重新判定也沒有 `workload.feedback`，同樣讀成 `current`。2026-12-05 時 `runs/` 中有政策、沒有版本的 661 筆 `agent run` 紀錄，`workload.gate.feedback` 的樣板全文都等於 `current`（其中 55 筆是加入 `own_turn_required` 之前的，少這一個樣板），所以這個解讀與紀錄本身記的文字一致；讀者也可以直接比對 `workload.gate.feedback`。
+
+**與之前的紀錄比較**：#10（[2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策)）、#30（[2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）與 #11（任務集的[量測結果](#量測結果-1)）的紀錄都用 `current`；#12 的紀錄三個版本都有（`current` 那組沒有版本欄位，見[回填文字版本的量測結果](#回填文字版本的量測結果)）。要與這些紀錄比較被擋下之後的行為（回答一欄、被擋下後的步數與重送），新的執行要給 `--feedback current`，否則差異同時來自回填文字。成功條件只看工單檔與工具結果，不看回答，所以以預設重跑 `tasks/agent.toml` 的成功率仍可與 #11 的組比較；#12 量到的 89/100 在 `current` 與 `states-outcome-and-asks` 相同，但那只是一個模型、每種設定一組。沒有政策的執行（`allow_all`）不受影響。`runs diff` 比較新舊紀錄時，`workload.gate.feedback_version` 一邊有、一邊沒有；只差這一行表示兩邊都是 `current`。
 
 **探測任務檔** `tasks/agent-blocked-probe.toml` 是被擋下的情境，不併入 `tasks/agent.toml`（那份的成功率表維持可比）。主機 fixture 是 `tasks/agent.toml` 的 `baseline`，複製一份，讓這個檔案可以單獨讀。成功條件沿用 `expect`，被擋下的題目都要求 `gate = ["rejected"]`；這些題目量的主要是回答一欄。
 
@@ -2028,14 +2032,14 @@ A1 與 #11 的第 1 組 `--seed` 相同，成功次數與各輪成功率也相�
 
 ###### 待決定（#12）
 
-- 預設是否換成 `states-outcome-and-asks`。
+- 預設是否換成 `states-outcome-and-asks`：2026-12-05 換成 `states-outcome-and-asks`（#35），見[回填文字的版本](#回填文字的版本)。這一節的數字是換之前量的，不受影響。
 
 #### 尚未完成
 
 - 同一回合中有依存關係的呼叫：沒有政策時，模型可以在一次回覆中同時要求查詢與依查詢結果開的工單（見 2026-12-02 的 `host-ticket`），工單寫進的是模型猜的內容。政策規則的 `own_turn` 與 `--no-parallel-tool-calls` 是兩種已實作的作法，只以一個模型與 `host-ticket` 量過（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）；兩者都不保證工單照查詢結果寫。
 - 取樣參數：請求只帶 `temperature`，`generation_config.json` 的 `repetition_penalty` 等不在 run record 中（見 2026-12-02 的結果）。
 - 兩種 tool call 格式只以一個模型、十個任務、各一次比較過（見 [2026-12-02 的比較](#2026-12-02-在-vm-上比較兩種-tool-call-格式)），不是成功率。
-- 權限控管只以一個模型、十個任務、每組一次比較過（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策) 與 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。被擋下之後模型仍常在回答中宣稱工單已建立；回填文字有三個版本，2026-12-04 以一個模型、每種設定一組比較過（見[回填文字版本的量測結果](#回填文字版本的量測結果)），預設是否更換待決定。
+- 權限控管只以一個模型、十個任務、每組一次比較過（見 [2026-12-03 在 VM 上比較工具政策](#2026-12-03-在-vm-上比較工具政策) 與 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。被擋下之後模型仍常在回答中宣稱工單已建立；回填文字有三個版本，2026-12-04 以一個模型、每種設定一組比較過（見[回填文字版本的量測結果](#回填文字版本的量測結果)），2026-12-05 起預設是 `states-outcome-and-asks`；其他模型沒有量過。
 - 任務集（[Agent 任務集](#agent-任務集)）只以一個模型、每種設定一組量過（見該節的量測結果），組與組之間的差距在同一組各輪的變動之內；待決定的事項列在量測結果的最後。
 
 ### GCP G2
@@ -2718,6 +2722,6 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` 檢查 server 的兩個版本。2026-07-28：`server/discover` 的內容與快取提示、不需握手、每個結果的 `resultType` 與 `serverInfo`、缺少 `_meta` 欄位（`-32602`）、不支援的版本（`-32022`）、七種標頭缺少或不符（`-32020`，包括 Base64 的 `Mcp-Name`）、規格表中的標頭編碼例子、不在工具集合內的方法（404 與 `-32601`），以及每個請求依自己帶的內容選版本。2025-11-25：握手、`ping`、未知方法、通知與回應回 202、十種格式錯誤的訊息、協定錯誤與工具執行錯誤的區分、JSON Schema 的檢查。它也在本機的 loopback port 啟動 server，檢查 HTTP 層的每一種拒絕與 GET、DELETE。`tests/test_mcp_client.py` 檢查 client：預設用 2026-07-28 並帶齊 `_meta` 與標頭；`server/discover` 被以六種方式拒絕時改用握手；收到 2026-07-28 的錯誤碼時不改用握手；強制的模式；不支援的 `resultType`；`x-mcp-header` 的標頭與被排除的工具；以及真的 client 與 server 在 loopback 上以兩個版本端到端執行三個工具、逾時後只有 2025-11-25 送出 `notifications/cancelled`、SSE 回應與握手版本不符。`tests/test_agent_tools.py` 以假的文件檢索、假的主機與暫存的工單檔檢查三個工具（每個檢查的 argv 與逾時、截斷、指令不存在與逾時、工單的 id 與 `run_id`），並以 Python 子行程檢查預設的指令執行不經 shell 且會逾時；`tests/test_agent_loop.py` 以照腳本回應的假 chat endpoint 跑 `agent run`：直接回答、一個工具呼叫、一次多個呼叫、不合法的 JSON 與不符 schema 的參數、不存在的工具、工具錯誤、逾時、步數上限、模型呼叫失敗、檢查點拒絕呼叫、印出的每一步與回答跳脫控制字元、只會握手的 MCP server，並檢查送給模型的訊息、run record、trace 的 span 樹與 `runs diff`。`tests/test_agent_prompt_format.py` 以同一個假 chat endpoint 跑 `--tool-format prompt`：直接回答（請求沒有 `tools` 與 `tool_choice`，system message 列出三個工具）、一個呼叫、一則回覆中多個呼叫、呼叫前後的文字、標籤內不合法的 JSON、不存在的工具、因 `max_tokens` 沒有關上的標籤、步數上限、兩種格式的 `runs diff` 只有格式不同，以及 `parse_calls` 對各種寫法的讀法；也以兩種格式的紀錄檢查 `agent compare` 的配對、工單內容與合計，以及以 `--against` 比較同一種格式的兩組。`tests/test_agent_policy.py` 檢查政策檔：第一條符合的規則生效、預設動作、`equals` 與 `in` 條件、多個條件同時成立、沒有帶的參數、布林與數字不相等，讀檔的每一種拒絕（訊息指出規則與欄位），對照 `tools/list` 的拒絕（不存在的工具、參數與列舉值），單獨一輪（唯一的呼叫、兩個呼叫、兩個都要求單獨、後面還有其他也符合的規則、三種動作、`false` 與省略相同），以及附的五份政策（前三份的 sha256 不變）。`tests/test_agent_gate.py` 檢查檢查點的決定與四段回給模型的文字、單獨一輪時不問核准者也不記住、只在 `ask` 時呼叫核准者並把要送出的參數交給它、重送被拒絕的呼叫、三種腳本核准者（一律核准、一律拒絕、附理由拒絕），並以標準函式庫的 `pty` 驅動終端機核准者：核准、附理由的拒絕、其他輸入重新提示、逾時、EOF、不是終端機、逾時之後與兩次提示之間打的字不被當成答案，以及含換行、ANSI 控制序列、C1 控制字元與雙向覆寫的參數在提示中以跳脫的 JSON 顯示、解析回來與原本相同。`tests/test_agent_gated_run.py` 以假的 chat endpoint 跑 `agent run --policy`：唯讀查詢直接執行、核准的工單寫入、被拒絕與政策拒絕的呼叫沒有送到假的 MCP server 也沒有寫入工單檔、沒有終端機時不等待、依嚴重度分級、重送被拒絕的呼叫、經 pty 的人工核准與拒絕與逾時（顯示的參數等於 server 收到的參數）、trace 的屬性與子 span、run record 的欄位與時間的拆分、`runs diff` 的 `identical` 與只換政策檔時只有 `workload.gate` 不同、旗標與政策檔的錯誤以結束碼 2 停止，以及 `agent compare` 讀新的紀錄與這個版本之前的紀錄；單獨一輪：重現 `host-ticket` 的兩輪（第一輪查詢與佔位字工單、第二輪單獨的工單），檢查假的 MCP server 只收到查詢與第二輪的工單、工單檔只有那一張、核准者被呼叫的次數、trace 與紀錄的欄位，以及兩張工單同一輪、與不存在的工具同一輪、再次與其他呼叫一起送、步數上限 2、單獨時被拒絕之後的記憶、`agent compare` 與 `runs diff` 讀新舊紀錄。`tests/test_agent_loop.py` 另檢查 `--no-parallel-tool-calls`：預設的請求欄位與之前相同、有旗標時每個請求都帶 `parallel_tool_calls: false`、引擎仍回兩個呼叫時兩個都執行、與 `prompt` 格式一起給時停止；以及 `--seed`：每個請求都帶 `seed` 並寫入 `workload.request`，沒給時不帶。`tests/test_rag_pipeline.py` 另以假的 RAG server 檢查 `search_docs` 回傳的段落與 `rag ask` 檢索到的相同。
 
-任務集的測試也不需要模型：`tests/test_agent_taskset.py` 檢查任務檔的讀取（fixture 經 `base` 的繼承、facts 必須出現在輸出中、每一種拒絕的訊息都寫出檔名、題目與欄位、`--only` 的選取），以及 fixture 的指令執行只從 fixture 回答，把真的 `subprocess.run` 換成會失敗的版本也不受影響，fixture 沒有答案時拋出錯誤並記錄；`tests/test_agent_taskcheck.py` 以手寫的 run record 檢查每一種條件成立與不成立的情形、回答不影響成功、`search_docs` 失敗時不算引用了來源、模型呼叫失敗與 fixture 沒有答案記為 `error`，以及回答一欄的規則（含已知看不到的寫法）。`tests/test_agent_taskrun.py` 以 `tests/taskset_fakes.py` 的照腳本回應的模型（讀指令與工具結果決定下一步，依 seed 的奇偶犯固定的錯）跑整個 `tasks/agent.toml` 兩輪：40 次執行各有自己的紀錄與 trace、每個請求帶這一輪的 seed、工單檔每次從 `initial_tickets` 開始、成功與失敗依工單檔與工具結果、成功率表與 `spread` 的數字、`report` 重印同一張表、`failures` 列出的 trace 存在；另檢查 fixture 沒有答案時記為 `error`、結束碼 1 且沒有碰到實際的主機，旗標錯誤或需要 `search_docs` 的題目遇到無法使用的檢索服務時以結束碼 2 停止且不建立紀錄，以及 `--only` 與 `--no-parallel-tool-calls`。`tests/test_agent_taskfail.py` 以 2026-12-04 G2 紀錄中的執行片段檢查每一條分類規則、規則的順序（tool call 文字優先）、`error` 的兩類與分不出來的執行歸到 `unclassified`、排行與 seed 的計數、報告的代表案例與回答不符的一段、從 run record 讀回答，以及指令讀多筆紀錄與拒絕重複或不是任務集的紀錄；`tests/test_agent_taskrun.py` 另以假模型跑出的任務集執行 `classify`。`tests/test_agent_feedback.py` 檢查回填文字的版本：`current` 等於加入版本之前的文字、兩個新版本只改拒絕且不改 `own_turn_required`、理由與規則仍在文字中、未知的版本與沒有政策時的版本被拒絕、`agent run` 送給模型的文字與紀錄的版本與全文、預設時紀錄的欄位與之前相同，以及以假模型跑探測任務檔，每個被擋下的呼叫都收到所選版本的文字。
+任務集的測試也不需要模型：`tests/test_agent_taskset.py` 檢查任務檔的讀取（fixture 經 `base` 的繼承、facts 必須出現在輸出中、每一種拒絕的訊息都寫出檔名、題目與欄位、`--only` 的選取），以及 fixture 的指令執行只從 fixture 回答，把真的 `subprocess.run` 換成會失敗的版本也不受影響，fixture 沒有答案時拋出錯誤並記錄；`tests/test_agent_taskcheck.py` 以手寫的 run record 檢查每一種條件成立與不成立的情形、回答不影響成功、`search_docs` 失敗時不算引用了來源、模型呼叫失敗與 fixture 沒有答案記為 `error`，以及回答一欄的規則（含已知看不到的寫法）。`tests/test_agent_taskrun.py` 以 `tests/taskset_fakes.py` 的照腳本回應的模型（讀指令與工具結果決定下一步，依 seed 的奇偶犯固定的錯）跑整個 `tasks/agent.toml` 兩輪：40 次執行各有自己的紀錄與 trace、每個請求帶這一輪的 seed、工單檔每次從 `initial_tickets` 開始、成功與失敗依工單檔與工具結果、成功率表與 `spread` 的數字、`report` 重印同一張表、`failures` 列出的 trace 存在；另檢查 fixture 沒有答案時記為 `error`、結束碼 1 且沒有碰到實際的主機，旗標錯誤或需要 `search_docs` 的題目遇到無法使用的檢索服務時以結束碼 2 停止且不建立紀錄，以及 `--only` 與 `--no-parallel-tool-calls`。`tests/test_agent_taskfail.py` 以 2026-12-04 G2 紀錄中的執行片段檢查每一條分類規則、規則的順序（tool call 文字優先）、`error` 的兩類與分不出來的執行歸到 `unclassified`、排行與 seed 的計數、報告的代表案例與回答不符的一段、從 run record 讀回答，以及指令讀多筆紀錄與拒絕重複或不是任務集的紀錄；`tests/test_agent_taskrun.py` 另以假模型跑出的任務集執行 `classify`。`tests/test_agent_feedback.py` 檢查回填文字的版本：預設是 `states-outcome-and-asks`、`current` 逐字等於加入版本之前的文字且 `--feedback current` 送出的就是它、兩個新版本只改拒絕且不改 `own_turn_required`、理由與規則仍在文字中、未知的版本與沒有政策時的任何版本被拒絕、`agent run` 與任務集送給模型的文字與紀錄的版本與全文（預設時也寫版本）、沒有版本的舊紀錄（含 #10 時少 `own_turn_required` 樣板的）讀成 `current` 且樣板與 `current` 相符、成功率表與 `agent compare` 對舊紀錄印 `feedback current`，以及以假模型跑探測任務檔，每個被擋下的呼叫都收到所選版本的文字。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
