@@ -44,6 +44,10 @@ SCOPES = {
 CRITERIA = {
     "strict": "some answer span lies entirely inside the union of the top-k passages from its document",
     "loose": "some top-k passage overlaps some answer span by at least one character",
+    # #25, 2026-12-05: loose over every graded span whatever --gold says, so a direct-gold report also
+    # shows a hit through an indirect span. Every strict hit is one, so strict does not move.
+    "loose_any": "some top-k passage overlaps some answer span of any grade (direct or indirect) by at least "
+                 "one character, whatever the gold set",
 }
 BUDGET = (
     "strict hit within the longest prefix of the ranking whose passages total at most B characters; "
@@ -91,14 +95,15 @@ def with_gold(results: list[dict[str, Any]], gold: str) -> list[dict[str, Any]]:
     if gold not in GOLD:
         raise ValueError(f"unknown gold set {gold!r}; known: {list(GOLD)}")
     if gold == "all":
-        return results
+        return [{**q, "all_answers": q["answers"]} for q in results]
     ungraded = [q["id"] for q in results if any("grade" not in span for span in q["answers"])]
     if ungraded:
         raise ValueError(
             f"{len(ungraded)} questions (e.g. {ungraded[0]}) have spans without a grade; "
             "this run predates span grades, so score it with --gold all"
         )
-    return [{**q, "answers": [span for span in q["answers"] if span["grade"] == "direct"]} for q in results]
+    return [{**q, "answers": [span for span in q["answers"] if span["grade"] == "direct"], "all_answers": q["answers"]}
+            for q in results]
 
 
 def gold_line(gold: str) -> str:
@@ -112,6 +117,8 @@ def passages(items: Sequence[dict[str, Any]]) -> list[score.Passage]:
 def rank(question: dict[str, Any], scope: str, criterion: str) -> int | None:
     """Recomputed from the stored ranking, never read from a stored rank."""
     ranking = question["scopes"][scope]["ranking"]
+    if criterion == "loose_any":
+        return score.loose_rank(passages(question.get("all_answers", question["answers"])), passages(ranking))
     return score.RANKERS[criterion](passages(question["answers"]), passages(ranking))
 
 

@@ -181,7 +181,7 @@ def test_the_direct_gold_set_scores_only_direct_spans():
 
 def test_a_run_without_grades_can_only_be_scored_against_all_spans():
     q = question("q", [(0, 400)], (10, 20))
-    assert with_gold([q], "all") == [q]
+    assert with_gold([q], "all") == [{**q, "all_answers": q["answers"]}]
     with pytest.raises(ValueError, match="--gold all"):
         with_gold([q], "direct")
 
@@ -218,3 +218,30 @@ def test_agreement_counts_rankings_that_keep_their_top_and_rank_and_measures_sco
     assert len(diffs) == 35
     assert max(diffs) == pytest.approx(0.25)
     assert "first_stage_score" not in found["diffs"]
+
+
+def graded(qid, ranking, spans):
+    """A question whose answer spans carry grades: `spans` is [(start, end, grade)]."""
+    q = question(qid, ranking, (0, 1))
+    q["answers"] = [{"doc_id": A, "start": s, "end": e, "grade": g} for s, e, g in spans]
+    return q
+
+
+@pytest.mark.parametrize("ranking, spans, strict, loose_any", [
+    # react-hook-form-001: the passage holds an indirect span only.
+    ([(0, 400)], [(100, 200, "indirect"), (900, 950, "direct")], None, 1),
+    # react-004: the passage starts inside the direct span (86% of it overlaps).
+    ([(1000, 1400), (34, 600)], [(0, 241, "direct")], None, 2),
+    # Already a strict hit: loose_any is never later.
+    ([(500, 900), (0, 400)], [(100, 200, "direct")], 2, 2),
+    # Nothing overlaps.
+    ([(500, 900)], [(100, 200, "direct"), (300, 400, "indirect")], None, None),
+])
+def test_loose_any_counts_indirect_spans_and_partial_overlap_and_leaves_strict_as_it_was(ranking, spans, strict, loose_any):
+    (q,) = with_gold([graded("q", ranking, spans)], "direct")
+    assert rank(q, "corpus", "strict") == strict
+    assert rank(q, "corpus", "loose_any") == loose_any
+    # The indirect spans change nothing but loose_any.
+    (direct_only,) = with_gold([graded("q", ranking, [s for s in spans if s[2] == "direct"])], "direct")
+    assert rank(direct_only, "corpus", "strict") == strict
+    assert rank(direct_only, "corpus", "loose") == rank(q, "corpus", "loose")

@@ -48,6 +48,10 @@ DEFAULT_K = 5
 DEFAULT_SCOPE = "corpus"
 DEFAULT_MAX_TOKENS = 512
 GOLD_IN_PASSAGES = "strict: some gold span lies entirely inside the union of the k passages from its document"
+# Beside the strict hit, never in place of it (#25, 2026-12-05): the answer's material reached the model in
+# part. Every strict hit is a loose hit, so the strict counts do not move.
+LOOSE_HIT = ("loose: some of the k passages overlaps some gold span of any grade (direct or indirect) "
+             "by at least one character")
 CHECKS = {
     "answered": "the request succeeded, the answer is not empty, and generation did not stop at max_tokens",
     "abstained": "the answer contains an abstention sentence of the prompt (either language)",
@@ -89,6 +93,11 @@ def gold_in_passages(answers: Sequence[dict[str, Any]], given: Sequence[dict[str
         spans = [s for s in answers if gold == "all" or s["grade"] == gold]
         found[gold] = score.strict_rank(passages(spans), passages(given)) is not None
     return found
+
+
+def loose_hit(question: dict[str, Any]) -> bool:
+    """`LOOSE_HIT`, recomputed from the question's answers and passages, so records from before it qualify."""
+    return score.loose_rank(passages(question["answers"]), passages(question["passages"])) is not None
 
 
 def check_model_served(server: dict[str, Any], model: str) -> None:
@@ -303,7 +312,7 @@ def check_rows(results: list[dict[str, Any]]) -> list[list[str]]:
 
 def hit_rows(results: list[dict[str, Any]]) -> list[list[str]]:
     header = ["corpus", "language", "n", "hit", "hit:abstained", "hit:cites_gold", "miss", "miss:abstained",
-              "miss:answered", "hit(all gold)"]
+              "miss:answered", "hit(all gold)", "loose hit"]
     body = []
     for corpus, lang, members in _groups(results):
         hit = [q for q in members if q["gold_in_passages"]["direct"]]
@@ -316,6 +325,7 @@ def hit_rows(results: list[dict[str, Any]]) -> list[list[str]]:
             str(_count(miss, lambda q: checks(q)["abstained"])),
             str(_count(miss, lambda q: checks(q)["answered"] and not checks(q)["abstained"])),
             str(_count(members, lambda q: q["gold_in_passages"]["all"])),
+            str(_count(members, loose_hit)),
         ])
     return [header, *body]
 
@@ -346,7 +356,7 @@ def report(record: dict[str, Any]) -> list[str]:
         "-- deterministic checks: passed / applicable (" + "; ".join(f"{k}: {v}" for k, v in CHECKS.items()) + ")",
         *table(check_rows(results)),
         "",
-        "-- direct gold in the k passages given (strict), and what the answer did",
+        "-- direct gold in the k passages given (strict), and what the answer did; last column: " + LOOSE_HIT,
         *table(hit_rows(results)),
         "",
         "-- stage durations per question, from the trace; share is of the summed total",

@@ -34,6 +34,9 @@ def generated(qid, answer, hit=True, error=None, language="en", variant_of=None)
         "id": qid, "corpus": "c", "language": language, "variant_of": variant_of, "question": f"q {qid}",
         "trace_id": f"t-{qid}", "answer": answer, "error": error, "finish_reason": "stop",
         "gold_in_passages": {"direct": hit, "all": hit},
+        # The gold span and the one passage given: inside it for a hit, elsewhere for a miss.
+        "answers": [{"doc_id": "c/a.md", "start": 10, "end": 20, "grade": "direct"}],
+        "passages": [{"rank": 1, "doc_id": "c/a.md", "start": 0 if hit else 100, "end": 50 if hit else 150}],
     }
 
 
@@ -324,3 +327,38 @@ def test_eval_judge_sends_1_05_by_default_and_server_sends_none(tmp_path, capsys
         if sent is None:
             assert "repetition_penalty" not in request and "repetition_penalty" not in server.bodies[0]
     capsys.readouterr()
+
+
+def judged_record(questions, outcomes):
+    results = [{**{k: q[k] for k in ("id", "corpus", "language", "gold_in_passages")}, "outcome": o, "wrong": None,
+                "abstention_appended": False, "facts": []} for q, o in zip(questions, outcomes)]
+    return {"workload": {"request": {"model": JUDGE_MODEL}, "prompt": {"template_sha256": "t" * 64},
+                         "generation_run": {"run_id": "gen"}},
+            "results": {"questions": results}}
+
+
+def test_the_loose_table_moves_a_question_whose_passage_holds_an_indirect_span_and_strict_stays():
+    near = generated("near", "Answer.", hit=False)
+    near["answers"].append({"doc_id": "c/a.md", "start": 110, "end": 120, "grade": "indirect"})
+    questions = [generated("a", "Answer."), near, generated("far", "Answer.", hit=False)]
+    record = judged_record(questions, ["correct", "correct", "wrong"])
+    loose = judge.loose_hits({"results": {"questions": questions}})
+    assert loose == {"a": True, "near": True, "far": False}
+    lines = judge.attribution_report(record, loose)
+    strict_row, loose_row = [line.split() for line in lines if line.startswith("all ")]
+    assert strict_row[3:7] == ["1", "0", "1", "1"]  # hit correct, hit wrong, miss wrong, miss correct
+    assert loose_row[3:7] == ["2", "0", "1", "0"]
+    assert lines[-1] == "loose hits that are not strict hits: 1 (near)"
+    # Without the generation run's hits, the report is the strict part alone.
+    assert lines[:len(judge.attribution_report(record))] == judge.attribution_report(record)
+
+
+def test_the_judge_report_says_when_the_generation_run_is_not_there(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    (runs / "judge").mkdir(parents=True)
+    record = {**judged_record([generated("a", "Answer.")], ["correct"]), "run_id": "judge", "command": judge.COMMAND,
+              "results": {**judged_record([generated("a", "Answer.")], ["correct"])["results"], "control": []}}
+    (runs / "judge" / "run.json").write_text(json.dumps(record))
+    assert cli.main(["eval-judge-report", "judge", "--runs-dir", str(runs)]) == 0
+    out = capsys.readouterr().out
+    assert "-- loose hit: generation run gen is not in" in out and "the same, hit = loose" not in out

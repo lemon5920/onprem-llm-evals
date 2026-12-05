@@ -32,6 +32,7 @@ import re
 import sys
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,7 @@ import httpx
 from onprem_llm_evals import jsonl
 from onprem_llm_evals.chat import ChatRequest, call, describe_server, sampling_options
 from onprem_llm_evals.rag import prompt
-from onprem_llm_evals.rag.generation_eval import _groups, read_generation_run
+from onprem_llm_evals.rag.generation_eval import LOOSE_HIT, _groups, loose_hit, read_generation_run
 from onprem_llm_evals.rag.retrieval_eval import table
 from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, read_run, write_run
 from onprem_llm_evals.trace import Tracer
@@ -288,7 +289,7 @@ async def judge(
     run_id, run_dir = new_run_dir(runs_dir, tracer)
     record = {"run_id": run_id, **record}
     write_run(run_dir, record, tracer)
-    for line in attribution_report(record):
+    for line in attribution_report(record, loose_hits(generation)):
         print(line)
     print(f"run_id={run_id} dir={run_dir}")
     return 0
@@ -303,37 +304,54 @@ def read_judge_run(runs_dir: Path, run_id: str) -> dict[str, Any]:
 
 # --- attribution ------------------------------------------------------------
 
-CELLS = (
-    ("hit, correct", lambda q: q["gold_in_passages"]["direct"] and q["outcome"] == "correct"),
-    ("hit, wrong", lambda q: q["gold_in_passages"]["direct"] and q["outcome"] == "wrong"),
-    ("miss, wrong", lambda q: not q["gold_in_passages"]["direct"] and q["outcome"] == "wrong"),
-    ("miss, correct", lambda q: not q["gold_in_passages"]["direct"] and q["outcome"] == "correct"),
-    ("hit, abstained", lambda q: q["gold_in_passages"]["direct"] and q["outcome"] == "abstained"),
-    ("miss, abstained", lambda q: not q["gold_in_passages"]["direct"] and q["outcome"] == "abstained"),
-    ("unjudged", lambda q: q["outcome"] in ("unjudged", "no_answer")),
-)
+def _strict(q: dict[str, Any]) -> bool:
+    return q["gold_in_passages"]["direct"]
 
 
-def attribution_rows(results: list[dict[str, Any]]) -> list[list[str]]:
-    header = ["corpus", "language", "n", *(name for name, _ in CELLS), "appended abstention"]
+def cells(hit: Callable[[dict[str, Any]], bool]) -> tuple[tuple[str, Callable[[dict[str, Any]], bool]], ...]:
+    """The attribution cells for one definition of a retrieval hit."""
+    return (
+        ("hit, correct", lambda q: hit(q) and q["outcome"] == "correct"),
+        ("hit, wrong", lambda q: hit(q) and q["outcome"] == "wrong"),
+        ("miss, wrong", lambda q: not hit(q) and q["outcome"] == "wrong"),
+        ("miss, correct", lambda q: not hit(q) and q["outcome"] == "correct"),
+        ("hit, abstained", lambda q: hit(q) and q["outcome"] == "abstained"),
+        ("miss, abstained", lambda q: not hit(q) and q["outcome"] == "abstained"),
+        ("unjudged", lambda q: q["outcome"] in ("unjudged", "no_answer")),
+    )
+
+
+CELLS = cells(_strict)
+
+
+def attribution_rows(results: list[dict[str, Any]], hit: Callable[[dict[str, Any]], bool] = _strict) -> list[list[str]]:
+    table_cells = cells(hit)
+    header = ["corpus", "language", "n", *(name for name, _ in table_cells), "appended abstention"]
     body = [header]
     for corpus, lang, members in _groups(results):
         body.append([
             corpus, lang, str(len(members)),
-            *(str(sum(1 for q in members if test(q))) for _, test in CELLS),
+            *(str(sum(1 for q in members if test(q))) for _, test in table_cells),
             str(sum(1 for q in members if q["abstention_appended"])),
         ])
     return body
 
 
-def attribution_report(record: dict[str, Any]) -> list[str]:
+def loose_hits(generation: dict[str, Any]) -> dict[str, bool]:
+    """Each question's loose hit (generation_eval.LOOSE_HIT), from its generation run."""
+    return {q["id"]: loose_hit(q) for q in generation["results"]["questions"]}
+
+
+def attribution_report(record: dict[str, Any], loose: dict[str, bool] | None = None) -> list[str]:
+    """The judge's summary and the outcome-by-retrieval table; with `loose` (by question id, from the
+    generation run), the same table again with the loose hit."""
     results = record["results"]["questions"]
     calls = [f for q in results for f in q["facts"]]
     malformed = sum(1 for f in calls if f["malformed"])
     errors = sum(1 for f in calls if f["error"])
     seconds = sum(f["duration_ms"] for f in calls) / 1000
     wrong = Counter(q["wrong"] for q in results if q["outcome"] == "wrong")
-    return [
+    lines = [
         f"judge={record['workload']['request']['model']} prompt={record['workload']['prompt']['template_sha256'][:12]} "
         f"generation_run={record['workload']['generation_run']['run_id']} answers={len(results)}",
         f"judge calls={len(calls)} malformed={malformed} failed={errors} time={seconds:.1f}s "
@@ -344,6 +362,15 @@ def attribution_report(record: dict[str, Any]) -> list[str]:
         *table(attribution_rows(results)),
         f"wrong answers: {wrong['contradicted']} contradict a fact, {wrong['incomplete']} leave a fact unstated",
     ]
+    if loose is not None:
+        moved = [q["id"] for q in results if loose[q["id"]] and not _strict(q)]
+        lines += [
+            "",
+            f"-- the same, hit = {LOOSE_HIT}",
+            *table(attribution_rows(results, lambda q: loose[q["id"]])),
+            f"loose hits that are not strict hits: {len(moved)} ({' '.join(moved) or 'none'})",
+        ]
+    return lines
 
 
 # --- labels and calibration --------------------------------------------------
@@ -610,8 +637,15 @@ def repeat_report(record: dict[str, Any], other: dict[str, Any]) -> list[str]:
 
 def print_report(runs_dir: Path, run_id: str, labels_path: Path | None, against: str | None) -> int:
     record = read_judge_run(runs_dir, run_id)
-    for line in attribution_report(record):
+    generation_run = record["workload"]["generation_run"]["run_id"]
+    try:
+        loose = loose_hits(read_generation_run(runs_dir, generation_run))
+    except FileNotFoundError:
+        loose = None
+    for line in attribution_report(record, loose):
         print(line)
+    if loose is None:
+        print(f"-- loose hit: generation run {generation_run} is not in {runs_dir}; no loose table")
     if labels_path is not None:
         labels = read_labels(labels_path)
         print()
