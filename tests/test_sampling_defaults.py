@@ -92,17 +92,24 @@ def test_build_puts_it_under_the_model(tmp_path, monkeypatch):
 def test_a_request_sends_repetition_penalty_only_when_given():
     assert chat.sampling_options(None) == {}
     assert chat.sampling_options(1.0) == {"repetition_penalty": 1.0}
-    with pytest.raises(ValueError, match="must be positive"):
-        chat.sampling_options(0)
+    for bad in (0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="must be a positive finite number"):
+            chat.sampling_options(bad)
     plain = chat.ChatRequest(model="m", messages=[], max_tokens=8, temperature=0.0, stream=True,
                              options=chat.sampling_options(None))
     assert plain.parameters() == chat.ChatRequest(model="m", messages=[], max_tokens=8, temperature=0.0,
                                                   stream=True).parameters()
 
 
-@pytest.mark.parametrize("value, message", [("0", "must be positive"), ("abc", "expected a number or 'server'")])
+@pytest.mark.parametrize("value, message", [
+    ("0", "must be a positive finite number"),
+    ("nan", "must be a positive finite number"),
+    ("inf", "must be a positive finite number"),
+    ("-inf", "must be a positive finite number"),
+    ("abc", "expected a number or 'server'"),
+])
 def test_the_repetition_penalty_flag_takes_a_positive_number_or_server(capsys, value, message):
     from onprem_llm_evals.rag import cli as rag_cli
     with pytest.raises(SystemExit):
-        rag_cli.main(["ask", "q", "--repetition-penalty", value])
+        rag_cli.main(["ask", "q", f"--repetition-penalty={value}"])  # = so that -inf is not read as an option
     assert message in capsys.readouterr().err

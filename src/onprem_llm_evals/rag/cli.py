@@ -3,6 +3,7 @@ check the question bank, and evaluate retrieval against it."""
 
 import argparse
 import asyncio
+import math
 import sys
 from pathlib import Path
 
@@ -107,15 +108,15 @@ def strategy_from_args(args: argparse.Namespace) -> Strategy:
 
 
 def _repetition_penalty(value: str) -> float | None:
-    """A positive number, or `server` for none (the request leaves the field out)."""
+    """A positive finite number, or `server` for none (the request leaves the field out)."""
     if value == chat.SERVER_DEFAULT:
         return None
     try:
         number = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError(f"expected a number or {chat.SERVER_DEFAULT!r}, got {value!r}") from None
-    if number <= 0:
-        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive finite number, got {value}")
     return number
 
 

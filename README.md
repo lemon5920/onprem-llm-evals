@@ -193,7 +193,7 @@ Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 s
 **請求中明確送出（2026-12-05 起預設 1.05）**：`rag ask`、`rag eval-generation` 與 `rag eval-judge` 在每個請求帶 `repetition_penalty`，記在 `workload.request`。
 
 - **預設**：1.05，與 vLLM 之前從 Qwen2.5 的 `generation_config.json` 套用的值相同。數字因此不再取決於模型檔的設定（#25 的決定）。
-- **`--repetition-penalty <數字>`**：送出這個值。
+- **`--repetition-penalty <數字>`**：送出這個值，必須是有限的正數（`0`、`nan`、`inf` 都會被拒絕）。
 - **`--repetition-penalty server`**：不送這個欄位，請求與 2026-12-05 之前逐字相同，由 server 套用它的預設值。要重現舊紀錄的請求時用它；測試鎖住它送出的請求與預設只差這個欄位。
 - **為什麼只有這個欄位**：各執行都以 temperature 0 生成，`top_p`、`top_k`、`min_p` 不起作用，`temperature` 本來就明確送出。
 - **agent 不受影響**：`agent run` 與任務集沒有這個旗標，請求照舊不送 `repetition_penalty`。

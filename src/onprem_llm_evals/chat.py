@@ -8,6 +8,7 @@ the load generator runs many of them concurrently on one event loop.
 import argparse
 import asyncio
 import json
+import math
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -88,8 +89,8 @@ def sampling_options(repetition_penalty: float | None) -> dict[str, Any]:
     default applies (vLLM: from the model's generation_config.json, see the server manifest)."""
     if repetition_penalty is None:
         return {}
-    if repetition_penalty <= 0:
-        raise ValueError(f"repetition_penalty must be positive, got {repetition_penalty:g}")
+    if not math.isfinite(repetition_penalty) or repetition_penalty <= 0:
+        raise ValueError(f"repetition_penalty must be a positive finite number, got {repetition_penalty:g}")
     return {"repetition_penalty": repetition_penalty}
 
 
