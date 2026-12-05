@@ -13,10 +13,24 @@ identifiers and samples copied from English documentation.
   also writes in their own right (后, 里, 并, 么, 着, 干, 只, 台) are left out.
   The table is far from complete: the count of answers using one is a lower
   bound on Simplified answers, and finding none is not proof of Traditional
-  Chinese.
+  Chinese. Its definition and counts stay as they are (`no_simplified`).
+- The wide table (#25, 2026-12-05): the Simplified-only characters derived from
+  OpenCC's dictionaries by scripts/build-zh-tables.py, in zh/simplified.tsv,
+  whose header gives the rule, the source version, and what was left out.
+- Mainland terms: words of mainland usage written in either script (數據 or
+  数据), from OpenCC's TWPhrases.txt and a hand-written list (zh/mainland_terms.tsv),
+  each clear or disputed (Taiwan also uses it in some sense). The text is
+  normalized to Taiwan's Traditional forms (zh/traditional.tsv) and scanned
+  left to right, longest term first, so a Taiwan word such as 數字 or 強調
+  (a blocker) holds its characters and a term across the word boundary (字段,
+  調用) is not found. Without word segmentation this still misreads some
+  boundaries; the per-question lists are there to be read.
 """
 
+import hashlib
 import re
+from dataclasses import dataclass
+from pathlib import Path
 
 from onprem_llm_evals.rag.prompt import CODE
 
@@ -38,6 +52,51 @@ _PAIRS = (
 )
 SIMPLIFIED_ONLY = dict(zip(_PAIRS[0::2], _PAIRS[1::2]))
 
+TABLES = Path(__file__).parent / "zh"
+CLEAR, DISPUTED, BLOCKER = "clear", "disputed", "blocker"
+
+
+def _rows(name: str) -> list[list[str]]:
+    lines = (TABLES / name).read_text(encoding="utf-8").splitlines()
+    return [line.split("\t") for line in lines if line and not line.startswith("#")]
+
+
+SIMPLIFIED_WIDE = {s: t for s, t in _rows("simplified.tsv")}
+_TO_TAIWAN = {c: t for c, t in _rows("traditional.tsv")}
+
+
+@dataclass(frozen=True)
+class Term:
+    taiwan: str
+    label: str
+    source: str
+
+
+TERMS = {key: Term(taiwan, label, source) for key, taiwan, label, source in _rows("mainland_terms.tsv")}
+_LONGEST = max(map(len, TERMS))
+
+
+@dataclass(frozen=True)
+class Found:
+    written: str  # as in the answer
+    term: str  # the table's key, in Taiwan's forms
+    taiwan: str
+    label: str
+
+
+def describe_tables() -> dict[str, dict[str, object]]:
+    """Each table's file, size, and SHA-256, for a run record's `workload.scoring`."""
+    def entry(name: str, size: int, **extra: object) -> dict[str, object]:
+        data = (TABLES / name).read_bytes()
+        return {"file": f"rag/zh/{name}", "size": size, "sha256": hashlib.sha256(data).hexdigest(), **extra}
+    labels = {label: sum(1 for t in TERMS.values() if t.label == label) for label in (CLEAR, DISPUTED, BLOCKER)}
+    return {
+        "simplified_wide": entry("simplified.tsv", len(SIMPLIFIED_WIDE), source="OpenCC ver.1.4.2"),
+        "traditional": entry("traditional.tsv", len(_TO_TAIWAN), source="OpenCC ver.1.4.2"),
+        "mainland_terms": entry("mainland_terms.tsv", len(TERMS), source="OpenCC ver.1.4.2 TWPhrases.txt and added",
+                                labels=labels),
+    }
+
 
 def _prose(text: str) -> str:
     return CODE.sub(" ", text)
@@ -57,3 +116,27 @@ def is_chinese(text: str) -> bool:
 def simplified_only(text: str) -> list[str]:
     """The table's Simplified-only characters the text uses outside code, each once, in order."""
     return list(dict.fromkeys(c for c in _prose(text) if c in SIMPLIFIED_ONLY))
+
+
+def simplified_wide(text: str) -> list[str]:
+    """The wide table's characters the text uses outside code, each once, in order."""
+    return list(dict.fromkeys(c for c in _prose(text) if c in SIMPLIFIED_WIDE))
+
+
+def mainland_terms(text: str) -> list[Found]:
+    """Clear and disputed mainland terms outside code, each term once, in order of first use."""
+    prose = _prose(text)
+    normal = "".join(_TO_TAIWAN.get(c, c) for c in prose)
+    found: dict[str, Found] = {}
+    i = 0
+    while i < len(normal):
+        for size in range(min(_LONGEST, len(normal) - i), 1, -1):
+            term = TERMS.get(normal[i:i + size])
+            if term:
+                if term.label != BLOCKER and normal[i:i + size] not in found:
+                    found[normal[i:i + size]] = Found(prose[i:i + size], normal[i:i + size], term.taiwan, term.label)
+                i += size
+                break
+        else:
+            i += 1
+    return list(found.values())

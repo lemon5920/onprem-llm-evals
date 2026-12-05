@@ -62,6 +62,10 @@ CHECKS = {
         "as Latin words"
     ),
     "no_simplified": "zh-TW questions only: the answer uses none of the table's Simplified-only characters",
+    # Beside no_simplified, never in place of it (#25, 2026-12-05); the tables are rag/zh/.
+    "no_simplified_wide": "zh-TW questions only: outside code, none of the wide table's Simplified-only characters",
+    "no_mainland_clear": "zh-TW questions only: outside code, no mainland term labelled clear",
+    "no_mainland_disputed": "zh-TW questions only: outside code, no mainland term labelled disputed",
 }
 ALL = "all"
 SAMPLE_EVERY = 25
@@ -189,7 +193,8 @@ async def evaluate(
             "request": request.parameters(),
             "concurrency": 1,
             "scoring": {"gold_in_passages": GOLD_IN_PASSAGES, "gold": GOLD, "checks": CHECKS,
-                        "simplified_only_characters": len(language.SIMPLIFIED_ONLY)},
+                        "simplified_only_characters": len(language.SIMPLIFIED_ONLY),
+                        "zh_tables": language.describe_tables()},
         },
         "observations": {"memory": samples},
         "results": {
@@ -275,7 +280,35 @@ def checks(question: dict[str, Any]) -> dict[str, bool | None]:
         ) is not None,
         "chinese": language.is_chinese(answer) if chinese else None,
         "no_simplified": not language.simplified_only(answer) if chinese else None,
+        "no_simplified_wide": not language.simplified_wide(answer) if chinese else None,
+        "no_mainland_clear": not _terms(answer, language.CLEAR) if chinese else None,
+        "no_mainland_disputed": not _terms(answer, language.DISPUTED) if chinese else None,
     }
+
+
+def _terms(answer: str, label: str) -> list[language.Found]:
+    return [found for found in language.mainland_terms(answer) if found.label == label]
+
+
+def wording_lines(results: list[dict[str, Any]]) -> list[str]:
+    """Per zh-TW question with an answer: what each wording table finds, and how many questions each flags."""
+    rows, flagged = [], {"old table": 0, "wide table": 0, "clear terms": 0, "disputed terms": 0}
+    for q in results:
+        if q["language"] != "zh-TW" or not q["answer"].strip():
+            continue
+        found = {
+            "old table": "".join(language.simplified_only(q["answer"])),
+            "wide table": "".join(language.simplified_wide(q["answer"])),
+            "clear terms": " ".join(f"{f.written}→{f.taiwan.split(' ')[0]}" for f in _terms(q["answer"], language.CLEAR)),
+            "disputed terms": " ".join(f"{f.written}→{f.taiwan.split(' ')[0]}"
+                                       for f in _terms(q["answer"], language.DISPUTED)),
+        }
+        for name, text in found.items():
+            flagged[name] += bool(text)
+        rows.append([q["id"], *(text or "-" for text in found.values())])
+    summary = ", ".join(f"{name} {n}" for name, n in flagged.items())
+    return [f"-- zh-TW wording, outside code: questions flagged of {len(rows)}: {summary}",
+            *table([["question", *flagged], *rows])]
 
 
 def _groups(results: list[dict[str, Any]]) -> list[tuple[str, str, list[dict[str, Any]]]]:
@@ -379,12 +412,16 @@ def read_generation_run(runs_dir: Path, run_id: str) -> dict[str, Any]:
     return record
 
 
-def print_report(runs_dir: Path, run_id: str) -> int:
+def print_report(runs_dir: Path, run_id: str, wording: bool = False) -> int:
     record = read_generation_run(runs_dir, run_id)
     print(f"run {run_id}: {record['workload']['questions']['path']} "
           f"sha256={record['workload']['questions']['sha256'][:12]}")
     for line in report(record):
         print(line)
+    if wording:
+        print()
+        for line in wording_lines(record["results"]["questions"]):
+            print(line)
     return 0
 
 

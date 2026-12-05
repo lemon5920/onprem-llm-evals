@@ -1,6 +1,8 @@
 """Generation eval pieces that need no server: the deterministic checks, the
 language tests, stage durations from a span tree, and the key facts file."""
 
+from pathlib import Path
+
 import pytest
 
 from onprem_llm_evals.rag import generation_eval, language, prompt, questions, stages
@@ -73,6 +75,58 @@ def test_the_simplified_table_has_no_traditional_characters_in_it():
     simplified, traditional = set(language.SIMPLIFIED_ONLY), set(language.SIMPLIFIED_ONLY.values())
     assert not simplified & traditional
     assert len(language.SIMPLIFIED_ONLY) == 228
+
+
+def test_the_wide_table_holds_the_old_one_and_known_misses_and_leaves_out_what_taiwan_writes():
+    assert set(language.SIMPLIFIED_ONLY) <= set(language.SIMPLIFIED_WIDE)
+    assert {"径", "挂", "创", "义"} <= set(language.SIMPLIFIED_WIDE) - set(language.SIMPLIFIED_ONLY)
+    assert not set("后里并么着干只台床群") & set(language.SIMPLIFIED_WIDE)
+    assert not set(language.SIMPLIFIED_WIDE) & set(language.SIMPLIFIED_WIDE.values())
+
+
+def test_the_wide_checks_sit_beside_the_old_one():
+    old_misses = generation_eval.checks(recorded("用路径來掛載 [1]。", [1], "zh-TW"))
+    assert old_misses["no_simplified"] and not old_misses["no_simplified_wide"]
+    english = generation_eval.checks(recorded("Use `_.chunk` [1].", [1]))
+    assert {english[name] for name in ("no_simplified_wide", "no_mainland_clear", "no_mainland_disputed")} == {None}
+
+
+def found(text):
+    return [(f.written, f.label) for f in language.mainland_terms(text)]
+
+
+def test_mainland_terms_are_found_in_either_script_and_labelled():
+    assert found("先獲取字段，再调用函数返回数据") == [
+        ("獲取", "disputed"), ("字段", "clear"), ("调用", "clear"), ("函数", "disputed"), ("返回", "disputed"),
+        ("数据", "disputed")]
+    assert found("字段 字段") == [("字段", "clear")], "each term once"
+    checked = generation_eval.checks(recorded("這個組件會返回 [1]。", [1], "zh-TW"))
+    assert not checked["no_mainland_clear"] and not checked["no_mainland_disputed"]
+    assert checked["no_simplified"] and checked["no_simplified_wide"]
+
+
+def test_a_taiwan_word_holds_its_characters_and_code_is_not_read():
+    assert found("數字段落與文字段落") == [], "數字 and 文字段 are blockers, so 字段 is not read across them"
+    assert found("強調用法") == []
+    assert found("用戶端") == [] and found("大數據") == []
+    assert found("`字段` and ```\n调用\n```") == []
+    assert found("用戶體驗") == [("用戶體驗", "clear")], "the longest term wins over 用戶"
+
+
+def test_text_written_in_taiwan_has_no_wide_table_character_and_no_clear_term():
+    bank = questions.read_bank(Path(__file__).parents[1] / questions.DEFAULT_BANK)
+    bank = [q for q in bank if q["language"] == "zh-TW"]
+    assert len(bank) == 30
+    for text in [q["question"] for q in bank] + [prompt.SYSTEM["zh-TW"]]:
+        assert language.simplified_wide(text) == []
+        assert [f for f in language.mainland_terms(text) if f.label == language.CLEAR] == []
+
+
+def test_the_tables_are_described_by_file_size_and_hash():
+    tables = language.describe_tables()
+    assert tables["simplified_wide"]["size"] == len(language.SIMPLIFIED_WIDE) > 3000
+    assert sum(tables["mainland_terms"]["labels"].values()) == tables["mainland_terms"]["size"]
+    assert all(len(t["sha256"]) == 64 for t in tables.values())
 
 
 def span(name, span_id, parent, start, end, events=()):

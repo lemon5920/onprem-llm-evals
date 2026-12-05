@@ -1086,6 +1086,11 @@ def test_eval_generation_records_what_judging_an_answer_needs(workspace, capsys)
     assert "[b1-zh]" in listed and "rag.rerank" in listed and "chat.completions" in listed
     assert "| 设置 cpu 与内存限制 [1]。" in listed
 
+    assert cli.main(["eval-generation-report", run_id, *runs_flags, "--wording"]) == 0
+    wording = capsys.readouterr().out.split("-- zh-TW wording")[1]
+    assert "questions flagged of 1: old table 1, wide table 1, clear terms 1, disputed terms 1" in wording
+    assert "内存→記憶體" in wording and "设置→設定" in wording
+
     assert cli.main(["eval-answers", run_id, *runs_flags, "--check", "bogus=true"]) == 2
 
     _, again, _ = eval_generation(workspace, servers, "-k", "2")

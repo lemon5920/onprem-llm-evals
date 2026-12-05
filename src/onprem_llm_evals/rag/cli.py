@@ -301,6 +301,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     generation_report_parser.add_argument("run_id")
     generation_report_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    generation_report_parser.add_argument(
+        "--wording", action="store_true",
+        help="also list, per zh-TW question, the Simplified characters and mainland terms each table finds",
+    )
     generation_compare_parser = commands.add_parser(
         "eval-generation-compare",
         help="two generation runs of the same bank side by side: answers, judged outcomes, decode time",
@@ -378,7 +382,7 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
         if args.command == "eval-generation-compare":
             return generation_compare.print_compare(args.runs_dir, args.run_a, args.run_b, args.judge_a, args.judge_b)
         if args.command == "eval-generation-report":
-            return generation_eval.print_report(args.runs_dir, args.run_id)
+            return generation_eval.print_report(args.runs_dir, args.run_id, args.wording)
         if args.command == "eval-answers":
             hit = None if args.hit is None else args.hit == "yes"
             if args.outcome and not args.judge:

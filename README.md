@@ -1124,7 +1124,7 @@ uv run rag eval-generation --scope all -k 8
 | `workload.prompt` | 與 `rag ask` 相同 |
 | `workload.request` | 生成請求的參數（模型、`max_tokens`、`temperature`、串流，以及送出的 `repetition_penalty`：預設 1.05，`--repetition-penalty server` 時沒有） |
 | `workload.concurrency` | 1：一次一題 |
-| `workload.scoring` | 「段落含有答案」的定義、答案集合的定義、每項確定性檢查的定義、簡體字表的字數 |
+| `workload.scoring` | 「段落含有答案」的定義、答案集合的定義、每項確定性檢查的定義、簡體字表的字數；2026-12-05 起另有 `zh_tables`：寬字表、字形對照與大陸用語表各自的檔案、筆數、SHA-256 與來源，用語表另記三類的筆數 |
 | `observations.memory` | 開始時、每 25 題與結束時的可用記憶體百分比與 swap 用量；是觀察值，`runs diff` 不比對 |
 | `results.questions[]` | 每題的 ID、語料、語言、題型、`names_api`、`variant_of`、問題與答案段落，以及下表的欄位 |
 | `results.rerank_cache` | 使用重排序快取時：路徑與命中、未命中的數目 |
@@ -1158,10 +1158,36 @@ embedding、Qdrant 或重排序伺服器在某一題失敗時（HTTP 錯誤、�
 | `cites_direct_gold` | 被引用的段落（只算 1 到 k 的編號）以嚴格命中的標準含有一段 `direct` 答案 |
 | `chinese` | 只對繁體中文題：程式碼以外至少有一個中日韓文字，且中日韓文字數不少於拉丁字母組成的詞數（沒有反引號的 API 名稱算一個詞） |
 | `no_simplified` | 只對繁體中文題：程式碼以外沒有用到簡體字表中的字 |
+| `no_simplified_wide` | 只對繁體中文題：程式碼以外沒有用到寬字表中的字（2026-12-05 起） |
+| `no_mainland_clear` | 只對繁體中文題：程式碼以外沒有標為「明確」的大陸用語（2026-12-05 起） |
+| `no_mainland_disputed` | 只對繁體中文題：程式碼以外沒有標為「有爭議」的大陸用語（2026-12-05 起） |
 
-`chinese` 與 `no_simplified` 不計回答是空的題目（請求失敗），所以那兩欄的適用題數可能少於繁體中文題數。
+只對繁體中文題的檢查不計回答是空的題目（請求失敗），所以那幾欄的適用題數可能少於繁體中文題數。後三項與 `no_simplified` 並列，不取代它；它們也從紀錄中的回答計算，所以之前的紀錄也能算。
 
-簡體字表在 `src/onprem_llm_evals/rag/language.py`，是手寫的 228 個常用簡體字與其繁體字（例如 这／這、组／組），只收台灣書寫時一律寫成繁體的字；台灣也會單獨使用的字（后、里、并、么、着、干、只、台）不收。表遠不完整，所以 `no_simplified` 不通過的題數是用了簡體字的回答數的下限，通過不代表回答一定是繁體字。表只看字形，不看用語：以繁體字寫的中國大陸用語（例如「組件」而不是「元件」）不會被抓到。
+簡體字表在 `src/onprem_llm_evals/rag/language.py`，是手寫的 228 個常用簡體字與其繁體字（例如 这／這、组／組），只收台灣書寫時一律寫成繁體的字；台灣也會單獨使用的字（后、里、并、么、着、干、只、台）不收。表遠不完整，所以 `no_simplified` 不通過的題數是用了簡體字的回答數的下限，通過不代表回答一定是繁體字。表只看字形，不看用語：以繁體字寫的中國大陸用語（例如「組件」而不是「元件」）不會被抓到。這張表與 `no_simplified` 的定義和數字維持不變。
+
+**寬字表**（`no_simplified_wide`）：`src/onprem_llm_evals/rag/zh/simplified.tsv`，3,820 字，由 `scripts/build-zh-tables.py` 從 [OpenCC](https://github.com/BYVoid/OpenCC) ver.1.4.2（commit `025f371`，Apache-2.0，授權全文在同一資料夾的 `OPENCC-LICENSE`）的字典產生，檔頭記著規則與來源版本。
+
+- **來源**：`STCharacters.txt`（簡體字對繁體字）的 4,012 個字。選 OpenCC 而不是 Unicode Unihan 的 `kTraditionalVariant`，原因是 Unihan 對許多常用簡體字（例如这、过、会）把字本身也列為繁體異體，以「繁體形與自己不同」為準會漏掉它們（舊表的 228 字中漏 75 字）；Unihan 在 GitHub 上的檔案也是審議中的草稿，不是發行版。
+- **規則**：OpenCC 沒有把它本身也列為繁體字的字，才算只在簡體使用。這條規則排除 203 字（例如后、里、台、只、干）。
+- **再排除**：`TWVariants.txt` 中台灣的標準字形 8 字（么峰床灶痴秘粽群），以及手動排除的 2 字（并：台灣標準字體把它當並、併的異體並用於并州；苧：OpenCC 把它當苎的繁體，台灣寫苧麻）。着不在 `STCharacters.txt` 中，所以本來就不收。
+- **手動放回**：被規則排除的 203 字中，有 21 字在台灣只有罕用或古義（部首、姓、地名），現代文字不用：万广据极确种挂价厂叶愿柜苹适筑帘蜡腊杠蚝党。前 6 字是舊表已收的字，挂是已知漏掉的字。每字的理由寫在產生腳本與檔頭。
+- **與舊表的關係**：舊表的 228 字都在寬字表中。測試檢查題庫的 30 題繁體中文題與繁體中文 system message 都沒有用到寬字表的字。
+
+**大陸用語**（`no_mainland_clear`、`no_mainland_disputed`）：`src/onprem_llm_evals/rag/zh/mainland_terms.tsv`，838 筆：722 筆明確、67 筆有爭議、49 筆阻擋詞。
+
+- **來源**：OpenCC 的 `TWPhrases.txt`（大陸用語對台灣用語，例如 字段→欄位）805 筆，不收單字的 13 筆。另外手動加入 18 個詞（例如 返回、獲取、實現、示例、自定義、依賴項）與 15 個阻擋詞。
+- **標記規則**：
+  - **阻擋詞**：OpenCC 的台灣用語第一個就是這個詞本身（例如 數字、預設、海內存知己），即 OpenCC 預設不轉換。只用來佔住字元、讓詞中的子字串不被誤認，不列出。
+  - **有爭議**：OpenCC 把這個詞也列在台灣用語中但不在第一位（例如 數據→資料 數據、對象→物件 對象），或在產生腳本的 `DISPUTED` 清單中（台灣在某個意思上也常用，例如 文件、項目、參數、設置、添加、返回）。
+  - **明確**：其餘的詞。
+- **比對方式**：
+  - 先把回答（程式碼區塊與行內程式碼除外）逐字換成台灣的繁體字形（`traditional.tsv`，由 OpenCC 的 `STCharacters.txt` 與 `TWVariants.txt` 產生），所以「数据」與「數據」都認；
+  - 再從左到右、每個位置取最長的詞。所以「數字段落」中的「數字」是阻擋詞，「字段」不會被誤認；「強調用法」中的「強調」同理；「用戶體驗」整個算一個明確用語，不算有爭議的「用戶」。
+  - 沒有斷詞，跨詞邊界的誤判仍可能發生。
+- **兩類分開計**：有爭議的詞在台灣的某些用法是正確的，所以兩類分開計，不加成一個總數。測試檢查題庫的繁體中文題與 system message 沒有明確用語；有爭議的詞在其中出現（題目用了項目與參數，system message 用了文件與支持）。
+
+表的產生不連網、不用任何轉換或斷詞的套件；`scripts/build-zh-tables.py` 讀下載的 OpenCC 字典資料夾，再執行一次應得到相同的檔案。
 
 #### 階段耗時
 
@@ -1184,12 +1210,13 @@ embedding、Qdrant 或重排序伺服器在某一題失敗時（HTTP 錯誤、�
 
 ```bash
 uv run rag eval-generation-report <run_id>
+uv run rag eval-generation-report <run_id> --wording
 uv run rag eval-answers <run_id> --language zh-TW --check no_simplified=false
 uv run rag eval-answers <run_id> --hit yes --check cites_direct_gold=false --corpus react
 uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 ```
 
-`eval-generation-report` 先印出策略、k、範圍與模板雜湊，再印出三張表：確定性檢查（每份語料的每種語言、語料內合計、每種語言跨語料，以及全部；每格是通過數／適用題數）；交給模型的 k 個段落是否含有 `direct` 答案（`hit`）與回答的情況：命中時放棄回答的題數與引用了答案段落的題數，沒命中時放棄回答的題數與沒有放棄、照常回答的題數，接著是以全部段落計算的（嚴格）命中數，最後一欄 `loose hit` 是寬鬆命中的題數（2026-12-05 起，見下面 `eval-judge-report` 的說明）；以及階段耗時表。有任何重排序的段落來自快取時，表下另印一行說明，因為那時的重排序耗時不是伺服器的延遲。
+`eval-generation-report` 先印出策略、k、範圍與模板雜湊，再印出三張表：確定性檢查（每份語料的每種語言、語料內合計、每種語言跨語料，以及全部；每格是通過數／適用題數）；交給模型的 k 個段落是否含有 `direct` 答案（`hit`）與回答的情況：命中時放棄回答的題數與引用了答案段落的題數，沒命中時放棄回答的題數與沒有放棄、照常回答的題數，接著是以全部段落計算的（嚴格）命中數，最後一欄 `loose hit` 是寬鬆命中的題數（2026-12-05 起，見下面 `eval-judge-report` 的說明）；以及階段耗時表。有任何重排序的段落來自快取時，表下另印一行說明，因為那時的重排序耗時不是伺服器的延遲。`--wording` 另外逐題列出繁體中文題的回答被舊表、寬字表抓到的字，以及明確與有爭議的用語（寫成「回答中的寫法→台灣用語」），並印出每一類抓到的題數。
 
 `eval-answers` 列出某一格的題目，條件可以組合：`--corpus`、`--language`、`--hit yes|no`（以 `--gold`，預設 `direct`）、可重複的 `--check 名稱=true|false`。每題印出 ID、`trace_id`、命中情況、`finish_reason`、token 數、各項檢查、k 個段落（標出被引用的）、各階段耗時與完整的回答；`--trace` 另外從 `trace.jsonl` 印出這一題的 span 樹與每個 span 的耗時。
 
@@ -2712,6 +2739,29 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
 - 題庫沒有標的段落仍然不算，所以「未命中但正確」不會因此歸零。
 - judge 的誤差見 [2026-12-02 的評選](#2026-12-02-在-vm-上評選-judge-與歸因)。
 
+#### 繁體中文用字檢查（2026-12-05 重算）
+
+以 `eval-generation-report <run> --wording` 對兩次生成執行的 30 題繁體中文題重算（定義見[確定性檢查](#確定性檢查)），每格是抓到的題數：
+
+| 執行 | 舊表（228 字） | 寬字表 | 明確用語 | 有爭議用語 |
+| --- | --- | --- | --- | --- |
+| `20261202T162432361Z-acede8`（12-02 基準） | 9 | 12 | 12 | 21 |
+| `20261205T062834714Z-b52f0f`（G1） | 8 | 10 | 12 | 21 |
+
+- **舊表的數字不變**：`eval-generation-report` 原有的表除了檢查定義那一行，逐格與加入之前相同（以兩筆紀錄比對加入前後的輸出）。
+- **寬字表多抓到的**：G1 是 `lodash-009-zh`（径）與 `react-002-zh`（挂），也就是已知漏掉的兩字；另外在舊表已抓到的題中多抓到创、义、迟、边、适、则、较等字。
+- **與一位讀者逐題閱讀 G1 的對照**：
+  - **簡體字**：讀者列的 10 題與寬字表抓到的 10 題相同。
+  - **用語**：讀者列的用語，工具都有抓到（分在明確或有爭議）。但其中 返回、獲取、實現、示例、自定義、依賴項、返回值、用戶體驗 是我讀過這份閱讀之後才加進用語表的詞；只靠 OpenCC 的表時，`lodash-030-zh`（返回）與 `react-hook-form-017-zh`（實現、示例）兩題抓不到。所以這一項的一致不是獨立的驗證。
+  - **工具多抓到、讀者認為沒問題的**：都是有爭議的詞，在上下文中是台灣的正常用法：`react-hook-form-015-zh` 的連接、`react-hook-form-022-zh` 的參數（題目本身就用參數），以及 `lodash-021-zh` 與 `react-034-zh` 的項目（題目本身就用項目）。
+- **有爭議一類的雜訊大**：題庫中由人寫的繁體中文題就有 4 題用了有爭議的詞（項目 3 題、參數 1 題），所以「有爭議用語 21 題」不能當成用語有問題的題數，只是要人讀的清單。
+
+**限制**：
+
+- 只比了兩次執行與一位讀者。
+- 有爭議的清單與手動放回的字是我判斷的，沒有以台灣的標準字表或語料核對。
+- 工具看不到用錯的詞（例如把「引數」用在不對的地方）、不通的句子，也看不到與資料來源不符的說法。
+
 #### 2026-12-02 在 VM 上執行 agent
 
 在 commit `36e05f4` 以 `rag-stack-cuda.sh` 啟動 Qdrant、embedding、重排序與 LLM（`Qwen/Qwen2.5-7B-Instruct`，bf16），LLM 以下面的旗標啟動。`agent serve` 以預設的檢索（`rag-paragraph`、`hybrid+rerank`）作為工作執行，再以 `scripts/agent-tasks.sh` 跑十個任務，每個任務一次 `agent run`：
@@ -3133,7 +3183,7 @@ uv run pytest
 
 RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以三種格式的範例檢查保留與丟棄的內容、標題位置，以及每個 chunk 都等於文件 canonical text 在 `[start:end]` 的內容；`tests/test_rag_chunk.py` 檢查固定長度切塊的範圍與重疊，段落與標題切塊的區塊、裝箱、過長區塊的切法（表格不重複表頭）、節的邊界，以及三種格式的範例文件在多種上限下都首尾相接、互不重疊、涵蓋整份文件；`tests/test_rag_pipeline.py` 在暫存目錄建立兩個本機 git repo 當語料來源，以 `httpx.MockTransport` 模擬 LLM、embedding server 與記憶體中的 Qdrant，跑過 `rag fetch`、`rag index`、`rag ask` 與 `rag verify-search`，檢查 payload 的位置、run record 的欄位、trace 的 span 樹、語料過濾，以及 `verify-search` 能抓到 Qdrant 與讀回的向量不一致；同一組假 server 也以 `--chunker paragraph` 與 `heading` 建立各自的 collection（基線的 collection 不變），以 `chunk-stats` 檢查首尾相接並抓到被移動的 chunk，再跑過 `rag questions`、`eval-retrieval`、`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired`，檢查每題只 embedding 一次、排名只來自題目的語料、兩次執行的排名與指標相同、深度 20 與 40 的依名次指標相同、題庫或 point 數不符時拒絕執行、題庫不同的兩次執行不能比較。`tests/test_rag_score.py` 以手算的小例子檢查嚴格與寬鬆命中（包含答案跨過兩個相鄰 chunk）、recall、MRR 與它的名次上限、Wilson 區間、上下文成本、字元預算內的命中與受深度限制的題數、符號檢定的 p 值，以及兩次執行的逐題比較與逐個排名的一致性（前 k 名的順序與內容、嚴格名次、分數差）；`tests/test_rag_questions.py` 檢查引文定位（找不到或不唯一時失敗）與 `check` 的每一類錯誤訊息。`tests/test_rag_bm25.py` 以三份文件的小語料檢查 tokenizer（camelCase、snake_case、中文兩字一組）與手算的 BM25 分數、同分時的順序與各範圍各自的統計量；`tests/test_rag_strategies.py` 檢查 reciprocal rank fusion 與重排序後的順序；`tests/test_rag_pipeline.py` 另以假的重排序伺服器跑過 `bm25`、`hybrid` 與 `hybrid+rerank`，檢查 BM25 的排名與直接計算的相同、`hybrid` 等於兩個排名的融合、重排序只重排前 N 名且每題只送一次請求、第二次執行全部從快取讀出、兩種策略的 `runs diff` 只有策略設定不同，以及執行中途題庫被改寫時 run record 仍記錄評分用的那份題庫。
 
-`tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
+`tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、寬字表包含舊表與已知漏掉的字而不含台灣也寫的字、大陸用語兩種寫法都認且阻擋詞擋住跨詞的子字串、題庫的繁體中文題與 system message 沒有寬字表的字也沒有明確用語、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
 
 `tests/test_rag_judge.py` 檢查 judge 回覆的嚴格解析（只有剛好兩行的格式通過）、由各事實的判斷推得回答結果（含只有放棄句子、生成失敗與 `malformed`）、Cohen's kappa、標註集的每一類錯誤、以標註評分時略過程式判斷的放棄回答並拒絕回答不同的 judge 執行，並以假的 judge server 跑過 `eval-judge`：每個事實問一次、不問只有放棄句子的回答、繁體中文題用原題的英文事實、`malformed` 的原始回覆照樣記錄、以及 `--against` 比較同一次執行時判斷全部相同。
 
