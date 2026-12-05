@@ -2295,7 +2295,7 @@ export GCP_ACCOUNT=<account-email>
 | --- | --- |
 | 執行個體名稱 | `llm-evals-g2` |
 | 機型 | `g2-standard-8`（8 vCPU、32 GB 記憶體、1 顆 L4），隨需（非 Spot） |
-| Zone | 依序嘗試 `us-central1-a`、`-b`、`-c`（Iowa），`us-east1-b`、`-c`、`-d`（South Carolina），`us-west1-a`、`-b`、`-c`（Oregon），`us-east4-a`、`-c`（Virginia），`us-west4-a`、`-c`（Las Vegas），`northamerica-northeast1-b`、`-c`（Montréal），`northamerica-northeast2-a`、`-b`（Toronto），只有在缺貨時才換下一個 |
+| Zone | 依 G2 隨需價由低到高嘗試，只有在缺貨時才換下一個：`us-east4-a`、`-c`（Virginia，每小時 US$0.850829188），`us-central1-a`、`-b`、`-c`（Iowa）、`us-east1-b`、`-c`、`-d`（South Carolina）、`us-west1-a`、`-b`、`-c`（Oregon）（這三區都是 US$0.853624312），`northamerica-northeast1-b`、`-c`（Montréal）、`northamerica-northeast2-a`、`-b`（Toronto）（US$0.939925708），`us-west4-a`、`-c`（Las Vegas，US$0.96143698）。價格來自 `src/onprem_llm_evals/gcp_usage.py` 的價格表；同價的區域維持原本的順序。`create.sh` 與 `start.sh` 都用這個順序 |
 | 開機磁碟 | 100 GB `pd-balanced` |
 | 映像檔 | Deep Learning VM `common-cu129-ubuntu-2204-nvidia-580-v20261125`（專案 `deeplearning-platform-release`），固定映像檔名稱而不是 family |
 | 執行時間上限 | `--max-run-duration=6h`，到時自動停機（`STOP`，不刪除） |
@@ -2312,7 +2312,9 @@ scripts/gcp/ssh.sh -- nvidia-smi
 scripts/gcp/ssh.sh --tunnel   # 本機 127.0.0.1:8000 轉到 VM 的 127.0.0.1:8000
 scripts/gcp/pull.sh       # 把 VM 的 runs/ 與 server manifest 拷回本機
 scripts/gcp/stop.sh       # 停機
-scripts/gcp/start.sh      # 再次啟動，並設定 120 分鐘後自動關機
+scripts/gcp/start.sh      # 再次啟動，所在 zone 缺貨時搬到其他 zone；並設定 120 分鐘後自動關機
+scripts/gcp/start.sh --here               # 只在目前的 zone 啟動，不搬
+scripts/gcp/start.sh --max-minutes 60     # 最多試 60 分鐘；0 是每個 zone 只試一次
 scripts/gcp/keepalive.sh 120  # 把自動關機改到 120 分鐘後；off 取消
 scripts/gcp/job.sh start <名稱> [--keepalive 分鐘] -- <指令>  # 在 VM 上以 nohup 執行長時間的指令
 scripts/gcp/job.sh wait <名稱>   # 從本機等它結束，結束碼與該指令相同
@@ -2322,6 +2324,31 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
 `push.sh` 以 git bundle 經 SSH 傳送 HEAD，VM 不需要 GitHub 憑證，VM 上的 run record 記錄的 commit 與本機相同。未 commit 的修改不會送出。VM 上被忽略的目錄（`.engines`、`runs`、`.server`）保留。
 
 `pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`，embedding 與重排序伺服器的 manifest 存成 `.server/gcp-embedding-manifest.json` 與 `.server/gcp-reranker-manifest.json`。每份 run record 已含它用到的伺服器的 manifest；`eval-misses`、`eval-answers` 等離線指令讀段落文字時讀本機的 `.rag/`，`pull.sh` 不寫入 `.rag/`。
+
+`start.sh` 的開機規則（2026-12-05 起）：
+
+1. **先在 VM 所在的 zone 啟動。**
+2. **那個 zone 缺貨時，搬到其他 zone**：
+   - 對開機磁碟拍一次快照（`--storage-location=us`），依上表的順序在其他 zone 以快照建立同名的 VM；
+   - 機型、執行時間上限等旗標與 `create.sh` 相同，開機磁碟是 `--create-disk=...,source-snapshot=...`，大小與舊磁碟相同；
+   - 權重、索引與安裝的引擎都在磁碟上，搬過去之後不用重裝。
+3. **新的 VM 確認是 `RUNNING` 之後，才依序刪除舊的**：舊 VM（`--keep-disks=boot`）、舊的開機磁碟、這次的快照，每一步都讀回確認已不存在。
+   - 刪除只在新 VM 執行之後才做，所以不會發生舊的已刪、新的沒建成。
+   - 任一步刪除失敗時，`start.sh` 列出殘留的資源，結束碼為 1；新的 VM 照常執行，自動關機也已設定。再跑一次 `start.sh` 會接著刪。
+4. **所有 zone 都缺貨時**：等十分鐘（環境變數 `GCP_STOCKOUT_WAIT_SECONDS`，預設 600），先試原本的 zone，仍缺貨就回到第 2 步，直到開機成功或超過 `--max-minutes`（預設不設上限）。
+   - 同一次執行的各輪共用同一個快照。
+   - 快照名稱帶著 VM 最後一次開機的時間（`llm-evals-g2-move-<UTC>`），所以被中斷後重跑時，若 VM 之後沒有開過機，會沿用已有的快照，不重拍。
+   - 因時間上限結束時快照保留，供下一次使用。
+
+其他行為：
+
+- **非缺貨的錯誤**：缺貨以 GCP 的錯誤訊息判斷（`ZONE_RESOURCE_POOL_EXHAUSTED`、`does not have enough resources`、`stockout`，與 `create.sh` 相同）。配額、組織政策、權限等其他錯誤立刻停止並印出訊息，不會當成缺貨繼續試；這時什麼都不刪，已拍的快照保留。
+- **`--here`**：只在目前的 zone 啟動，不拍快照也不搬，缺貨時同樣等十分鐘再試。
+- **中斷後重跑**：同名的 VM 可能同時存在於兩個 zone（新的 `RUNNING`、舊的 `TERMINATED`）。`start.sh` 以 `RUNNING` 的為準，刪除另一台、它的磁碟與快照；兩台都不是 `RUNNING` 時報錯，不猜，要人處理。
+- **其他腳本遇到兩台同名的 VM 時**（`stop.sh`、`ssh.sh`、`job.sh`、`keepalive.sh`、`push.sh`、`pull.sh`、`create.sh`）：用不是 `TERMINATED` 的那一台；不是剛好一台時報錯，請先跑 `start.sh` 收斂。`delete.sh` 刪除每一台。
+- **限制**：
+  - 搬移只認 VM 的第一顆磁碟（開機磁碟）。
+  - 新的 zone 中若已有同名、沒有掛載的磁碟（例如在主控台留下的），建立會失敗並停止。
 
 `keepalive.sh 分鐘` 在 VM 上執行 `sudo shutdown -h +分鐘`，取代之前排定的關機，印出 systemd 排定的時間（UTC）。這是防止忘記停機的保險，不依賴本機或任何人還在：時間到時 VM 從系統內關機，執行個體變成 `TERMINATED`，下一次 `start.sh` 或 `stop.sh` 會補記這次停機。`create.sh` 建立成功後與 `start.sh` 啟動後一律設定 120 分鐘，設定失敗時結束碼為 1（VM 仍在執行）。關機前 5 分鐘起 systemd 拒絕新的 SSH 登入。
 
@@ -3139,7 +3166,7 @@ uv run sweep --model Qwen/Qwen2.5-7B-Instruct --server-manifest .server/gcp-mani
 #### 計費與關機
 
 - VM 在 `RUNNING` 時，機器（含 GPU）與磁碟都計費。2026-11-29 us-central1 隨需價格：`g2-standard-8` 每小時 US$0.853624312，`pd-balanced` 每 GiB 每小時 US$0.000136986（100 GB 約每小時 US$0.0137）。2026-12-02 從 [accelerator-optimized 價格頁](https://cloud.google.com/products/compute/pricing/accelerator-optimized) 讀到的 `g2-standard-8` 每小時價格：us-east1 與 us-west1 與 us-central1 相同（US$0.853624312），us-east4 是 US$0.850829188。這三個區域的 `pd-balanced` 價格沒有查，`gcp_usage` 暫用 us-central1 的價格，並在磁碟那一列註明是假設值。
-- 停機的 VM 與開機磁碟綁在建立時的 zone。那個 zone 缺貨時 `start.sh` 會失敗，只能刪除後以 `create.sh` 在其他 zone 重建，VM 上安裝的引擎與下載的權重都要重新安裝（`setup-rag-cuda.sh`）。
+- 停機的 VM 與開機磁碟綁在建立時的 zone。那個 zone 缺貨時，`start.sh` 以磁碟快照把 VM 搬到其他 zone，舊的 VM、磁碟與快照在新 VM 執行後刪除（見[腳本](#腳本)）。搬移期間短暫同時有兩顆磁碟與一個快照。
 - 停機（`TERMINATED`）後機器不計費，**開機磁碟照常計費**，直到刪除。外部 IP 只在執行時配置。
 - 不用時立即停機，並確認狀態是 `TERMINATED`：
 
@@ -3154,7 +3181,7 @@ gcloud compute instances list --project="$GCP_PROJECT" --account="$GCP_ACCOUNT"
 scripts/gcp/delete.sh
 ```
 
-`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。停機時間讀的是 GCP 的 `lastStopTimestamp`。因執行時間上限自動停機時沒有人執行 `stop.sh`，所以 `start.sh` 與 `delete.sh` 在動作前，若 VM 是 `TERMINATED`，會先補記這次停機；再跑一次 `stop.sh` 也會補記。已記過的停機不會重複寫入，停機期間不會算成執行時數。磁碟以每顆開機磁碟從建立到刪除的時數加總計費。每顆磁碟屬於一個 zone：那個 zone 在上次刪除之後的第一筆紀錄是建立，同一個 zone 的 `delete` 是刪除；尚未刪除的磁碟算到現在，每顆各印一行 `note`。所以以快照把 VM 搬到另一個 zone 時（2026-12-04 從 us-central1-c 搬到 northamerica-northeast2-a），舊 zone 的磁碟照算，直到記下它的刪除。不經 `delete.sh` 刪除的磁碟（例如在主控台刪除），要手動在 `.gcp/usage.tsv` 補一行 `<UTC 時間>	delete	<instance>	<zone>`，與 `delete.sh` 寫的格式相同。快照的費用不計入。紀錄的 zone 決定區域，機器與磁碟各依區域的價格計費，每個區域一列；價格表在 `src/onprem_llm_evals/gcp_usage.py`，紀錄中出現不在表中的區域時報錯。累計時數與估算費用：
+`create.sh`、`start.sh`、`stop.sh` 與 `delete.sh` 把 GCP 記錄的啟動與停機時間（UTC）寫進 `.gcp/usage.tsv`（不納入版控）。停機時間讀的是 GCP 的 `lastStopTimestamp`。因執行時間上限自動停機時沒有人執行 `stop.sh`，所以 `start.sh` 與 `delete.sh` 在動作前，若 VM 是 `TERMINATED`，會先補記這次停機；再跑一次 `stop.sh` 也會補記。已記過的停機不會重複寫入，停機期間不會算成執行時數。停機只在紀錄中 VM 最後一筆是同一個 zone 的啟動時才記：因缺貨而失敗的啟動會改動 GCP 的 `lastStopTimestamp`，2026-12-05 之前每次失敗都多記一行沒有對應啟動的停機（時數不受影響），之後不再寫。磁碟以每顆開機磁碟從建立到刪除的時數加總計費。每顆磁碟屬於一個 zone：那個 zone 在上次刪除之後的第一筆紀錄是建立，同一個 zone 的 `delete` 是刪除；尚未刪除的磁碟算到現在，每顆各印一行 `note`。所以以快照把 VM 搬到另一個 zone 時（2026-12-04 從 us-central1-c 搬到 northamerica-northeast2-a），舊 zone 的磁碟照算，直到記下它的刪除。`start.sh` 搬移 VM 時，新 zone 的啟動就是新磁碟的建立，舊磁碟確認刪除之後在舊的 zone 記一行 `delete`；舊 zone 的 `delete` 不會結束新 zone 的執行時數（`delete` 只結束同一個 zone 的執行）。不經腳本刪除的磁碟（例如在主控台刪除），要手動在 `.gcp/usage.tsv` 補一行 `<UTC 時間>	delete	<instance>	<zone>`，與 `delete.sh` 寫的格式相同。快照的費用不計入，包括 `start.sh` 搬移時短暫存在的快照。紀錄的 zone 決定區域，機器與磁碟各依區域的價格計費，每個區域一列；價格表在 `src/onprem_llm_evals/gcp_usage.py`，紀錄中出現不在表中的區域時報錯。累計時數與估算費用：
 
 ```bash
 uv run python -m onprem_llm_evals.gcp_usage
@@ -3194,3 +3221,5 @@ Agent 的測試不需要 server、網路或 Linux：`tests/test_mcp_server.py` �
 任務集的測試也不需要模型：`tests/test_agent_taskset.py` 檢查任務檔的讀取（fixture 經 `base` 的繼承、facts 必須出現在輸出中、每一種拒絕的訊息都寫出檔名、題目與欄位、`--only` 的選取），以及 fixture 的指令執行只從 fixture 回答，把真的 `subprocess.run` 換成會失敗的版本也不受影響，fixture 沒有答案時拋出錯誤並記錄；`tests/test_agent_taskcheck.py` 以手寫的 run record 檢查每一種條件成立與不成立的情形、回答不影響成功、`search_docs` 失敗時不算引用了來源、模型呼叫失敗與 fixture 沒有答案記為 `error`，以及回答一欄的規則（含已知看不到的寫法）。`tests/test_agent_taskrun.py` 以 `tests/taskset_fakes.py` 的照腳本回應的模型（讀指令與工具結果決定下一步，依 seed 的奇偶犯固定的錯）跑整個 `tasks/agent.toml` 兩輪：40 次執行各有自己的紀錄與 trace、每個請求帶這一輪的 seed、工單檔每次從 `initial_tickets` 開始、成功與失敗依工單檔與工具結果、成功率表與 `spread` 的數字、`report` 重印同一張表、`failures` 列出的 trace 存在；另檢查 fixture 沒有答案時記為 `error`、結束碼 1 且沒有碰到實際的主機，旗標錯誤或需要 `search_docs` 的題目遇到無法使用的檢索服務時以結束碼 2 停止且不建立紀錄，以及 `--only` 與 `--no-parallel-tool-calls`。`tests/test_agent_taskfail.py` 以 2026-12-04 G2 紀錄中的執行片段檢查每一條分類規則、規則的順序（tool call 文字優先；`retry` 之後以一般回答結束的執行取自 2026-12-05 的紀錄，排在其他類別之後）、`error` 的兩類與分不出來的執行歸到 `unclassified`、排行與 seed 的計數、報告的代表案例與回答不符的一段、從 run record 讀回答，以及指令讀多筆紀錄與拒絕重複或不是任務集的紀錄；`tests/test_agent_taskrun.py` 另以假模型跑出的任務集執行 `classify`。`tests/test_agent_feedback.py` 檢查回填文字的版本：預設是 `states-outcome-and-asks`、`current` 逐字等於加入版本之前的文字且 `--feedback current` 送出的就是它、兩個新版本只改拒絕且不改 `own_turn_required`、理由與規則仍在文字中、未知的版本與沒有政策時的任何版本被拒絕、`agent run` 與任務集送給模型的文字與紀錄的版本與全文（預設時也寫版本）、沒有版本的舊紀錄（含 #10 時少 `own_turn_required` 樣板的）讀成 `current` 且樣板與 `current` 相符、成功率表與 `agent compare` 對舊紀錄印 `feedback current`，以及以假模型跑探測任務檔，每個被擋下的呼叫都收到所選版本的文字。`tests/test_agent_tool_call_text.py` 檢查 `--on-tool-call-text`：loop 與回答一欄用同一個判斷、重送的訊息只含反斜線加 n 而不含換行、預設時這種回覆是最終回答且不再送任何請求、沒有這種回覆時兩種設定送出的請求相同、`retry` 後模型送出合法的呼叫並完成（第二個請求以原樣的回覆與重送訊息結尾）、`retry` 後直接回答、`retry` 後一直是同樣的文字直到步數上限（最後一步不加訊息、停止原因是 `step_limit`）、每一步的旗標、次數、trace 的 span、紀錄的模式、未知的模式被拒絕、沒有新欄位的舊紀錄與舊任務集執行的解讀，以及以假模型跑任務集時兩種設定的成功率表、每次執行的那一行、`classify` 的類別與另列的一段，與 `agent compare` 的標籤、步驟與總計。
 
 `tests/test_sweep_timing.py` 在同一個行程的另一個執行緒啟動一個 HTTP server，它在收到請求後 100 ms 送出第一個 token，之後每 20 ms 送一個。測試以併發數 1 與 8 各跑兩次 `sweep`，檢查併發數 8 時量到的 TTFT p50 在 100 到 115 ms 之間、decode 速率在每秒 50 個 token 的 5% 以內、量測期間沒有新開連線，並檢查上述兩項 `runs diff` 的輸出。
+
+GCP 腳本的測試不呼叫 gcloud：`tests/test_gcp_start.py` 以 `tests/fake_gcloud.py` 代替 gcloud，它把 VM、磁碟與快照記在一個檔案中，並依情境讓某些 zone 缺貨、回報其他錯誤或刪除失敗（失敗的啟動會像 GCP 一樣改動 `lastStopTimestamp`）。測試涵蓋以下情境：目前的 zone 直接成功；缺貨時搬到下一個 zone，只拍一次快照，依序刪除舊 VM、舊磁碟與快照，`.gcp/usage.tsv` 的紀錄與 `gcp_usage` 的時數正確；整輪缺貨後等待，下一輪先試原本的 zone，沿用同一個快照；`--max-minutes` 結束時保留快照，重跑時沿用；非缺貨的錯誤立刻停止，什麼都不刪；中斷後兩台同名 VM 並存時收斂；刪除失敗時保留新 VM 並列出殘留，重跑後刪完；其他腳本選用執行中的那一台；`--here` 只試目前的 zone；zone 的順序與 `gcp_usage` 的價格表一致。`tests/test_gcp_usage.py` 另外檢查另一個 zone 的 `delete` 不會結束執行時數。

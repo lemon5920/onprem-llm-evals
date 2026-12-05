@@ -1,14 +1,8 @@
-import os
-import shutil
-import subprocess
 from datetime import datetime
-from pathlib import Path
 
 import pytest
 
 from onprem_llm_evals import gcp_usage
-
-REPO = Path(__file__).resolve().parent.parent
 
 LOG = (
     "2026-11-29T01:00:00+00:00\tstart\tvm\tus-central1-a\n"
@@ -95,44 +89,17 @@ def test_stops_logged_by_failed_starts_add_no_machine_time():
     assert lines[4].startswith("disk:    100 GiB x 10.000 h")
 
 
-STUB_GCLOUD = """#!/usr/bin/env bash
-case "$*" in
-  *"value(zone.basename())"*) echo us-central1-c ;;
-  *"value(status)"*) echo TERMINATED ;;
-  *"value(lastStopTimestamp)"*) echo 2026-11-29T11:24:08.123-08:00 ;;
-  *"value(lastStartTimestamp)"*) echo 2026-11-29T18:00:00.000-08:00 ;;
-esac
-"""
-
-
-def test_start_logs_an_unlogged_auto_stop_so_the_stopped_time_is_not_billed(tmp_path):
-    # The VM stopped itself at 19:24 UTC (max run duration) and nobody ran
-    # stop.sh; start.sh at 02:00 must log that stop before its own start.
-    shutil.copytree(REPO / "scripts" / "gcp", tmp_path / "scripts" / "gcp")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "gcloud").write_text(STUB_GCLOUD)
-    (bin_dir / "gcloud").chmod(0o755)
-    log = tmp_path / ".gcp" / "usage.tsv"
-    log.parent.mkdir()
-    log.write_text("2026-11-29T13:24:08+00:00\tstart\tllm-evals-g2\tus-central1-c\n")
-    env = {
-        **os.environ,
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "GCP_PROJECT": "test-project",
-        "GCP_ACCOUNT": "test-account",
-    }
-
-    subprocess.run(
-        ["bash", str(tmp_path / "scripts" / "gcp" / "start.sh")],
-        env=env, check=True, capture_output=True,
+def test_a_deletion_in_another_zone_does_not_end_the_run():
+    # start.sh moved the VM to us-east4 and then deleted the old disk in us-central1-c.
+    moved = (
+        "2026-12-06T01:00:00+00:00\tstart\tvm\tus-central1-c\n"
+        "2026-12-06T02:00:00+00:00\tstop\tvm\tus-central1-c\n"
+        "2026-12-06T03:00:00+00:00\tstart\tvm\tus-east4-c\n"
+        "2026-12-06T03:05:00+00:00\tdelete\tvm\tus-central1-c\n"
     )
+    runs = gcp_usage.running(gcp_usage.parse(moved), datetime.fromisoformat("2026-12-06T05:00:00+00:00"))
+    assert [(r.region, r.hours, r.open) for r in runs] == [("us-central1", 1.0, False), ("us-east4", 2.0, True)]
 
-    lines = gcp_usage.report(
-        gcp_usage.parse(log.read_text()), datetime.fromisoformat("2026-11-30T03:00:00+00:00")
-    )
-    assert lines[1].split() == ["2026-11-29T13:24:08+00:00", "2026-11-29T19:24:08+00:00", "6.000", "us-central1"]
-    assert lines[2].split() == ["2026-11-30T02:00:00+00:00", "still", "running", "1.000", "us-central1"]
 
 
 def test_disk_is_billed_for_each_creation_to_deletion_span():

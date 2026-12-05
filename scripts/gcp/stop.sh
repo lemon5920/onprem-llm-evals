@@ -16,6 +16,6 @@ fi
 gc compute instances stop "$INSTANCE" --zone="$zone"
 stopped_at="$(instance_field "$zone" lastStopTimestamp)"
 if [[ -n "$stopped_at" ]]; then
-  log_event stop "$zone" "$stopped_at"
+  log_stop "$zone" "$stopped_at"
 fi
 gc compute instances list --filter="name=($INSTANCE)"

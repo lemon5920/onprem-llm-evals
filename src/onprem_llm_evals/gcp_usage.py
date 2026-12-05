@@ -91,13 +91,15 @@ def parse(text: str) -> list[Event]:
 
 def running(events: list[Event], now: datetime) -> list[Interval]:
     """Start-to-stop intervals. A second start without a stop in between is
-    ignored, since the VM was already running."""
+    ignored, since the VM was already running. A deletion ends a run only in
+    the run's zone: start.sh deletes the old zone's disk after the VM started
+    in the new one."""
     intervals = []
     started: Event | None = None
     for event in events:
         if event.kind == "start" and started is None:
             started = event
-        elif event.kind in ("stop", "delete") and started is not None:
+        elif started is not None and (event.kind == "stop" or event.kind == "delete" and event.zone == started.zone):
             intervals.append(Interval(started.at, event.at, open=False, region=region(started.zone)))
             started = None
     if started is not None:
