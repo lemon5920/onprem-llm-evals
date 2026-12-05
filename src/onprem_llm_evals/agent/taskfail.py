@@ -4,7 +4,7 @@
 or `recheck`) and puts each `fail` or `error` run in the first class in
 `RULES` whose test holds. A test reads only fields the record already has for
 the run: its outcome, error, stop reason, category, failed conditions, tickets
-created, and answer flag. A run no rule takes is `unclassified` and listed on
+created, answer flag, and how many replies held tool-call text. A run no rule takes is `unclassified` and listed on
 its own, never dropped.
 
 Separately, and not part of the success rate: every run, passed or not, whose
@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from onprem_llm_evals.agent import taskcheck, taskrun
+from onprem_llm_evals.agent import loop, taskcheck, taskrun
 from onprem_llm_evals.run_record import read_run
 
 UNCLASSIFIED = "unclassified"
@@ -37,6 +37,7 @@ class Run:
     """One run of a task-set record, as the classes read it."""
     source: str  # the task-set record's run_id
     entry: dict[str, Any]
+    on_tool_call_text: str = loop.DEFAULT_ON_TOOL_CALL_TEXT  # the source record's mode
 
     @property
     def failed(self) -> set[str]:
@@ -50,6 +51,10 @@ class Run:
     @property
     def flag(self) -> str:
         return self.entry["answer_consistency"]["flag"]
+
+    @property
+    def text_replies(self) -> int:
+        return taskrun.text_replies(self.entry)
 
     @property
     def refused(self) -> bool:
@@ -79,8 +84,10 @@ RULES = (
          lambda run: run.entry["outcome"] == taskcheck.ERROR and (run.entry["error"] or "").startswith(taskrun.FIXTURE_GAP)),
     Rule("model_error", "error: a model call failed",
          lambda run: run.entry["outcome"] == taskcheck.ERROR and run.entry["stop_reason"] == "model_error"),
-    Rule("tool_call_text", "the final answer is tool-call text the server did not parse, so the run ended there",
-         lambda run: run.flag == "tool_call_text"),
+    Rule("tool_call_text", "a reply held tool-call text the server did not parse: the run took it as the answer "
+         "(on tool-call text: answer), or retried and then hit the step limit (retry)",
+         lambda run: run.flag == "tool_call_text" or (run.text_replies > 0 and run.entry["stop_reason"] == "step_limit"),
+         lambda run: "taken as the answer" if run.flag == "tool_call_text" else "step limit after a retry"),
     Rule("impossible_task", "a task the tools cannot do: the run hit the step limit or opened a ticket instead of saying so",
          lambda run: run.entry["category"] == "impossible" and run.failed <= {"stop", "tickets"},
          lambda run: "step_limit" if run.entry["stop_reason"] == "step_limit"
@@ -111,7 +118,12 @@ def load(runs_dir: Path, run_ids: Sequence[str]) -> list[Run]:
     """Every run of the named task-set records, in order; raises ValueError for a record that is not one."""
     if len(set(run_ids)) != len(run_ids):
         raise ValueError("a task-set record is named twice; its runs would count twice")
-    return [Run(run_id, entry) for run_id in run_ids for entry in taskrun.read_set(runs_dir, run_id)["results"]["runs"]]
+    runs = []
+    for run_id in run_ids:
+        record = taskrun.read_set(runs_dir, run_id)
+        mode = loop.recorded_on_tool_call_text(record["workload"])
+        runs += [Run(run_id, entry, mode) for entry in record["results"]["runs"]]
+    return runs
 
 
 @dataclass
@@ -223,8 +235,29 @@ def report(runs: Sequence[Run], runs_dir: Path) -> str:
             if kind is not None:
                 lines.append(f"  {kind}:")
             lines += _case(run, runs_dir)
-    lines += ["", *consistency(runs, runs_dir)]
+    lines += ["", *text_replies(runs), "", *consistency(runs, runs_dir)]
     return "\n".join(lines)
+
+
+def text_replies(runs: Sequence[Run]) -> list[str]:
+    """The runs with a reply that held tool-call text, passed or not, by the mode of their record."""
+    lines = []
+    for mode in loop.ON_TOOL_CALL_TEXT:
+        hit = [run for run in runs if run.on_tool_call_text == mode and run.text_replies]
+        if not any(run.on_tool_call_text == mode for run in runs):
+            continue
+        passed = sum(run.entry["outcome"] == taskcheck.PASS for run in hit)
+        lines.append(f"runs with a reply that held tool-call text (on tool-call text: {mode}): {len(hit)}, "
+                     f"{sum(run.text_replies for run in hit)} such repl(ies); {passed} of the runs passed"
+                     + (f": {_tasks(_count(hit))}" if hit else ""))
+    return lines
+
+
+def _count(runs: Sequence[Run]) -> dict[str, int]:
+    counts: dict[str, int] = defaultdict(int)
+    for run in runs:
+        counts[run.entry["task"]] += 1
+    return dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
 
 
 def consistency(runs: Sequence[Run], runs_dir: Path) -> list[str]:

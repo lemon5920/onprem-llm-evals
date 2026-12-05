@@ -139,9 +139,9 @@ def test_the_table_counts_tool_call_text_answers_in_their_own_column(two_repeats
     edited = json.loads(json.dumps(record))
     edited["results"]["runs"][0]["answer_consistency"] = {"flag": "tool_call_text", "reason": "r", "created_ids": []}
     lines = taskrun.table(edited).splitlines()
-    assert lines[3].rstrip().endswith("answer≠store tool-call text")
+    assert lines[3].rstrip().endswith("answer≠store tool-call text text replies")
     overall = next(line for line in lines if line.strip().startswith("overall"))
-    assert overall.split()[-1] == "1" and taskrun.summary(record)["overall"].tool_call_text == 0
+    assert overall.split()[-2] == "1" and taskrun.summary(record)["overall"].tool_call_text == 0
 
 
 def test_report_reprints_the_table_and_failures_lists_each_failed_run_with_its_trace(two_repeats, capsys):

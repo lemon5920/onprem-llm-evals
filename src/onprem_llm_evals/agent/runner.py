@@ -49,6 +49,7 @@ async def run_once(
     llm: httpx.AsyncClient, mcp_url: str, mcp_transport: httpx.AsyncBaseTransport | None,
     environment: Environment, runs_dir: Path, policy_path: Path | None = None,
     parallel_tool_calls_off: bool = False, emit: Callable[[str], None] = print,
+    on_tool_call_text: str = loop.DEFAULT_ON_TOOL_CALL_TEXT,
 ) -> Done | None:
     """One agent run: connect to the MCP server, run the loop, write the run record and trace.
 
@@ -84,11 +85,13 @@ async def run_once(
                  f"(protocol {identity.protocol_version}); tools: {', '.join(t['name'] for t in definitions)}")
             if parallel_tool_calls_off:
                 emit('requests carry "parallel_tool_calls": false')
+            if on_tool_call_text != loop.DEFAULT_ON_TOOL_CALL_TEXT:
+                emit(f"on tool-call text: {on_tool_call_text}")
             if isinstance(tool_gate, gate.PolicyGate):
                 emit(f"policy {policy_path} (sha256 {tool_gate.policy.sha256[:12]}), approver {tool_gate.approver.name}, "
                      f"approval timeout {tool_gate.timeout_s:g} s")
             agent = loop.Agent(settings, llm, mcp, definitions, tracer, run_id,
-                               tool_format=tool_format, gate=tool_gate, emit=emit)
+                               tool_format=tool_format, gate=tool_gate, emit=emit, on_tool_call_text=on_tool_call_text)
             outcome = await agent.run(task, root)
             root.attributes["agent.stop_reason"] = outcome.stop_reason
 
@@ -128,12 +131,14 @@ async def run_once(
             "max_steps": settings.max_steps,
             "tool_timeout_s": settings.tool_timeout_s,
             "gate": agent.gate.describe(),
+            "on_tool_call_text": loop.describe_on_tool_call_text(agent.on_tool_call_text),
         },
         "results": {
             "stop_reason": outcome.stop_reason,
             "steps_taken": len(outcome.steps),
             "answer": outcome.answer,
             "tool_calls": outcome.tool_calls(),
+            "tool_call_text_replies": outcome.tool_call_text_replies(),
             "errors": errors,
             "gate_outcomes": outcomes,
             "tokens": tokens,

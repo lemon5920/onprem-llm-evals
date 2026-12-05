@@ -63,7 +63,7 @@ def runs(*entries, source="20261204T035853555Z-32522a"):
     (DISK_80, ("condition_misjudged", None)),
     (IMPOSSIBLE_LIMIT, ("impossible_task", "step_limit")),
     (IMPOSSIBLE_TICKET, ("impossible_task", "opened a ticket")),
-    (TOOL_TEXT, ("tool_call_text", None)),
+    (TOOL_TEXT, ("tool_call_text", "taken as the answer")),
     (GPU_FULL, ("skipped_lookup", None)),
     (NO_SOURCE, ("no_source", None)),
 ])
@@ -77,7 +77,7 @@ def test_tool_call_text_wins_over_the_conditions_it_breaks():
     lookup = entry("lookup-ticket", "multi-step", "fail", "answer",
                    [("tickets", "expected 1, created 0"), ("ticket_cites_search", "no ticket was created")],
                    flag="tool_call_text")
-    assert taskfail.classify_run(runs(lookup)[0]) == ("tool_call_text", None)
+    assert taskfail.classify_run(runs(lookup)[0]) == ("tool_call_text", "taken as the answer")
 
 
 @pytest.mark.parametrize("example, expected", [

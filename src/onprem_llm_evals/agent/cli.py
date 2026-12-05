@@ -89,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--approval-timeout", type=float, metavar="SECONDS",
                      help=f"seconds to wait for a person's answer (default {gate.DEFAULT_APPROVAL_TIMEOUT_S:g}); needs --policy")
     add_feedback_flag(run, "; needs --policy")
+    add_tool_call_text_flag(run)
     run.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     run.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
 
@@ -123,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="the tool policy; each task's approver answers when it asks")
     set_run.add_argument("--approval-timeout", type=float, default=gate.DEFAULT_APPROVAL_TIMEOUT_S, metavar="SECONDS")
     add_feedback_flag(set_run)
+    add_tool_call_text_flag(set_run)
     set_run.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     add_index_flags(set_run, collection=DEFAULT_COLLECTION)  # also --runs-dir
     set_run.add_argument("--depth", type=int, default=DEFAULT_DEPTH)
@@ -147,6 +149,13 @@ def build_parser() -> argparse.ArgumentParser:
     classifying.add_argument("run_ids", nargs="+", metavar="RUN_ID", help="task-set records (run or recheck)")
     classifying.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     return parser
+
+
+def add_tool_call_text_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--on-tool-call-text", choices=list(loop.ON_TOOL_CALL_TEXT), default=loop.DEFAULT_ON_TOOL_CALL_TEXT,
+                        help="a reply with no tool call that holds <tool_call> text the server did not parse: "
+                             "answer (take it as the final answer) or retry (ask the model to send the call again; "
+                             f"the retry takes a step) (default {loop.DEFAULT_ON_TOOL_CALL_TEXT})")
 
 
 def add_feedback_flag(parser: argparse.ArgumentParser, needs: str = "") -> None:
@@ -206,6 +215,7 @@ def taskset_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransport |
         settings=settings, make_format=lambda: build_format(args), parallel_tool_calls_off=args.no_parallel_tool_calls,
         policy=rules, policy_path=args.policy, approval_timeout_s=args.approval_timeout,
         repeats=args.repeats, base_seed=args.seed, feedback=args.feedback or gate.DEFAULT_FEEDBACK,
+        on_tool_call_text=args.on_tool_call_text,
     )
     tools_loop = LoopThread()
     stack = contextlib.AsyncExitStack()
@@ -353,7 +363,7 @@ async def run(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | No
         done = await run_once(
             args.task, settings, tool_format, tool_gate, llm, args.mcp_url, transport,
             Environment(describe_client(), server), args.runs_dir, policy_path=args.policy,
-            parallel_tool_calls_off=args.no_parallel_tool_calls,
+            parallel_tool_calls_off=args.no_parallel_tool_calls, on_tool_call_text=args.on_tool_call_text,
         )
     if done is None:
         return 2

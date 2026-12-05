@@ -190,7 +190,7 @@ def test_a_default_task_set_record_names_the_default_version(tmp_path):
     _, out, record, runs = probe_set(tmp_path, "--only", "denied-long-ticket", "--repeats", "1")
     texts = gate.FEEDBACK_VERSIONS["states-outcome-and-asks"]
     assert record["workload"]["feedback"] == {"version": "states-outcome-and-asks", "templates": texts}
-    assert "; feedback states-outcome-and-asks; record " in out
+    assert "; feedback states-outcome-and-asks; on tool-call text answer; record " in out
     assert taskrun.feedback_version(record["workload"]) == "states-outcome-and-asks"
     (run,) = runs.values()
     (call,) = run["results"]["steps"][0]["tool_calls"]
@@ -204,7 +204,7 @@ def test_a_task_set_record_without_a_version_is_read_and_shown_as_current(tmp_pa
     assert call["result"] == BEFORE["approval_rejected"]
     del record["workload"]["feedback"]  # as a record from before 2026-12-05
     assert taskrun.feedback_version(record["workload"]) == "current"
-    assert "; feedback current\n" in taskrun.table(record)
+    assert "; feedback current; on tool-call text answer\n" in taskrun.table(record)
 
 
 def test_the_flag_without_a_policy_is_refused_for_every_version(tmp_path, capsys):

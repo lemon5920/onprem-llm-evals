@@ -23,7 +23,9 @@ from typing import Any
 
 from onprem_llm_evals import jsonl
 from onprem_llm_evals.agent.gate import GATE_OUTCOMES, recorded_feedback
-from onprem_llm_evals.agent.loop import ERROR_KINDS
+from onprem_llm_evals.agent.loop import (
+    ERROR_KINDS, holds_tool_call_text, recorded_on_tool_call_text, recorded_tool_call_text_replies,
+)
 from onprem_llm_evals.run_record import RUN_FILE, read_run
 
 TASK_SHOWN = 100
@@ -95,13 +97,26 @@ def call_text(entry: dict[str, Any]) -> str:
     return f"{entry['name'] or '?'}{decided}:{entry['outcome']}"
 
 
+def _no_call(step: dict[str, Any]) -> str:
+    if step["request"].get("error") is not None:
+        return "model error"
+    return "tool-call text" if holds_tool_call_text(step.get("content")) else "answer"
+
+
+def _text_note(record: dict[str, Any]) -> str:
+    """The run's replies that held tool-call text and what the loop did with them; empty when there were none."""
+    replies = recorded_tool_call_text_replies(record["results"])
+    mode = recorded_on_tool_call_text(record["workload"])
+    return f"  tool-call text {replies} ({mode})" if replies else ""
+
+
 def describe_run(label: str, record: dict[str, Any], width: int = 8) -> list[str]:
     results = record["results"]
     errors = {kind: n for kind, n in results["errors"].items() if n}
     steps = []
     for step in results["steps"]:
         calls = [call_text(entry) for entry in step["tool_calls"]]
-        steps.append(" + ".join(calls) if calls else ("answer" if step["request"].get("error") is None else "model error"))
+        steps.append(" + ".join(calls) if calls else _no_call(step))
     seconds = record.get(SECONDS)
     waited = results.get("time_ms", {}).get("approval", 0.0) / 1000
     policy = gate_name(record)
@@ -111,7 +126,8 @@ def describe_run(label: str, record: dict[str, Any], width: int = 8) -> list[str
         f"tokens {results['tokens']['prompt']}/{results['tokens']['completion']}"
         + (f"  {seconds:.1f} s" if seconds is not None else "")
         + (f" (approval {waited:.1f} s)" if waited else "")
-        + (f"  policy {policy} feedback {feedback_name(record)}" if policy else ""),
+        + (f"  policy {policy} feedback {feedback_name(record)}" if policy else "")
+        + _text_note(record),
         f"  {'':<{width}} {' | '.join(steps)}",
     ]
     for ticket in tickets(record):
@@ -161,8 +177,10 @@ def compare(groups: dict[str, list[dict[str, Any]]]) -> tuple[int, list[str]]:
 
 def _default_labels(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[str]:
     """Each set's format when they differ, else each set's policy and approver when they differ, else
-    each set's feedback version when it differs, otherwise "first" and "second"."""
-    for name in (format_name, lambda r: gate_name(r) or "allow_all", lambda r: feedback_name(r) or "allow_all"):
+    each set's feedback version when it differs, else each set's on-tool-call-text mode when it differs,
+    otherwise "first" and "second"."""
+    for name in (format_name, lambda r: gate_name(r) or "allow_all", lambda r: feedback_name(r) or "allow_all",
+                 lambda r: recorded_on_tool_call_text(r["workload"])):
         values = [sorted({name(r) for r in records}) for records in (first, second)]
         if all(len(v) == 1 for v in values) and values[0] != values[1]:
             return [values[0][0], values[1][0]]
@@ -181,6 +199,7 @@ def _totals(records: list[dict[str, Any]], kinds: list[str]) -> dict[str, int]:
         "answer": stops["answer"], "step_limit": stops["step_limit"], "model_error": stops["model_error"],
         "steps": sum(r["results"]["steps_taken"] for r in records),
         "tool calls": sum(r["results"]["tool_calls"] for r in records),
+        "tool-call text": sum(recorded_tool_call_text_replies(r["results"]) for r in records),
         "tickets": sum(len(tickets(r)) for r in records),
         "prompt tokens": sum(r["results"]["tokens"]["prompt"] for r in records),
         "completion tokens": sum(r["results"]["tokens"]["completion"] for r in records),

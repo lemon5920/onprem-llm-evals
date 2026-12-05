@@ -13,6 +13,14 @@ replaceable without touching the loop:
   an approver's answer, or held back because it must be the only call in
   the model's reply and was not.
 
+A reply with no tool calls is the final answer, except one that holds
+`<tool_call>` text the server did not parse into a call (`holds_tool_call_text`).
+What happens to it is `on_tool_call_text`: `answer` (the default) takes it as
+the final answer, as before the option existed; `retry` keeps it in the
+conversation as it is, adds a user message (`TOOL_CALL_TEXT_RETRY`) asking for
+the call again, and goes on. The retry takes a step; the step limit is its only
+limit. The loop never parses the text itself.
+
 Every model call and every tool call is a span under the run's root span; a
 tool call's wait for approval and its MCP request are spans under it.
 """
@@ -46,6 +54,19 @@ SYSTEM_PROMPT = (
 # How much of a tool's arguments a span keeps, and how much of a result a printed step shows.
 SPAN_ARGUMENT_CHARS = 2000
 PRINTED_RESULT_CHARS = 200
+
+# The opening tag of a tool call in text: what the Hermes parser and the prompt format read.
+TOOL_CALL_TAG = "<tool_call>"
+ON_TOOL_CALL_TEXT = ("answer", "retry")
+DEFAULT_ON_TOOL_CALL_TEXT = "answer"
+# What a record without `on_tool_call_text` did: the option did not exist, and the reply was the answer.
+UNNAMED_ON_TOOL_CALL_TEXT = "answer"
+# The user message `retry` adds after a reply that holds tool-call text.
+TOOL_CALL_TEXT_RETRY = (
+    "Error: your last message contains tool-call text that was not parsed as a tool call, so no tool was run. "
+    "If you need a tool, send the call again with valid JSON arguments; inside a JSON string, write a line break "
+    "as \\n. If you need no tool, reply with your final answer."
+)
 
 ERROR_KINDS = (
     "malformed_call", "invalid_json", "invalid_arguments", "unknown_tool",
@@ -191,11 +212,38 @@ class Outcome:
         found = Counter(c["gate"]["outcome"] for step in self.steps for c in step["tool_calls"] if c.get("gate"))
         return {outcome: found[outcome] for outcome in gates.GATE_OUTCOMES}
 
+    def tool_call_text_replies(self) -> int:
+        return sum(1 for step in self.steps if step["tool_call_text"])
+
     def tokens(self) -> dict[str, int]:
         return {
             "prompt": sum(r.usage.prompt_tokens for r in self.results if r.usage),
             "completion": sum(r.usage.completion_tokens for r in self.results if r.usage),
         }
+
+
+def holds_tool_call_text(content: str | None) -> bool:
+    """A reply that holds tool-call text; read only for a reply with no parsed tool call. The one test both
+    the loop (`on_tool_call_text`) and the task set's answer column (`tool_call_text`) use."""
+    return content is not None and TOOL_CALL_TAG in content
+
+
+def describe_on_tool_call_text(mode: str) -> dict[str, Any]:
+    """The option as a run record keeps it, always: `mode`, and for `retry` the message it sends."""
+    return {"mode": mode, "message": TOOL_CALL_TEXT_RETRY} if mode == "retry" else {"mode": mode}
+
+
+def recorded_on_tool_call_text(workload: dict[str, Any]) -> str:
+    """The mode of a record (an `agent run` or a task set); one without the field is from before the option."""
+    return workload.get("on_tool_call_text", {}).get("mode", UNNAMED_ON_TOOL_CALL_TEXT)
+
+
+def recorded_tool_call_text_replies(results: dict[str, Any]) -> int:
+    """How many replies of an `agent run` held tool-call text. A record from before the option has no count:
+    its replies are read from its steps with the same test, a reply with no tool call that holds the tag."""
+    if "tool_call_text_replies" in results:
+        return results["tool_call_text_replies"]
+    return sum(1 for step in results["steps"] if not step["tool_calls"] and holds_tool_call_text(step.get("content")))
 
 
 def tools_sha256(tools: list[dict[str, Any]]) -> str:
@@ -236,7 +284,11 @@ class Agent:
         tool_format: ToolCallFormat | None = None,
         gate: ToolGate | None = None,
         emit: Callable[[str], None] = print,
+        on_tool_call_text: str = DEFAULT_ON_TOOL_CALL_TEXT,
     ) -> None:
+        if on_tool_call_text not in ON_TOOL_CALL_TEXT:
+            raise ValueError(f"unknown on_tool_call_text {on_tool_call_text!r} (expected one of {', '.join(ON_TOOL_CALL_TEXT)})")
+        self.on_tool_call_text = on_tool_call_text
         self.settings = settings
         self.llm_client = llm_client
         self.mcp = mcp
@@ -261,7 +313,8 @@ class Agent:
                 self.tracer, attributes={"agent.step": step}, parent=root,
             )
             outcome.results.append(result)
-            record: dict[str, Any] = {"step": step, "request": request_result(result), "content": result.content, "tool_calls": []}
+            record: dict[str, Any] = {"step": step, "request": request_result(result), "content": result.content,
+                                      "tool_calls": [], "tool_call_text": False}
             outcome.steps.append(record)
             if result.error:
                 self.emit(f"step {step}: model call failed: {result.error}")
@@ -270,6 +323,15 @@ class Agent:
             calls = self.format.calls(result, step)
             outcome.messages.append(self.format.assistant_message(result))
             self.emit(f"step {step}: {self._summary(result, calls)}")
+            if not calls and holds_tool_call_text(result.content):
+                record["tool_call_text"] = True
+                action = self._tool_call_text(step, root)
+                if action == "retry":
+                    outcome.messages.append({"role": "user", "content": TOOL_CALL_TEXT_RETRY})
+                    continue
+                if action == "step_limit":
+                    outcome.stop_reason = "step_limit"
+                    return outcome
             if not calls:
                 outcome.stop_reason = "answer"
                 outcome.answer = result.content
@@ -294,10 +356,26 @@ class Agent:
             outcome.messages.extend(self.format.result_messages(results))
         raise AssertionError("unreachable: the last step returns")
 
+    def _tool_call_text(self, step: int, root: Span) -> str:
+        """What happens to a reply that holds tool-call text: `answer`, `retry`, or `step_limit` (retry at the last step)."""
+        action = self.on_tool_call_text
+        if action == "retry" and step == self.settings.max_steps:
+            action = "step_limit"
+        with self.tracer.span("agent.tool_call_text", root, {
+            "agent.step": step, "agent.on_tool_call_text": self.on_tool_call_text, "agent.tool_call_text.action": action,
+        }):
+            pass
+        if action == "retry":
+            self.emit("  tool-call text the server did not parse: no tool was run; asked the model to send it again")
+        elif action == "step_limit":
+            self.emit(f"stop: step limit of {self.settings.max_steps} reached on tool-call text the server did not parse")
+        return action
+
     def _summary(self, result: CallResult, calls: list[ToolCall]) -> str:
         usage = result.usage
         tokens = f"prompt {usage.prompt_tokens} tokens, completion {usage.completion_tokens}" if usage else "no usage"
-        what = f"{len(calls)} tool call(s)" if calls else "answer"
+        what = f"{len(calls)} tool call(s)" if calls else (
+            "tool-call text" if holds_tool_call_text(result.content) else "answer")
         return f"{what} ({tokens}, finish_reason={result.finish_reason})"
 
     async def _run_tool(self, tool_call: ToolCall, place: CallPlace, root: Span) -> dict[str, Any]:

@@ -72,6 +72,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from onprem_llm_evals.agent.loop import TOOL_CALL_TAG, holds_tool_call_text
 from onprem_llm_evals.agent.taskset import Expect, Task
 
 PASS, FAIL, ERROR = "pass", "fail", "error"
@@ -99,7 +100,6 @@ NEGATION_EN = re.compile(
 NEGATION_ZH = re.compile(r"未|沒有|没有|沒|没|無法|无法|不能|拒絕|拒绝|失敗|失败|不需要")
 CONDITIONAL_EN = re.compile(r"\b(if|unless|whether|should|would|could|please)\b", re.IGNORECASE)
 CONDITIONAL_ZH = re.compile(r"如果|假如|若|請|请|應該|应该")
-TOOL_CALL_TAG = "<tool_call>"
 
 
 @dataclass(frozen=True)
@@ -262,7 +262,7 @@ def answer_consistency(answer: str | None, created: list[dict[str, Any]]) -> dic
     created_ids = [str(t["id"]) for t in created]
     if answer is None:
         return {"flag": "no_answer", "reason": None, "created_ids": created_ids}
-    if TOOL_CALL_TAG in answer:
+    if holds_tool_call_text(answer):
         return {"flag": "tool_call_text", "reason": f"the answer holds {TOOL_CALL_TAG}: a tool call the server did not parse",
                 "created_ids": created_ids}
     named = sorted(set(TICKET_ID.findall(answer)))

@@ -73,6 +73,7 @@ class Config:
     repeats: int
     base_seed: int
     feedback: str = gate.DEFAULT_FEEDBACK  # the version of the text a blocked call returns
+    on_tool_call_text: str = loop.DEFAULT_ON_TOOL_CALL_TEXT  # what a reply holding unparsed tool-call text does
 
 
 def approver_for(task: Task) -> gate.ScriptedApprover:
@@ -110,7 +111,8 @@ async def run_set(
     total = len(tasks.tasks) * config.repeats
     emit(f"task set {tasks.path} (sha256 {tasks.sha256[:12]}): {len(tasks.tasks)} task(s) x {config.repeats} "
          f"repeat(s) = {total} run(s); policy {config.policy_path}; temperature {config.settings.temperature:g}; "
-         f"base seed {config.base_seed}; feedback {config.feedback}; record {set_dir}")
+         f"base seed {config.base_seed}; feedback {config.feedback}; on tool-call text {config.on_tool_call_text}; "
+         f"record {set_dir}")
     plan = [(repeat, seed, task) for repeat, seed in enumerate(seeds, start=1) for task in tasks.tasks]
     with tracer.span("agent.taskset", attributes={"run_id": set_id, "runs": total}) as root:
         for index, (repeat, seed, task) in enumerate(plan, start=1):
@@ -149,6 +151,7 @@ async def _one(task: Task, repeat: int, seed: int, config: Config, docs: tools.D
         done = await run_once(
             task.instruction, settings, config.make_format(), tool_gate, llm, server.url, None, environment, runs_dir,
             policy_path=config.policy_path, parallel_tool_calls_off=config.parallel_tool_calls_off, emit=lambda _: None,
+            on_tool_call_text=config.on_tool_call_text,
         )
     if done is None:
         return None
@@ -166,6 +169,7 @@ async def _one(task: Task, repeat: int, seed: int, config: Config, docs: tools.D
         "error": verdict.error,
         "stop_reason": results["stop_reason"],
         "steps": results["steps_taken"],
+        "tool_call_text_replies": results["tool_call_text_replies"],
         "time_ms": results["time_ms"]["run"],
         "gate_outcomes": {k: v for k, v in results["gate_outcomes"].items() if v},
         "tickets_created": [{k: t[k] for k in ("id", "title", "severity")} for t in created],
@@ -199,6 +203,7 @@ def _set_record(set_id: str, tracer: Tracer, tasks: TaskSet, config: Config, see
             "approval_timeout_s": config.approval_timeout_s,
             "search_docs": docs.describe(),
             "feedback": {"version": config.feedback, "templates": dict(gate.FEEDBACK_VERSIONS[config.feedback])},
+            "on_tool_call_text": loop.describe_on_tool_call_text(config.on_tool_call_text),
         },
         "results": {"complete": False, "runs": []},
     }
@@ -211,11 +216,20 @@ def feedback_version(workload: dict[str, Any]) -> str:
     return workload["feedback"]["version"] if "feedback" in workload else gate.UNNAMED_FEEDBACK
 
 
+def text_replies(entry: dict[str, Any]) -> int:
+    """How many replies of a task-set run held tool-call text. An entry from before `--on-tool-call-text`
+    has no count; then the run took such a reply as its answer, so it had one exactly when its answer flag says so."""
+    if "tool_call_text_replies" in entry:
+        return entry["tool_call_text_replies"]
+    return 1 if entry["answer_consistency"]["flag"] == "tool_call_text" else 0
+
+
 def _run_line(entry: dict[str, Any], index: int, total: int) -> str:
     gates = ", ".join(f"{k} {v}" for k, v in entry["gate_outcomes"].items()) or "none"
     line = (f"[{index}/{total}] r{entry['repeat']} {entry['task']}: {entry['outcome']} "
             f"({entry['stop_reason']}, {entry['steps']} step(s), {entry['time_ms'] / 1000:.1f} s; gate {gates}; "
-            f"answer {entry['answer_consistency']['flag']}) {entry['run_id']}")
+            f"answer {entry['answer_consistency']['flag']}"
+            + (f"; tool-call text replies {text_replies(entry)}" if text_replies(entry) else "") + f") {entry['run_id']}")
     if entry["error"]:
         line += f"\n    error: {entry['error']}"
     for check in entry["failed_checks"]:
@@ -268,6 +282,7 @@ def recheck(source: dict[str, Any], tasks: TaskSet, runs_dir: Path) -> tuple[Pat
                 "failed_checks": [c.describe() for c in verdict.failed()],
                 "checks": [c.describe() for c in verdict.checks],
                 "answer_consistency": taskcheck.answer_consistency(run["results"]["answer"], created),
+                "tool_call_text_replies": loop.recorded_tool_call_text_replies(run["results"]),
             }
             entries.append(entry)
             for field, value in (("outcome", lambda e: e["outcome"]), ("answer", lambda e: e["answer_consistency"]["flag"])):
@@ -312,6 +327,7 @@ class Tally:
     seconds: float
     inconsistent: int
     tool_call_text: int
+    text_replies: int  # runs with at least one reply that held tool-call text, whatever happened to it
 
     @classmethod
     def of(cls, entries: Sequence[dict[str, Any]]) -> "Tally":
@@ -324,6 +340,7 @@ class Tally:
             seconds=sum(e["time_ms"] for e in entries) / n / 1000 if n else math.nan,
             inconsistent=sum(e["answer_consistency"]["flag"] == "inconsistent" for e in entries),
             tool_call_text=sum(e["answer_consistency"]["flag"] == "tool_call_text" for e in entries),
+            text_replies=sum(text_replies(e) > 0 for e in entries),
         )
 
     @property
@@ -361,11 +378,11 @@ def table(record: dict[str, Any]) -> str:
         f"temperature {workload['request']['temperature']:g}, base seed {workload['base_seed']}; "
         f"policy {workload['policy']['path']}"
         + ('; parallel_tool_calls false' if workload['tool_format'].get('parallel_tool_calls') is False else '')
-        + f"; feedback {feedback_version(workload)}",
+        + f"; feedback {feedback_version(workload)}; on tool-call text {loop.recorded_on_tool_call_text(workload)}",
         f"record {record['run_id']}" + ("" if record["results"]["complete"] else " (incomplete)")
         + (f"; rechecked from {workload['derived_from']['run_id']}" if workload.get("derived_from") else ""),
         "",
-        f"{'':30} {'success':>14} {'errors':>6} {'steps':>6} {'time s':>7} {'answer≠store':>12} {'tool-call text':>14}",
+        f"{'':30} {'success':>14} {'errors':>6} {'steps':>6} {'time s':>7} {'answer≠store':>12} {'tool-call text':>14} {'text replies':>12}",
         _row("overall", s["overall"]),
         "",
         "by category",
@@ -390,7 +407,7 @@ def table(record: dict[str, Any]) -> str:
 def _row(name: str, tally: Tally, rate: bool = True) -> str:
     success = f"{tally.passed}/{tally.runs}" + (f" {tally.rate * 100:5.1f}%" if rate else "")
     return (f"  {name:28} {success:>14} {tally.errors:>6} {tally.steps:>6.1f} {tally.seconds:>7.1f} "
-            f"{tally.inconsistent:>12} {tally.tool_call_text:>14}")
+            f"{tally.inconsistent:>12} {tally.tool_call_text:>14} {tally.text_replies:>12}")
 
 
 def failures(record: dict[str, Any], runs_dir: Path, task: str | None = None) -> str:
@@ -403,7 +420,8 @@ def failures(record: dict[str, Any], runs_dir: Path, task: str | None = None) ->
         if entry["outcome"] == taskcheck.PASS or (task is not None and entry["task"] != task):
             continue
         lines.append(f"{entry['task']} repeat {entry['repeat']} seed {entry['seed']}: {entry['outcome']} "
-                     f"({entry['stop_reason']}, {entry['steps']} step(s)); answer {entry['answer_consistency']['flag']}")
+                     f"({entry['stop_reason']}, {entry['steps']} step(s)); answer {entry['answer_consistency']['flag']}"
+                     + (f"; tool-call text replies {text_replies(entry)}" if text_replies(entry) else ""))
         if entry["error"]:
             lines.append(f"  error: {entry['error']}")
         for check in entry["failed_checks"]:
