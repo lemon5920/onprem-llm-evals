@@ -190,9 +190,22 @@ Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 s
 
 `server_defaults` 是 client 端照 vLLM 原始碼重算的結果，不是引擎回報的值。要核對時，看 server log 中上面那一行。
 
-**請求中明確送出**：`rag ask`、`rag eval-generation` 與 `rag eval-judge` 的 `--repetition-penalty` 在每個請求帶 `repetition_penalty`，記在 `workload.request`。預設不送，請求與加入這個旗標之前逐字相同。只加了這個欄位，因為各執行都以 temperature 0 生成，`top_p`、`top_k`、`min_p` 不起作用，`temperature` 本來就明確送出。
+**請求中明確送出（2026-12-05 起預設 1.05）**：`rag ask`、`rag eval-generation` 與 `rag eval-judge` 在每個請求帶 `repetition_penalty`，記在 `workload.request`。
 
-**舊紀錄**：沒有 `model.generation_config` 的 manifest（2026-12-05 之前），以及 `workload.request` 沒有 `repetition_penalty` 的紀錄，代表套用 server 的預設，值沒有記錄。2026-12-05 之前 VM 上的生成評測與 judge 都屬於這一種；依 vLLM 的行為，用的是各模型 `generation_config.json` 的值，但紀錄本身無法證明這一點。
+- **預設**：1.05，與 vLLM 之前從 Qwen2.5 的 `generation_config.json` 套用的值相同。數字因此不再取決於模型檔的設定（#25 的決定）。
+- **`--repetition-penalty <數字>`**：送出這個值。
+- **`--repetition-penalty server`**：不送這個欄位，請求與 2026-12-05 之前逐字相同，由 server 套用它的預設值。要重現舊紀錄的請求時用它；測試鎖住它送出的請求與預設只差這個欄位。
+- **為什麼只有這個欄位**：各執行都以 temperature 0 生成，`top_p`、`top_k`、`min_p` 不起作用，`temperature` 本來就明確送出。
+- **agent 不受影響**：`agent run` 與任務集沒有這個旗標，請求照舊不送 `repetition_penalty`。
+
+**舊紀錄**：沒有 `model.generation_config` 的 manifest（2026-12-05 之前），以及 `workload.request` 沒有 `repetition_penalty` 的紀錄（2026-12-05 之前的，與之後以 `server` 執行的），代表套用 server 的預設，值沒有記錄。2026-12-05 之前 VM 上的生成評測與 judge 都屬於這一種；依 vLLM 的行為，用的是各模型 `generation_config.json` 的值，但紀錄本身無法證明這一點。
+
+**與舊紀錄比較**：
+
+- 新紀錄（送 1.05）與舊紀錄（不送）的請求差一個欄位，`eval-generation-compare` 的 request 一行會顯示。
+- 對 Qwen2.5 的模型（bf16 與 AWQ 的 `generation_config.json` 都是 1.05），vLLM 實際套用的值兩邊相同，所以可以直接比較。
+- 要確認時有兩種方式：看新紀錄 manifest 的 `server_defaults`，或以 `--repetition-penalty server` 在同一個 server 上重跑一次，與送 1.05 的執行比逐字是否相同（`eval-generation-compare`）。
+- 對 `generation_config.json` 沒有 1.05 的模型，兩者不同，不能直接比較。
 
 2026-12-05 在 VM 上的實測（manifest 與啟動訊息的值、1.05 對 1.0）見 [2026-12-05 在 VM 上比較取樣預設值與 AWQ](#2026-12-05-在-vm-上比較取樣預設值與-awq)。
 
@@ -594,7 +607,7 @@ uv run rag ask "如何限制容器可以使用的 CPU 與記憶體？" --corpus 
 | `--model` | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
-| `--repetition-penalty` | 不送（請求沒有 `repetition_penalty` 欄位，套用 server 的預設）；給了就在每個請求帶這個值，見[取樣參數的預設值](#取樣參數的預設值) |
+| `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](#取樣參數的預設值) |
 | `--server-manifest` | `.server/manifest.json` |
 
 檢索與 `rag eval-retrieval` 共用同一個 `Retriever`，策略旗標（`--rerank-top`、`--rrf-k`、`--bm25-k1`、`--bm25-b`、`--reranker-base-url`、`--reranker-model`、`--reranker-manifest`、`--rerank-cache`、`--no-rerank-cache`）的意思見「檢索策略」。重排序開啟時需要重排序伺服器（port 8002）；`--strategy dense --no-rerank` 是原本的行為（Qdrant 精確搜尋）。其餘的 `--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
@@ -1093,7 +1106,7 @@ uv run rag eval-generation --scope all -k 8
 | `--scope` | `corpus`（只從題目的語料檢索）；`all` 不限語料 |
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
-| `--repetition-penalty` | 不送（請求沒有 `repetition_penalty` 欄位，套用 server 的預設）；給了就在每個請求帶這個值，見[取樣參數的預設值](#取樣參數的預設值) |
+| `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](#取樣參數的預設值) |
 | `--bank` | `questions/retrieval.jsonl` |
 
 其餘旗標與 `rag ask` 相同。`--no-rerank-cache` 讓每一對都送給重排序伺服器；量耗時的執行要用它，因為快取命中的時間不是重排序的時間。
@@ -1108,7 +1121,7 @@ uv run rag eval-generation --scope all -k 8
 | `workload.questions`、`workload.index` | 與 `eval-retrieval` 相同 |
 | `workload.retrieval` | `depth`、distance、搜尋參數、問題的前綴、策略與設定、`k`、範圍（`scope`：名稱與意思）；重排序時另有 `rerank_cache`（`on` 或 `off`）。檢索結果不受快取影響，但 `rerank_ms` 受影響，所以與 `eval-retrieval` 不同，這裡把它當成 workload 的設定，`runs diff` 會顯示 |
 | `workload.prompt` | 與 `rag ask` 相同 |
-| `workload.request` | 生成請求的參數（模型、`max_tokens`、`temperature`、串流；有 `--repetition-penalty` 時另有 `repetition_penalty`） |
+| `workload.request` | 生成請求的參數（模型、`max_tokens`、`temperature`、串流，以及送出的 `repetition_penalty`：預設 1.05，`--repetition-penalty server` 時沒有） |
 | `workload.concurrency` | 1：一次一題 |
 | `workload.scoring` | 「段落含有答案」的定義、答案集合的定義、每項確定性檢查的定義、簡體字表的字數 |
 | `observations.memory` | 開始時、每 25 題與結束時的可用記憶體百分比與 swap 用量；是觀察值，`runs diff` 不比對 |
@@ -1203,7 +1216,7 @@ uv run rag eval-judge-report <judge_run> --against <另一次 judge_run>
 uv run rag eval-answers <generation_run> --judge <judge_run> --outcome wrong --hit yes
 ```
 
-`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，`--repetition-penalty` 預設不送（見[取樣參數的預設值](#取樣參數的預設值)），回覆必須剛好是兩行：
+`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，`--repetition-penalty` 預設 1.05（2026-12-05 起，見[取樣參數的預設值](#取樣參數的預設值)），回覆必須剛好是兩行：
 
 ```
 VERDICT: STATED 或 NOT_STATED 或 CONTRADICTED
@@ -2627,7 +2640,7 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
 
 ##### 待決定（#25）
 
-- 之後的評測是否明確送出 `repetition_penalty`（目前不送，套用模型 `generation_config.json` 的 1.05）。
+- 之後的評測是否明確送出 `repetition_penalty`：2026-12-05 決定送出 1.05，`rag ask`、`eval-generation` 與 `eval-judge` 的預設已改（見[取樣參數的預設值](#取樣參數的預設值)）。這一節的數字是改之前量的。
 - 生成評測是否改用 AWQ。
 - vLLM 的 `--generation-config` 是否改為 `vllm`（不讀模型的 `generation_config.json`）。
 

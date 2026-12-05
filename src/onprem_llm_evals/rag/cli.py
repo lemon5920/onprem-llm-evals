@@ -106,11 +106,26 @@ def strategy_from_args(args: argparse.Namespace) -> Strategy:
     )
 
 
+def _repetition_penalty(value: str) -> float | None:
+    """A positive number, or `server` for none (the request leaves the field out)."""
+    if value == chat.SERVER_DEFAULT:
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a number or {chat.SERVER_DEFAULT!r}, got {value!r}") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return number
+
+
 def _add_repetition_penalty_flag(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--repetition-penalty", type=float, metavar="FLOAT",
-        help="send this repetition_penalty with every request (default: not sent, so the server's default "
-             "applies; vLLM takes it from the model's generation_config.json, which the server manifest records)",
+        "--repetition-penalty", type=_repetition_penalty, default=chat.DEFAULT_REPETITION_PENALTY,
+        metavar="FLOAT|server",
+        help=f"repetition_penalty sent with every request (default: {chat.DEFAULT_REPETITION_PENALTY}); "
+             f"'{chat.SERVER_DEFAULT}' sends none, so the server's default applies, as before 2026-12-05 (vLLM "
+             "takes it from the model's generation_config.json, which the server manifest records)",
     )
 
 

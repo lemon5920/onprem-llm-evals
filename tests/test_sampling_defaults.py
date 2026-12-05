@@ -1,5 +1,5 @@
 """What sampling defaults the server applies and what a request sends: the server manifest's
-`model.generation_config`, and `--repetition-penalty` (sent only when given)."""
+`model.generation_config`, and `--repetition-penalty` (1.05 by default since 2026-12-05; `server` sends none)."""
 
 import json
 
@@ -98,3 +98,11 @@ def test_a_request_sends_repetition_penalty_only_when_given():
                              options=chat.sampling_options(None))
     assert plain.parameters() == chat.ChatRequest(model="m", messages=[], max_tokens=8, temperature=0.0,
                                                   stream=True).parameters()
+
+
+@pytest.mark.parametrize("value, message", [("0", "must be positive"), ("abc", "expected a number or 'server'")])
+def test_the_repetition_penalty_flag_takes_a_positive_number_or_server(capsys, value, message):
+    from onprem_llm_evals.rag import cli as rag_cli
+    with pytest.raises(SystemExit):
+        rag_cli.main(["ask", "q", "--repetition-penalty", value])
+    assert message in capsys.readouterr().err

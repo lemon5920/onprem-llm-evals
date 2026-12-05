@@ -1041,7 +1041,7 @@ def test_eval_generation_records_what_judging_an_answer_needs(workspace, capsys)
     assert workload["retrieval"]["strategy"]["name"] == "hybrid+rerank"
     assert workload["prompt"]["template_sha256"] == prompt.TEMPLATE_SHA256
     assert workload["request"] == {"model": LLM_MODEL, "max_tokens": 512, "temperature": 0.0, "stream": True,
-                                   "stream_options": {"include_usage": True}}
+                                   "stream_options": {"include_usage": True}, "repetition_penalty": 1.05}
     assert workload["questions"]["entries"] == 3
     assert set(record["environment"]) == {"client", "server", "embedding_server", "vector_db", "reranker_server"}
 
@@ -1234,15 +1234,24 @@ def test_search_docs_returns_the_passages_rag_ask_retrieves(workspace, capsys):
     assert described["collection"] == "rag-baseline" and described["rerank_cache"] == "on"
 
 
-def test_eval_generation_sends_and_records_a_repetition_penalty_only_when_given(workspace, capsys):
+def test_eval_generation_sends_1_05_by_default_and_server_sends_none_as_before(workspace, capsys):
     servers = Servers()
     servers.answer = GENERATED.__getitem__
     build_index(workspace, servers)
     resolved_bank(workspace)
 
     _, default, _ = eval_generation(workspace, servers, "-k", "2")
-    assert "repetition_penalty" not in default["workload"]["request"]
-    assert servers.chat_bodies and all("repetition_penalty" not in body for body in servers.chat_bodies)
+    assert default["workload"]["request"]["repetition_penalty"] == 1.05
+    assert servers.chat_bodies and all(body["repetition_penalty"] == 1.05 for body in servers.chat_bodies)
+    sent_default = list(servers.chat_bodies)
+    servers.chat_bodies.clear()
+
+    # `server`: the request of the records before 2026-12-05, field for field without repetition_penalty.
+    _, before, _ = eval_generation(workspace, servers, "-k", "2", "--repetition-penalty", "server")
+    assert "repetition_penalty" not in before["workload"]["request"]
+    key = lambda body: json.dumps(body, sort_keys=True)  # noqa: E731 - requests may go out in another order
+    assert sorted(({k: v for k, v in body.items() if k != "repetition_penalty"} for body in sent_default), key=key) == \
+        sorted(servers.chat_bodies, key=key)
     servers.chat_bodies.clear()
 
     code, record, _ = eval_generation(workspace, servers, "-k", "2", "--repetition-penalty", "1.0")

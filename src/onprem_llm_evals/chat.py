@@ -75,6 +75,14 @@ class ChatRequest:
         return body
 
 
+# What `rag ask`, `rag eval-generation`, and `rag eval-judge` send by default since 2026-12-05 (#25): the value
+# vLLM applied anyway from Qwen2.5's generation_config.json, now in the request so that it no longer
+# depends on the model files. `--repetition-penalty server` sends none, as those commands did before.
+DEFAULT_REPETITION_PENALTY = 1.05
+# The flag value that sends no repetition_penalty, leaving the server's default.
+SERVER_DEFAULT = "server"
+
+
 def sampling_options(repetition_penalty: float | None) -> dict[str, Any]:
     """Sampling fields to send in a request body. A field left out is not sent, so the server's
     default applies (vLLM: from the model's generation_config.json, see the server manifest)."""

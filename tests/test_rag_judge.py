@@ -305,12 +305,12 @@ def test_eval_judge_refuses_a_model_the_server_does_not_serve(tmp_path, capsys):
     assert "not 'other/model'" in capsys.readouterr().err
 
 
-def test_eval_judge_sends_and_records_a_repetition_penalty_only_when_given(tmp_path, capsys):
+def test_eval_judge_sends_1_05_by_default_and_server_sends_none(tmp_path, capsys):
     facts = tmp_path / "facts.jsonl"
     facts.write_text(json.dumps({"id": "a", "facts": [{"fact": "Fact a0."}]}) + "\n")
     runs = tmp_path / "runs"
     gen = write_generation_run(runs, [generated("a", "Answer a [1].")])
-    for extra, sent in (((), None), (("--repetition-penalty", "1.0"), 1.0)):
+    for extra, sent in (((), 1.05), (("--repetition-penalty", "server"), None), (("--repetition-penalty", "1.0"), 1.0)):
         server = FakeJudge({"Fact a0.": "VERDICT: STATED\nREASON: yes"})
         before = set(runs.iterdir())
         code = cli.main(["eval-judge", gen, "--model", JUDGE_MODEL, "--facts", str(facts), "--runs-dir", str(runs),
