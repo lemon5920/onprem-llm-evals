@@ -164,7 +164,7 @@ Server manifest 的欄位：
 | `schema_version`、`started_at` | 格式版本、啟動時間（UTC） |
 | `engine`、`backend`、`packages` | 引擎名稱與版本、運算後端名稱與版本（`mlx` 與 MLX 版本，或 `cuda` 與 Torch 編譯時的 CUDA 版本）、相關套件的版本 |
 | `model.id`、`model.snapshot` | 模型 id，以及本機 Hugging Face 快取中的 revision、`quantization` 與 `torch_dtype` |
-| `model.generation_config` | 引擎啟動時讀的生成設定與它套用的取樣預設值，見下面的[取樣參數的預設值](#取樣參數的預設值)；2026-12-05 之前的 manifest 沒有這個欄位 |
+| `model.generation_config` | 引擎啟動時讀的生成設定與它套用的取樣預設值，見下面的[取樣參數的預設值](#取樣參數的預設值)；只有含 `de24922`（rebase 之前是 `3388aaf`）的程式啟動 server 時寫的 manifest 有這個欄位，之前的程式寫的沒有 |
 | `launch.argv` | 完整的啟動指令，執行檔記為 `vllm` 或 `python`，不含本機路徑 |
 | `launch.env` | 選擇引擎 runtime 的環境變數：vLLM-Metal 的 `VLLM_METAL_*`，SGLang 的 `SGLANG_USE_MLX` 與 `SGLANG_MLX_*`；CUDA 上的 `CUDA_VISIBLE_DEVICES` 與 `VLLM_ATTENTION_BACKEND` 或 `SGLANG_ATTENTION_BACKEND` |
 | `hardware`、`os` | Server 所在機器的硬體與作業系統。macOS 記晶片與統一記憶體；Linux 記 CPU、記憶體，以及 `nvidia-smi` 回報的驅動版本、CUDA 版本、GPU 型號與 VRAM |
@@ -194,11 +194,11 @@ Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 s
 
 - **預設**：1.05，與 vLLM 之前從 Qwen2.5 的 `generation_config.json` 套用的值相同。數字因此不再取決於模型檔的設定（#25 的決定）。
 - **`--repetition-penalty <數字>`**：送出這個值，必須是有限的正數（`0`、`nan`、`inf` 都會被拒絕）。
-- **`--repetition-penalty server`**：不送這個欄位，請求與 2026-12-05 之前逐字相同，由 server 套用它的預設值。要重現舊紀錄的請求時用它；測試鎖住它送出的請求與預設只差這個欄位。
+- **`--repetition-penalty server`**：不送這個欄位，請求與預設改為 1.05 之前不給旗標時逐字相同，由 server 套用它的預設值。要重現舊紀錄的請求時用它；測試鎖住它送出的請求與預設只差這個欄位。
 - **為什麼只有這個欄位**：各執行都以 temperature 0 生成，`top_p`、`top_k`、`min_p` 不起作用，`temperature` 本來就明確送出。
 - **agent 不受影響**：`agent run` 與任務集沒有這個旗標，請求照舊不送 `repetition_penalty`。
 
-**舊紀錄**：沒有 `model.generation_config` 的 manifest（2026-12-05 之前），以及 `workload.request` 沒有 `repetition_penalty` 的紀錄（2026-12-05 之前的，與之後以 `server` 執行的），代表套用 server 的預設，值沒有記錄。2026-12-05 之前 VM 上的生成評測與 judge 都屬於這一種；依 vLLM 的行為，用的是各模型 `generation_config.json` 的值，但紀錄本身無法證明這一點。
+**舊紀錄**：沒有 `model.generation_config` 的 manifest（由不含 `de24922` 的程式啟動的 server 所寫），以及 `workload.request` 沒有 `repetition_penalty` 的紀錄（預設改為 1.05 的 `10c50e3` 之前沒有給 `--repetition-penalty` 的執行，與之後以 `server` 執行的），代表套用 server 的預設，值沒有記錄。看的是產生紀錄的程式與旗標，不是日期。2026-12-05 當天的例子：在 `a305e11` 上的 #33 執行與在 `6f0b059` 上的 G6 的 manifest 沒有這個欄位；G1 與 G3 的 manifest 有，但請求沒有送 `repetition_penalty`。`de24922` 之前 VM 上的生成評測與 judge 兩者都沒有；依 vLLM 的行為，用的是各模型 `generation_config.json` 的值，但紀錄本身無法證明這一點。
 
 **與舊紀錄比較**：
 
@@ -2536,7 +2536,7 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 - **兩份 `generation_config.json`**：bf16 與 AWQ 只差 `transformers_version`（4.37.0 對 4.41.1）。
 - **請求實際生效的值**：請求都送 `temperature`（0），所以 `temperature`、`top_k`、`top_p` 的預設值不起作用。沒送 `repetition_penalty` 的請求套用 1.05。
 - **judge 也套用 1.05**：judge 的請求同樣沒有送 `repetition_penalty`。
-- **2026-12-05 之前的紀錄**：生成與 judge 都沒有這個欄位，見[取樣參數的預設值](#取樣參數的預設值)的舊紀錄讀法。
+- **不含 `de24922` 的程式產生的紀錄**（例如 2026-12-02 的基準與 G6）：生成與 judge 的 manifest 都沒有這個欄位，見[取樣參數的預設值](#取樣參數的預設值)的舊紀錄讀法。
 
 ##### 1.05 對 1.0，bf16 對 AWQ
 
