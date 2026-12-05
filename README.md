@@ -1676,10 +1676,17 @@ uv run agent compare --since <第一個 run id>      # 或列出 run id
 | `results.tool_call_text_replies` | 回覆是 server 沒有解析的 tool call 文字的次數；舊紀錄沒有，從 `results.steps` 算出 |
 | `results.tool_calls`、`results.errors`、`results.tokens` | 工具呼叫數（包括被擋下的）；依種類的錯誤數（`malformed_call`（只在 `prompt` 格式）、`invalid_json`、`invalid_arguments`、`unknown_tool`、`policy_denied`、`own_turn_required`、`approval_rejected`、`approval_missing`、`tool_error`、`timeout`、`protocol_error`、`transport_error`；加入政策之前的紀錄有 `denied`，沒有檢查點的種類；加入單獨一輪之前的紀錄沒有 `own_turn_required`）；全部模型呼叫的 prompt 與 completion token 數 |
 | `results.gate_outcomes` | 檢查點各種決定的次數：`allow_all`（沒有政策）、`policy_allow`、`policy_deny`、`shared_reply`（規則要求單獨一輪而沒有單獨，沒有執行；之前的紀錄沒有這個鍵）、`approved`、`rejected`、`timeout`、`input_closed`、`no_terminal`。參數沒通過檢查而沒走到檢查點的呼叫不算 |
-| `results.time_ms` | 這次執行的時間依用途分開，單位毫秒：`run`（`agent.run` span）、`model`（全部 `chat.completions` span 的合計）、`approval`（全部 `agent.approval` span 的合計，即等待核准者的時間）、`tool_execution`（全部 `mcp.tools_call` span 的合計，即工具實際執行的時間） |
+| `results.time_ms` | 這次執行的時間依用途分開，單位毫秒（都不含開始之前描述 client 硬體的時間，見表下）：`run`（`agent.run` span）、`model`（全部 `chat.completions` span 的合計）、`approval`（全部 `agent.approval` span 的合計，即等待核准者的時間）、`tool_execution`（全部 `mcp.tools_call` span 的合計，即工具實際執行的時間） |
 | `results.steps[]` | 每一步的模型呼叫結果（`trace_id`、`error`、`finish_reason`、token 數）、模型的文字，以及每個工具呼叫：id、名稱、模型寫的參數原文、結果種類（`ok` 或錯誤種類，步數上限時是 `not_run`）、回給模型的文字、字元數、`gate`、`executed`、四個時間欄位與 span id；每一步另有 `tool_call_text`（回覆是不是 server 沒有解析的 tool call 文字，舊紀錄沒有）。`gate` 是檢查點的決定：`outcome`（同 `results.gate_outcomes` 的種類），有政策時加上 `action`（`allow`、`ask`、`deny`；`shared_reply` 時是規則單獨時的動作，這次沒有套用）與 `rule`（規則的 `id` 或 `default`），`shared_reply` 時加上 `calls_in_reply`（那則回覆的呼叫數，包括這一個），問過核准者時加上 `approval`（`approver`、`decision`、拒絕的 `reason`、`waited_ms`，以及重送被拒絕的呼叫時的 `repeat_of`）；參數沒通過檢查時是 null。`executed` 是呼叫有沒有送到 MCP server |
 | `results.messages` | 送給模型的完整對話：system（`prompt` 格式包括工具說明）、user、每一步的 assistant message 與結果（`native` 是 `tool` message，`prompt` 是 `user` message） |
 | `results.requests[]` | 每次模型呼叫的結果，與 `chat` 相同 |
+
+**描述 client 硬體的時間不算在內**：
+
+- `environment.client` 在開始之前描述一次：`agent run` 每次一次，`agent taskset run` 每個任務集一次，所有執行共用。
+- Linux 上的 `nvidia-smi` 在 GPU 閒置時可能要好幾秒。
+- 這段時間在 `agent.run` span 之外，所以不在 `results.time_ms` 與任務集的平均秒數中；`tests/test_host_probe_timing.py` 以假的慢 `nvidia-smi` 檢查這一點。
+- 已發表的每次執行秒數因此不受它影響。
 
 每個工具呼叫的時間欄位：`duration_ms` 是 `agent.tool_call` span 的長度，包括參數檢查、政策判定、等待核准與執行；`approval_ms` 是 `agent.approval` span 的長度，即等待核准者回答的時間，沒有問核准者時（包括重送被拒絕的呼叫）是 null；`execution_ms` 是 `mcp.tools_call` span 的長度，即 MCP 請求送出到收到結果（含 HTTP 與 server 端的執行），沒有送出時是 null。`duration_ms` 減去另外兩者是 agent 端的檢查，通常不到一毫秒。模型呼叫的時間在 `results.time_ms.model` 與每個 `chat.completions` span。
 
@@ -2481,7 +2488,7 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 
 **條件**：
 
-- **硬體與位置**：2026-12-05（UTC 06:28 起，最後一次 G5 在 08:10 開始）在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，VM 在 `us-east4-c`。
+- **硬體與位置**：2026-12-05（UTC 06:28 起，最後一次 G6 在 08:49 開始）在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，VM 在 `us-east4-c`。
 - **引擎與程式**：vLLM 0.33.0，commit `485b0ba`（每筆紀錄的 `environment.client.git`，`dirty: false`），用戶端也在 VM 上。
 - **評測設定**：`rag-paragraph` 索引（`20261203T183018671Z-11230e`），hybrid 加重排序，前 5 段，限定語料，150 題，temperature 0，`max_tokens` 512。
 - **LLM server**：以 `rag-stack-cuda.sh` 啟動，`--max-model-len 8192 --gpu-memory-utilization 0.75 --disable-prefix-caching`。
@@ -2495,6 +2502,7 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 | G3 | `Qwen/Qwen2.5-7B-Instruct-AWQ`（4-bit，group size 128，revision `b250375`），`CHAT_MODEL` 換掉 LLM，其他伺服器不變 | `20261205T070432493Z-1cf9b1` | `20261205T074404764Z-b41655` |
 | G4 | 同 G1 的設定，整個 stack 重新啟動（LLM 最後啟動） | `20261205T075326202Z-0b1cad` | 無 |
 | G5 | 同 G4 的 server 再跑一次 | `20261205T081051364Z-0ede9c` | 無 |
+| G6 | 基準的 commit `6f0b059`，LLM 最後啟動，其他同 G1（`git.dirty` 是 true） | `20261205T084921497Z-ac8044` | 無 |
 
 ##### 取樣預設值的實測
 
@@ -2578,13 +2586,28 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
 
 **歷次的 zone**：2026-12-02 時，在同一台 VM 上重新開機後另外啟動的 server 也 150/150 相同（見[2026-12-02 的生成評測](#2026-12-02-在-vm-上的生成評測)）。之後 VM 依 `.gcp/usage.tsv` 換過 zone：2026-12-03 在 `us-central1-c`，2026-12-04 在 `northamerica-northeast2-a`，2026-12-05 在 `us-east4-c`。換 zone 是以磁碟快照搬過去，權重、索引與服務是同一份，但實體主機不同。紀錄中沒有能分辨實體主機的欄位。
 
+**以基準的 commit 重跑（G6）**：
+
+- **設定**：在今天的 VM 上 checkout 基準的 commit `6f0b059`，LLM 最後啟動，其他條件與 G1 相同。生成執行 `20261205T084921497Z-ac8044`，沒有 judge。
+- **對基準 `acede8`**：段落 150/150、prompt token 150/150 相同，回答逐字相同 82/150。
+- **對 G1**：段落 150/150、prompt token 150/150 相同，回答逐字相同 150/150。
+- 同一份程式在今天的 VM 上得到的是今天的回答，不是 12-02 的回答。
+
+| 比較 | 逐字相同的回答 |
+| --- | --- |
+| G6（commit `6f0b059`，今天）對基準 `acede8`（同一個 commit，12-02） | 82/150 |
+| G6 對 G1（commit `485b0ba`，今天） | 150/150 |
+
 **目前能說的**：
 
-- 今天同一台 VM 上，重新啟動 server、改變啟動順序、同一個 server 連跑，回答都逐字相同。
-- 與 12-02 的差異不是啟動順序造成的。
-- 是程式（commit）還是主機造成的，下面一列的重跑才能分辨。
+- **已排除**：與 12-02 的差異不是啟動順序造成的，不是同一個 server 的連跑造成的，也不是 12-02 到今天之間的程式改動造成的。
+- **沒有排除**：實體主機，以及磁碟映像上沒有被紀錄記下的東西。兩個例子：
+  - G6 用的是今天的索引 `11230e`，但段落與 prompt token 與基準相同；
+  - 紀錄沒有記下的系統檔案或設定。
 
-以基準的 commit `6f0b059` 在今天的 VM 上重跑（G6）：待補。
+  這次的資料不能證實差異來自主機。
+- **G6 的紀錄 `git.dirty` 是 true**：VM 上 checkout 舊 commit 時，工作目錄有未追蹤或被 `uv sync` 改動的檔案，沒有查是哪些。所以 G6 的程式不能確定與 `6f0b059` 完全相同。
+- **G6 的 manifest 沒有 `generation_config`**：這是舊程式寫的 manifest。server 是同一個引擎與模型，依 vLLM 的行為套用的也是 1.05，但紀錄本身沒有記下。
 
 **限制**：
 
@@ -3003,6 +3026,17 @@ uv run pytest
 ```
 
 一個測試超過 120 秒還沒結束時，pytest 會把每個 thread 的堆疊寫到 stderr（`pyproject.toml` 的 `faulthandler_timeout`；不會中止測試），用來看卡在哪裡。
+
+測試不呼叫主機上的 `nvidia-smi`：`tests/conftest.py` 把記錄 client 硬體時的 GPU 查詢換成固定的 `unknown`。原因是：
+
+- 在 Linux 上，每筆 run record 的 `environment.client.hardware` 由兩次 `nvidia-smi` 取得。
+- GCP VM 上 GPU 沒有任何行程時，每次呼叫要好幾秒；而測試會寫幾百筆紀錄，所以會跑 agent 的測試每個約多 3.7 秒。
+- 2026-12-05 全套因此要好幾分鐘，曾被誤認為卡住；GPU 上有 judge server 時，全套 69 秒跑完。
+
+`tests/test_host_probe_timing.py` 以一個每次延遲 1 秒的假 `nvidia-smi`（放在 `PATH` 前面）檢查兩件事：
+
+- 標記為 `real_host_probes` 的測試確實記下假的 GPU；
+- 其他測試不會呼叫它。
 
 單元測試以 `httpx.MockTransport` 模擬 server，驗證 SSE 解析、run record 與 trace 的內容、manifest 缺少或過期時的行為、兩個引擎的 manifest 檢查、`runs list`、`runs diff` 與 `runs compare` 的輸出、workload 解析、指標與百分位數的算法、`nvidia-smi` 輸出與 Torch CUDA 版本的解析、CUDA 引擎的 manifest，以及 G2 VM 的時數與費用計算，不需要啟動 server 或 GPU。
 
