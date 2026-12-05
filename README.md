@@ -2640,11 +2640,17 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
 - AWQ 與 bf16 只比了一組權重（Qwen 官方的 AWQ），在一張 L4 上，vLLM 選用的 AWQ kernel 沒有記錄。
 - 1.0 只比了 `repetition_penalty` 一個欄位；judge 在三組中都套用 1.05。
 
+##### 已決定（#25，2026-12-05）
+
+- **`repetition_penalty`**：之後的評測在請求中明確送出 1.05。`rag ask`、`eval-generation` 與 `eval-judge` 的預設已改（見[取樣參數的預設值](#取樣參數的預設值)）。這一節的數字是改之前量的。
+- **4-bit AWQ**：生成評測不換模型，維持 bf16，先前的評測結果繼續有效。之後若要改用 4-bit，先以 4-bit 完整重跑一次評測。
+- **檢索命中**：保留嚴格命中，另外並列寬鬆命中（見[寬鬆命中與四類歸因](#寬鬆命中與四類歸因2026-12-05-重算)）。
+- **逐題檢查的 11 題**：候選段落都只到間接相關，不補進題庫。
+
 ##### 待決定（#25）
 
-- 之後的評測是否明確送出 `repetition_penalty`：2026-12-05 決定送出 1.05，`rag ask`、`eval-generation` 與 `eval-judge` 的預設已改（見[取樣參數的預設值](#取樣參數的預設值)）。這一節的數字是改之前量的。
-- 生成評測是否改用 AWQ。
 - vLLM 的 `--generation-config` 是否改為 `vllm`（不讀模型的 `generation_config.json`）。
+- agent 的指令（`agent run` 與任務集）是否也在請求中明確送出整組取樣參數。現在取樣參數只送 `temperature`（給了 seed 時另送 `seed`），其他由 server 的預設決定；任務集以 temperature 0.7 執行，所以 `top_p`、`top_k` 與 `repetition_penalty` 都會作用，而且不在紀錄的請求中（見[取樣參數的預設值](#取樣參數的預設值)）。
 
 #### 寬鬆命中與四類歸因（2026-12-05 重算）
 
