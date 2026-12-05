@@ -1,7 +1,8 @@
 """Sweep concurrency levels with a closed-loop load and print TTFT and throughput.
 
 Every (repeat, concurrency) pair is one run with its own run record and
-trace. Repeats are the outer loop, so drift over the sweep (heat, memory)
+trace. Each record also holds the KV cache capacity the server reports
+(`environment.server.kv_cache`). Repeats are the outer loop, so drift over the sweep (heat, memory)
 spreads across all concurrency levels instead of landing on one.
 """
 
@@ -17,7 +18,7 @@ import httpx
 
 from onprem_llm_evals import server_manifest
 from onprem_llm_evals import workload as workloads
-from onprem_llm_evals.chat import DEFAULT_BASE_URL, DEFAULT_MODEL, describe_server
+from onprem_llm_evals.chat import DEFAULT_BASE_URL, DEFAULT_MODEL, describe_kv_cache, describe_server
 from onprem_llm_evals.host import memory_free_percent, power_source, swap_usage
 from onprem_llm_evals.load import LoadSpec, request_metrics, run_closed_loop, summarize
 from onprem_llm_evals.run_record import (
@@ -108,6 +109,13 @@ def format_row(record: dict[str, Any]) -> str:
     )
 
 
+def format_kv_cache(kv_cache: dict[str, Any]) -> str:
+    """The server's KV cache capacity, as the engine reported it at the first run."""
+    if "unknown" in kv_cache:
+        return f"kv_cache: unknown ({kv_cache['unknown']})"
+    return f"kv_cache: {kv_cache['tokens']} tokens ({kv_cache['source']})"
+
+
 def spread(values: list[float]) -> str:
     """Median, min to max, and (max - min) / median as a percentage."""
     if not values:
@@ -166,6 +174,7 @@ async def run_once(
         transport=transport,
     ) as client:
         server, warning = await describe_server(client, args.server_manifest)
+        server["kv_cache"] = await describe_kv_cache(client)
         load_run = await run_closed_loop(client, workload, args.model, spec, tracer)
     observations = {
         "start": host_at_start,
@@ -298,6 +307,8 @@ async def _sweep(
     print("Across repeats: median [min-max] (max-min)/median")
     for line in format_summary(records):
         print(line)
+    if records:
+        print(format_kv_cache(records[0]["environment"]["server"]["kv_cache"]))
     print(f"runs: {len(records)} in {args.runs_dir}")
     return code
 

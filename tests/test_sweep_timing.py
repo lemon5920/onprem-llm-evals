@@ -7,6 +7,7 @@ the timeline.
 """
 
 import asyncio
+import gc
 import json
 import threading
 from pathlib import Path
@@ -32,6 +33,13 @@ ignore_eos = true
 text = "first"
 [[prompts]]
 text = "second"
+"""
+
+
+# What vLLM 0.33.0 serves at GET /metrics for its KV cache, trimmed to that gauge.
+METRICS = """# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig
+# TYPE vllm:cache_config_info gauge
+vllm:cache_config_info{block_size="16",enable_prefix_caching="True",engine="0",gpu_memory_utilization="0.92",kv_cache_max_concurrency="5.75",kv_cache_size_tokens="47120",num_gpu_blocks="2945"} 1.0
 """
 
 
@@ -79,6 +87,10 @@ class TimelineServer:
                     await self._json(writer, {"data": [{"id": MODEL, "max_model_len": 4096}]})
                 elif path == "/version":
                     await self._json(writer, {"version": "test"})
+                elif path == "/metrics":
+                    await self._text(writer, METRICS)
+                elif not path.endswith("/chat/completions"):
+                    await self._json(writer, {"detail": "Not Found"}, status=b"404 Not Found")
                 else:
                     self.prompts.append(json.loads(body)["messages"][0]["content"])
                     await self._stream(writer, received)
@@ -87,10 +99,15 @@ class TimelineServer:
         finally:
             writer.close()
 
-    async def _json(self, writer: asyncio.StreamWriter, data: dict) -> None:
-        payload = json.dumps(data).encode()
+    async def _json(self, writer: asyncio.StreamWriter, data: dict, status: bytes = b"200 OK") -> None:
+        await self._send(writer, json.dumps(data).encode(), b"application/json", status)
+
+    async def _text(self, writer: asyncio.StreamWriter, text: str) -> None:
+        await self._send(writer, text.encode(), b"text/plain; version=0.0.4", b"200 OK")
+
+    async def _send(self, writer: asyncio.StreamWriter, payload: bytes, kind: bytes, status: bytes) -> None:
         writer.write(
-            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n"
+            b"HTTP/1.1 " + status + b"\r\ncontent-type: " + kind + b"\r\n"
             + f"content-length: {len(payload)}\r\n\r\n".encode()
             + payload
         )
@@ -124,6 +141,10 @@ def swept(tmp_path_factory):
     """One sweep shared by the tests below: levels 1 and the top default, two repeats."""
     workspace = tmp_path_factory.mktemp("sweep")
     (workspace / "workload.toml").write_text(WORKLOAD)
+    # The objects earlier tests left in this process, frozen so that a full collection during the sweep does
+    # not walk them: in the whole suite, such a pause landed in the TTFT p95 below.
+    gc.collect()
+    gc.freeze()
     with TimelineServer() as server:
         code = sweep.main(
             [
@@ -138,6 +159,7 @@ def swept(tmp_path_factory):
                 "--min-free-memory", "0",
             ]
         )
+    gc.unfreeze()
     records = [
         json.loads(path.read_text()) for path in sorted((workspace / "runs").glob("*/run.json"))
     ]
@@ -213,3 +235,11 @@ def test_runs_of_one_sweep_share_its_id(swept):
     assert sorted((r["sweep"]["repeat"], r["workload"]["load"]["concurrency"]) for r in records) == [
         (1, 1), (1, TOP_CONCURRENCY), (2, 1), (2, TOP_CONCURRENCY)
     ]
+
+
+def test_each_run_records_the_kv_cache_the_server_reports(swept):
+    _, records, _, _ = swept
+    assert {json.dumps(r["environment"]["server"]["kv_cache"], sort_keys=True) for r in records} == {
+        json.dumps({"source": "GET /metrics vllm:cache_config_info", "tokens": 47120, "kv_cache_size_tokens": 47120,
+                    "kv_cache_max_concurrency": 5.75, "gpu_memory_utilization": 0.92, "block_size": 16,
+                    "num_gpu_blocks": 2945, "enable_prefix_caching": True}, sort_keys=True)}

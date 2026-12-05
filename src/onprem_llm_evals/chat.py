@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import json
 import math
+import re
 import sys
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -380,6 +381,67 @@ async def describe_endpoint(client: httpx.AsyncClient) -> dict[str, Any]:
     except (EndpointError, httpx.HTTPError, ValueError, KeyError) as error:
         endpoint["version"] = unknown(f"GET /version failed: {error}")
     return endpoint
+
+
+# Labels of vLLM's `vllm:cache_config_info` gauge kept in the record, with their types. vLLM writes an
+# unset field as "None".
+_VLLM_CACHE_LABELS: dict[str, Callable[[str], Any]] = {
+    "kv_cache_size_tokens": int,
+    "kv_cache_max_concurrency": float,
+    "gpu_memory_utilization": float,
+    "block_size": int,
+    "num_gpu_blocks": int,
+    "enable_prefix_caching": lambda value: value == "True",
+}
+# Fields of SGLang's GET /server_info kept in the record.
+_SGLANG_SERVER_INFO = ("mem_fraction_static", "disable_radix_cache", "max_running_requests")
+
+
+def _vllm_cache_config(metrics: str) -> dict[str, Any] | None:
+    line = next((line for line in metrics.splitlines() if line.startswith("vllm:cache_config_info{")), None)
+    if line is None:
+        return None
+    labels = dict(re.findall(r'(\w+)="((?:[^"\\]|\\.)*)"', line[: line.rindex("}")]))
+    return {
+        name: None if labels.get(name, "None") == "None" else convert(labels[name])
+        for name, convert in _VLLM_CACHE_LABELS.items()
+    }
+
+
+async def describe_kv_cache(client: httpx.AsyncClient) -> dict[str, Any]:
+    """The KV cache the server allocated at startup, as the engine reports it over HTTP.
+
+    `tokens` is the capacity in tokens. vLLM reports it as `kv_cache_size_tokens`, a label of the
+    `vllm:cache_config_info` gauge at GET /metrics; SGLang as `max_total_num_tokens` at GET /server_info.
+    Unknown for other servers.
+    """
+    reasons = []
+    try:
+        response = await client.get(client.base_url.join("/metrics"))
+        _raise_for_status(response)
+        config = _vllm_cache_config(response.text)
+        if config is not None:
+            return {"source": "GET /metrics vllm:cache_config_info", "tokens": config["kv_cache_size_tokens"],
+                    **config}
+        reasons.append("GET /metrics has no vllm:cache_config_info")
+    except (EndpointError, httpx.HTTPError, ValueError) as error:
+        reasons.append(f"GET /metrics failed: {_first_line(error)}")
+    try:
+        response = await client.get(client.base_url.join("/server_info"))
+        _raise_for_status(response)
+        info = response.json()
+        if not isinstance(info, dict) or "max_total_num_tokens" not in info:
+            reasons.append("GET /server_info has no max_total_num_tokens")
+        else:
+            return {"source": "GET /server_info", "tokens": info["max_total_num_tokens"],
+                    **{key: info.get(key) for key in _SGLANG_SERVER_INFO}}
+    except (EndpointError, httpx.HTTPError, ValueError) as error:
+        reasons.append(f"GET /server_info failed: {_first_line(error)}")
+    return unknown("; ".join(reasons))
+
+
+def _first_line(error: Exception) -> str:
+    return str(error).splitlines()[0][:200] if str(error) else type(error).__name__
 
 
 async def describe_server(
