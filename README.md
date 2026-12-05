@@ -47,7 +47,7 @@
 | --- | --- | --- |
 | 引擎啟動設定 | 以固定參數啟動 vLLM 或 SGLang 並載入指定模型 | 可用：M1 Pro 上的 vLLM-Metal 與 SGLang（MLX runtime），以及 GCP G2（L4）上的 vLLM 與 SGLang（CUDA） |
 | run record 與 trace | 記錄每次執行的設定、各階段時間與結果 | 可用：`chat` 每次呼叫寫一次執行，`runs` 列出、比對兩次執行與並列兩次掃描；伺服器硬體偵測支援 macOS 與 Linux（含 NVIDIA GPU） |
-| 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數；固定到達率未實作 |
+| 效能量測 | 對 endpoint 送出 workload，計算 TTFT 與吞吐量 | 可用：`sweep` 以 closed loop 掃描併發數，並記錄 vLLM 與 SGLang 回報的 KV 快取容量；`scripts/bench-cuda.sh` 在 CUDA 上一次啟動、量測並停止一組引擎與模型；固定到達率未實作 |
 | RAG pipeline | 切塊、embedding、寫入向量資料庫、檢索、組 prompt | 可用：`rag` 的基線（四份語料、M1 Pro 上的 bge-m3 與 Docker 中的 Qdrant 精確搜尋），三種切塊方式（固定長度、段落、標題，標題可設最小長度）；檢索策略 dense、BM25、hybrid（RRF）與以 bge-reranker-v2-m3 重排序（Infinity 伺服器） |
 | 檢索評測 | 以固定題庫計算各切塊方式與檢索策略的準確率 | 可用：`rag eval-retrieval` 以 150 題的題庫評分，含依名次與依字元預算的命中；`eval-report`、`eval-misses`、`eval-compare` 與 `eval-paired` 離線重算與比較；五種檢索策略以 `--strategy` 與 `--rerank` 選擇 |
 | 生成評測 | 以預設 pipeline 回答整個題庫，記錄評分所需的一切，並從 trace 分出各階段耗時 | 部分可用：參考答案（`questions/facts.jsonl` 的關鍵事實）、`rag eval-generation`、離線的確定性檢查、檢索命中表與階段耗時表（`eval-generation-report`）、依格列出題目與 trace（`eval-answers`）、以 LLM judge 逐一判斷關鍵事實（`eval-judge`）、judge 的標註集與校準、檢索命中與答案正確的交叉表（`eval-judge-report`） |
@@ -310,6 +310,14 @@ Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workloa
 | `throughput_tokens_per_s` | 整體吞吐量：成功請求的 `completion_tokens` 總和 ÷ `window_ms` |
 
 百分位數用 nearest-rank：把 n 個值排序，取第 `ceil(p/100 × n)` 個。n 小時 p95 等於最大值或第二大的值，所以表格會印出 n。
+
+`environment.server.kv_cache` 記錄 server 啟動時配置的 KV 快取，`tokens` 是可容納的 token 數，每次執行查一次：
+
+- **vLLM**：`GET /metrics` 中 `vllm:cache_config_info` 的標籤。`tokens` 取 `kv_cache_size_tokens`，另記 `kv_cache_max_concurrency`（以 `max_model_len` 計的最大併發）、`gpu_memory_utilization`、`block_size`、`num_gpu_blocks` 與 `enable_prefix_caching`。
+- **SGLang**：`GET /server_info`。`tokens` 取 `max_total_num_tokens`，另記 `mem_fraction_static`、`disable_radix_cache` 與 `max_running_requests`。
+- **其他 server**（例如 MLX 引擎）：兩者都查不到時記為 unknown，並寫明兩個查詢的結果。
+
+掃描結束時，摘要之後印一行第一次執行查到的 KV 快取。只有 `sweep` 查這一項，`chat`、`rag` 與 `agent` 的紀錄沒有。
 
 `observations` 記錄執行開始與結束時的可用記憶體百分比與 swap 用量（`total_mb` 與 `used_mb`，單位 MiB），以及結束時的電源。macOS 上可用記憶體是 `kern.memorystatus_level`（`memory_pressure` 最後印的值），swap 是 `vm.swapusage`。Linux 上兩者都讀 `/proc/meminfo`：可用記憶體是 `MemAvailable` 佔 `MemTotal` 的百分比（無條件捨去成整數），swap 是 `SwapTotal` 與 `SwapTotal` 減 `SwapFree`，從 kB 換成 MiB。兩種系統的可用記憶體定義不同，跨系統只能看各自的變化。2026-12-05 之前 Linux 上的紀錄（例如 VM 上的執行）這兩項是 `unknown`。電源只在 macOS 上記錄。可用記憶體低只代表記憶體被占用，swap 用量上升才代表執行期間發生了換頁，這樣的執行量到的不只是引擎。這些是觀察值，`runs diff` 不比對。`sweep` 記錄掃描識別碼 `id`、重複序號 `repeat`、重複次數與併發數清單，同一次掃描的執行有相同的 `id`。這些也不在 `environment` 或 `workload` 中，所以同一個併發數的兩次重複，`runs diff` 印出 `identical`；同一次掃描中兩個不同併發數的執行，`runs diff` 只印出 `workload.load.concurrency` 一行。
 
@@ -2323,7 +2331,7 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
 
 `push.sh` 以 git bundle 經 SSH 傳送 HEAD，VM 不需要 GitHub 憑證，VM 上的 run record 記錄的 commit 與本機相同。未 commit 的修改不會送出。VM 上被忽略的目錄（`.engines`、`runs`、`.server`）保留。
 
-`pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫；`runs/` 是 symlink 時解到它指向的資料夾，symlink 保留；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`，embedding 與重排序伺服器的 manifest 存成 `.server/gcp-embedding-manifest.json` 與 `.server/gcp-reranker-manifest.json`。每份 run record 已含它用到的伺服器的 manifest；`eval-misses`、`eval-answers` 等離線指令讀段落文字時讀本機的 `.rag/`，`pull.sh` 不寫入 `.rag/`。
+`pull.sh` 把 VM 的 run 解到本機的 `runs/`，已存在的 run 不覆寫，`bench-cuda.sh` 的紀錄解到 `.server/gcp-bench/`；`runs/` 是 symlink 時解到它指向的資料夾，symlink 保留；VM 的 `.server/manifest.json` 存成本機的 `.server/gcp-manifest.json`，embedding 與重排序伺服器的 manifest 存成 `.server/gcp-embedding-manifest.json` 與 `.server/gcp-reranker-manifest.json`。每份 run record 已含它用到的伺服器的 manifest；`eval-misses`、`eval-answers` 等離線指令讀段落文字時讀本機的 `.rag/`，`pull.sh` 不寫入 `.rag/`。
 
 `start.sh` 的開機規則（2026-12-05 起）：
 
@@ -3193,7 +3201,26 @@ scripts/gcp/ssh.sh --tunnel
 uv run sweep --model Qwen/Qwen2.5-7B-Instruct --server-manifest .server/gcp-manifest.json
 ```
 
-量完以 `scripts/gcp/pull.sh` 拷回 VM 上的 run，再用 `runs compare` 比較。表頭的 `hardware`、`backend`、`weights` 與 `client` 幾列標明兩邊的硬體、運算後端、權重的量化格式，以及從哪台機器量測。
+量完以 `scripts/gcp/pull.sh` 拷回 VM 上的 run，再用 `runs compare` 比較。
+
+`scripts/bench-cuda.sh` 在 VM 上一次量一組引擎與模型：啟動 server、等它回應、送一個暖機請求、以預設參數執行 `sweep`，最後停止 server。
+
+```bash
+scripts/bench-cuda.sh vllm Qwen/Qwen2.5-14B-Instruct-AWQ
+scripts/bench-cuda.sh sglang Qwen/Qwen2.5-14B-Instruct-AWQ
+scripts/bench-cuda.sh sglang Qwen/Qwen2.5-14B-Instruct-AWQ -- --mem-fraction-static 0.80
+```
+
+- **紀錄**：寫在 `.server/bench/<UTC 時間>-<引擎>-<模型名>/`。
+  - `serve.log`：server 從下載到關閉的輸出。
+  - `sweep.log`：`sweep` 的輸出。
+  - `bench.txt`：每行一項 `key: value`，依序是指令、就緒時間與花了幾秒、暖機後、掃描後與停止後的 GPU 記憶體用量、server 自己記錄的權重、KV 快取與載入時間（`load` 行）、sweep id、`sweep` 的結束碼與 `outcome`。
+- **啟動失敗**：server 在就緒前結束，或超過 `--ready-timeout`（預設 1200 秒）仍未回應時，`outcome` 寫明是哪一種，並從 `serve.log` 判斷原因（GPU 記憶體不足，或沒有記憶體可給 KV 快取），紀錄保留，結束碼為 1。
+- **其他行為**：
+  - `--` 之後的參數原樣交給引擎。
+  - port（環境變數 `BENCH_PORT`，預設 8000）已有 server 回應時不啟動。
+  - 不論腳本怎麼結束都會停止 server：先送 SIGTERM，60 秒後送 SIGKILL。
+- **拷回**：`pull.sh` 把 VM 的 `.server/bench/` 拷到本機的 `.server/gcp-bench/`，已有的不覆寫。表頭的 `hardware`、`backend`、`weights` 與 `client` 幾列標明兩邊的硬體、運算後端、權重的量化格式，以及從哪台機器量測。
 
 #### 2026-11-29 的結果
 
@@ -3260,6 +3287,16 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 `tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、寬字表包含舊表與已知漏掉的字而不含台灣也寫的字、大陸用語兩種寫法都認且阻擋詞擋住跨詞的子字串、題庫的繁體中文題與 system message 沒有寬字表的字也沒有明確用語、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
 
 `tests/test_rag_judge.py` 檢查 judge 回覆的嚴格解析（只有剛好兩行的格式通過）、由各事實的判斷推得回答結果（含只有放棄句子、生成失敗與 `malformed`）、Cohen's kappa、標註集的每一類錯誤、以標註評分時略過程式判斷的放棄回答並拒絕回答不同的 judge 執行，並以假的 judge server 跑過 `eval-judge`：每個事實問一次、不問只有放棄句子的回答、繁體中文題用原題的英文事實、`malformed` 的原始回覆照樣記錄、以及 `--against` 比較同一次執行時判斷全部相同。
+
+`tests/test_bench_cuda.py` 以假的引擎（`tests/fake_engine_server.py`，回應 OpenAI 相容的 API 與 vLLM 或 SGLang 回報 KV 快取的方式，並印出引擎啟動時的記錄行）、假的 serve 腳本、假的 `uv` 與假的 `nvidia-smi` 檢查 `scripts/bench-cuda.sh`：
+
+- 啟動與量測的指令，以及 `--` 之後的參數交給引擎；
+- `bench.txt` 的內容，以及 run record 中的 `kv_cache`；
+- 載入時記憶體不足與沒有記憶體給 KV 快取時，記下的原因；
+- 一直沒有回應的 server 在逾時後被停止；
+- port 已被占用時什麼都不啟動。
+
+`tests/test_kv_cache.py` 檢查兩種引擎回報 KV 快取的解析，以及兩者都查不到時的 unknown。
 
 `tests/test_torch_memory_fraction.py` 以假的 `torch` 套件在子行程中檢查 `scripts/torch-memory-fraction/sitecustomize.py`：設定 `TORCH_CUDA_MEMORY_FRACTION` 時，份額在 CUDA 初始化時才設定，而不是在匯入時；沒設定時不匯入 Torch；值不在 0 到 1 之間或無法匯入 Torch 時行程結束，不會在沒有上限的情況下啟動。`tests/test_run_record.py` 另檢查 `infinity-cuda` 的 manifest 記錄 backend `cuda` 與這個變數。
 

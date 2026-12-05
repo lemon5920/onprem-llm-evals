@@ -283,3 +283,20 @@ def test_pull_keeps_a_runs_symlink_and_the_runs_already_here(gcp, tmp_path):
     assert (elsewhere / "old" / "run.json").read_text() == "here"
     assert (elsewhere / "new" / "run.json").read_text() == "from the VM"
     assert "runs: 1 new" in result.stdout
+
+
+def test_pull_copies_the_bench_logs_without_overwriting(gcp, tmp_path):
+    vm_bench = tmp_path / "vm" / "onprem-llm-evals" / ".server" / "bench"
+    for name in ("20261206T100000Z-vllm-m", "20261206T110000Z-sglang-m"):
+        (vm_bench / name).mkdir(parents=True)
+        (vm_bench / name / "bench.txt").write_text("outcome: measured\n")
+    here = tmp_path / ".server" / "gcp-bench" / "20261206T100000Z-vllm-m"
+    here.mkdir(parents=True)
+    (here / "bench.txt").write_text("kept\n")
+    state = {**stopped_vm(), "vm_home": str(tmp_path / "vm")}
+    state["instances"][HOME]["status"] = "RUNNING"
+    result = gcp("pull.sh", state=state)
+    assert result.returncode == 0, result.stderr
+    assert (here / "bench.txt").read_text() == "kept\n"
+    assert (tmp_path / ".server" / "gcp-bench" / "20261206T110000Z-sglang-m" / "bench.txt").exists()
+    assert "bench: 2 in" in result.stdout
