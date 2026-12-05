@@ -105,11 +105,20 @@ def strategy_from_args(args: argparse.Namespace) -> Strategy:
     )
 
 
+def _add_repetition_penalty_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--repetition-penalty", type=float, metavar="FLOAT",
+        help="send this repetition_penalty with every request (default: not sent, so the server's default "
+             "applies; vLLM takes it from the model's generation_config.json, which the server manifest records)",
+    )
+
+
 def _add_generation_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--base-url", default=chat.DEFAULT_BASE_URL)
     parser.add_argument("--model", default=chat.DEFAULT_MODEL)
     parser.add_argument("--max-tokens", type=int, default=generation_eval.DEFAULT_MAX_TOKENS)
     parser.add_argument("--temperature", type=float, default=0.0)
+    _add_repetition_penalty_flag(parser)
     parser.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     parser.add_argument(
         "--depth", type=int, default=PIPELINE_DEPTH,
@@ -300,6 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
     judge_parser.add_argument("--base-url", default=chat.DEFAULT_BASE_URL)
     judge_parser.add_argument("--model", required=True, help="the judge model, as the server names it")
     judge_parser.add_argument("--max-tokens", type=int, default=judge.DEFAULT_MAX_TOKENS)
+    _add_repetition_penalty_flag(judge_parser)
     judge_parser.add_argument(
         "--control", type=Path,
         help=f"also judge these mismatched pairs, whose right verdict is not_stated, e.g. questions/{judge.CONTROL_NAME}",
@@ -433,7 +443,7 @@ def _questions(args: argparse.Namespace) -> int:
 async def _judge(args: argparse.Namespace, transport: httpx.AsyncBaseTransport | None) -> int:
     settings = judge.JudgeSettings(
         generation_run=args.generation_run, facts=args.facts, model=args.model, max_tokens=args.max_tokens,
-        control=args.control,
+        control=args.control, repetition_penalty=args.repetition_penalty,
     )
     async with http_client(args.base_url, transport) as client:
         return await judge.judge(settings, client, args.server_manifest, args.runs_dir)
@@ -489,6 +499,7 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                             question=args.question, k=args.k, corpus=args.corpus, rag_dir=args.rag_dir,
                             collection=args.collection, model=args.model, max_tokens=args.max_tokens,
                             temperature=args.temperature, strategy=strategy, depth=args.depth,
+                            repetition_penalty=args.repetition_penalty,
                         )
                         return await ask(
                             settings, llm_client, embed_client, qdrant_client,
@@ -498,6 +509,7 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                         bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, model=args.model,
                         strategy=strategy, k=args.k, scope=args.scope, depth=args.depth,
                         max_tokens=args.max_tokens, temperature=args.temperature,
+                        repetition_penalty=args.repetition_penalty,
                     )
                     return await generation_eval.evaluate(
                         settings, llm_client, embed_client, qdrant_client,

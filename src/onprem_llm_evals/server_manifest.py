@@ -143,7 +143,11 @@ def build(engine_key: str, model: str, argv: list[str]) -> dict[str, Any]:
         "engine": {"name": spec.engine, "version": packages[spec.engine]},
         "backend": {"name": spec.backend.name, "version": spec.backend.version()},
         "packages": packages,
-        "model": {"id": model, "snapshot": _model_snapshot(model, argv)},
+        "model": {
+            "id": model,
+            "snapshot": _model_snapshot(model, argv),
+            "generation_config": describe_generation_config(spec.engine, model, argv),
+        },
         "launch": {"argv": argv, "env": _runtime_env(spec.env_prefixes)},
         "hardware": describe_hardware(),
         "os": describe_os(),
@@ -239,18 +243,16 @@ def _package_version(name: str) -> str | None:
         return None
 
 
-def _model_snapshot(model: str, argv: list[str]) -> dict[str, Any]:
-    """Revision and quantization of the weights the engine will load.
+def _snapshot_dir(model: str, argv: list[str]) -> tuple[Path, str | None] | str:
+    """The directory of the weights the engine will load and its revision, or why it is not found.
 
     Read from the local Hugging Face cache layout, which is what the engine
     resolves the model id against when it starts.
     """
     local = Path(model)
     if local.is_dir():
-        return _read_config(local / "config.json", revision=None)
-
-    hub = _hf_hub_cache()
-    repo_dir = hub / ("models--" + model.replace("/", "--"))
+        return local, None
+    repo_dir = _hf_hub_cache() / ("models--" + model.replace("/", "--"))
     requested = flag_value(argv, "--revision") or "main"
     ref = repo_dir / "refs" / requested
     if ref.is_file():
@@ -258,8 +260,102 @@ def _model_snapshot(model: str, argv: list[str]) -> dict[str, Any]:
     elif (repo_dir / "snapshots" / requested).is_dir():
         revision = requested
     else:
-        return unknown(f"revision {requested!r} of {model} not in local Hugging Face cache")
-    return _read_config(repo_dir / "snapshots" / revision / "config.json", revision=revision)
+        return f"revision {requested!r} of {model} not in local Hugging Face cache"
+    return repo_dir / "snapshots" / revision, revision
+
+
+def _model_snapshot(model: str, argv: list[str]) -> dict[str, Any]:
+    """Revision and quantization of the weights the engine will load."""
+    found = _snapshot_dir(model, argv)
+    if isinstance(found, str):
+        return unknown(found)
+    directory, revision = found
+    return _read_config(directory / "config.json", revision=revision)
+
+
+# The request fields vLLM 0.33.0 fills from the generation config when a request leaves them
+# out (`ModelConfig.get_diff_sampling_param`, vllm/config/model.py); `max_new_tokens` becomes `max_tokens`.
+VLLM_SAMPLING_FIELDS = (
+    "repetition_penalty", "presence_penalty", "frequency_penalty", "temperature",
+    "top_k", "top_p", "min_p", "max_new_tokens", "skip_special_tokens",
+)
+
+
+def describe_generation_config(engine: str, model: str, argv: list[str]) -> dict[str, Any]:
+    """The generation config the engine reads at start and, for vLLM, the defaults it applies to a request.
+
+    `launch` holds the two vLLM flags that decide it (`--generation-config`, default `auto`: the model's
+    own file; `vllm`: none; else a folder) and `--override-generation-config`. `file` is the
+    `generation_config.json` the engine reads, as it is on disk. `server_defaults` is what vLLM 0.33.0
+    fills into a request that leaves a field out, worked out as `get_diff_sampling_param` does it, with
+    the engine's own transformers; no vLLM API reports it.
+    """
+    source = flag_value(argv, "--generation-config") or "auto"
+    override_text = flag_value(argv, "--override-generation-config")
+    described: dict[str, Any] = {
+        "launch": {"generation_config": source, "override_generation_config": override_text},
+    }
+    if source == "vllm":
+        directory: Path | None = None
+        described["file"] = None
+    else:
+        found = (Path(source), None) if source != "auto" else _snapshot_dir(model, argv)
+        if isinstance(found, str):
+            directory = None
+            described["file"] = unknown(found)
+        else:
+            directory = found[0]
+            described["file"] = _read_json(directory / "generation_config.json")
+    if engine != "vllm":
+        described["server_defaults"] = unknown(f"not worked out for {engine}")
+        return described
+    try:
+        override = json.loads(override_text) if override_text else {}
+    except ValueError as error:
+        described["server_defaults"] = unknown(f"--override-generation-config is not JSON: {error}")
+        return described
+    described["server_defaults"] = vllm_server_defaults(directory, override)
+    return described
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    """A JSON file as it is, None when it does not exist (vLLM then uses its own defaults)."""
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        return unknown(f"{path.name} unreadable: {type(error).__name__}")
+
+
+def vllm_server_defaults(directory: Path | None, override: dict[str, Any],
+                         diff: Callable[[Path], dict[str, Any]] | None = None) -> dict[str, Any]:
+    """vLLM's `get_diff_sampling_param`: the generation config's fields that differ from transformers'
+    `GenerationConfig` defaults (`to_diff_dict`), updated by the override, kept to the sampling fields.
+    `directory` None is `--generation-config vllm`."""
+    if directory is None:
+        config: dict[str, Any] = {}
+    else:
+        try:
+            config = dict((diff or _transformers_diff)(directory))
+        except ImportError:
+            return unknown("transformers is not importable in the engine's environment")
+    config.update(override)
+    defaults = {name: config[name] for name in VLLM_SAMPLING_FIELDS if config.get(name) is not None}
+    if "max_new_tokens" in defaults:
+        defaults["max_tokens"] = defaults.pop("max_new_tokens")
+    return defaults
+
+
+def _transformers_diff(directory: Path) -> dict[str, Any]:
+    """The generation config as vLLM's `try_get_generation_config` loads it, `to_diff_dict()`: the file,
+    or without one a config built from config.json (`GenerationConfig.from_model_config`)."""
+    # The engine's environment has transformers; the client never calls this.
+    from transformers import GenerationConfig, PretrainedConfig
+
+    if (directory / "generation_config.json").is_file():
+        return GenerationConfig.from_pretrained(str(directory)).to_diff_dict()
+    return GenerationConfig.from_model_config(PretrainedConfig.from_pretrained(str(directory))).to_diff_dict()
 
 
 def _read_config(path: Path, *, revision: str | None) -> dict[str, Any]:

@@ -39,7 +39,7 @@ from typing import Any
 import httpx
 
 from onprem_llm_evals import jsonl
-from onprem_llm_evals.chat import ChatRequest, call, describe_server
+from onprem_llm_evals.chat import ChatRequest, call, describe_server, sampling_options
 from onprem_llm_evals.rag import prompt
 from onprem_llm_evals.rag.generation_eval import _groups, read_generation_run
 from onprem_llm_evals.rag.retrieval_eval import table
@@ -148,6 +148,7 @@ class JudgeSettings:
     model: str
     max_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float = 0.0
+    repetition_penalty: float | None = None  # sent only when given
     # Mismatched (answer, fact) pairs whose right verdict is not_stated.
     control: Path | None = None
 
@@ -187,7 +188,8 @@ async def judge(
         raise ValueError(f"the judge server serves {[m.get('id') for m in served]}, not {settings.model!r}; pass --model")
     tracer = Tracer()
     request = ChatRequest(model=settings.model, messages=[], max_tokens=settings.max_tokens,
-                          temperature=settings.temperature, stream=True)
+                          temperature=settings.temperature, stream=True,
+                          options=sampling_options(settings.repetition_penalty))
     results = []
     generated = generation["results"]["questions"]
     for number, q in enumerate(generated, start=1):

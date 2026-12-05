@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from onprem_llm_evals import jsonl
-from onprem_llm_evals.chat import ChatRequest, call, describe_server, request_result
+from onprem_llm_evals.chat import ChatRequest, call, describe_server, sampling_options, request_result
 from onprem_llm_evals.host import memory_free_percent, swap_usage
 from onprem_llm_evals.load import percentile
 from onprem_llm_evals.rag import embed, language, prompt, qdrant, rerank, score, stages
@@ -75,6 +75,7 @@ class GenerationSettings:
     depth: int = DEFAULT_DEPTH
     max_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float = 0.0
+    repetition_penalty: float | None = None  # sent only when given
 
 
 def _host() -> dict[str, Any]:
@@ -136,7 +137,7 @@ async def evaluate(
     )
     request = ChatRequest(
         model=settings.model, messages=[], max_tokens=settings.max_tokens,
-        temperature=settings.temperature, stream=True,
+        temperature=settings.temperature, stream=True, options=sampling_options(settings.repetition_penalty),
     )
     results, roots = [], []
     for number, entry in enumerate(entries, start=1):

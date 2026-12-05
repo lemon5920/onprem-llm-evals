@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from onprem_llm_evals.chat import ChatRequest, call, describe_server, request_result
+from onprem_llm_evals.chat import ChatRequest, call, describe_server, sampling_options, request_result
 from onprem_llm_evals.rag import embed, prompt, qdrant, rerank, stages
 from onprem_llm_evals.rag.index import read_index
 from onprem_llm_evals.rag.strategies import POINT_FIELDS, Retriever, Strategy
@@ -48,6 +48,7 @@ class AskSettings:
     temperature: float
     strategy: Strategy = Strategy()
     depth: int = DEFAULT_DEPTH
+    repetition_penalty: float | None = None  # sent only when given
 
 
 def check_embedding_server(index: dict[str, Any], server: dict[str, Any]) -> None:
@@ -257,6 +258,7 @@ async def ask(
             max_tokens=settings.max_tokens,
             temperature=settings.temperature,
             stream=True,
+            options=sampling_options(settings.repetition_penalty),
         )
         print("Answer:")
         result = await call(

@@ -1188,3 +1188,21 @@ def test_search_docs_returns_the_passages_rag_ask_retrieves(workspace, capsys):
     described = docs.describe()
     assert described["retrieval"]["strategy"] == record["workload"]["retrieval"]["strategy"]
     assert described["collection"] == "rag-baseline" and described["rerank_cache"] == "on"
+
+
+def test_eval_generation_sends_and_records_a_repetition_penalty_only_when_given(workspace, capsys):
+    servers = Servers()
+    servers.answer = GENERATED.__getitem__
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+
+    _, default, _ = eval_generation(workspace, servers, "-k", "2")
+    assert "repetition_penalty" not in default["workload"]["request"]
+    assert servers.chat_bodies and all("repetition_penalty" not in body for body in servers.chat_bodies)
+    servers.chat_bodies.clear()
+
+    code, record, _ = eval_generation(workspace, servers, "-k", "2", "--repetition-penalty", "1.0")
+    assert code == 0
+    assert record["workload"]["request"]["repetition_penalty"] == 1.0
+    assert servers.chat_bodies and all(body["repetition_penalty"] == 1.0 for body in servers.chat_bodies)
+    capsys.readouterr()

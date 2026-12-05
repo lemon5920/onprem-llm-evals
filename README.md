@@ -164,11 +164,35 @@ Server manifest 的欄位：
 | `schema_version`、`started_at` | 格式版本、啟動時間（UTC） |
 | `engine`、`backend`、`packages` | 引擎名稱與版本、運算後端名稱與版本（`mlx` 與 MLX 版本，或 `cuda` 與 Torch 編譯時的 CUDA 版本）、相關套件的版本 |
 | `model.id`、`model.snapshot` | 模型 id，以及本機 Hugging Face 快取中的 revision、`quantization` 與 `torch_dtype` |
+| `model.generation_config` | 引擎啟動時讀的生成設定與它套用的取樣預設值，見下面的[取樣參數的預設值](#取樣參數的預設值)；2026-12-05 之前的 manifest 沒有這個欄位 |
 | `launch.argv` | 完整的啟動指令，執行檔記為 `vllm` 或 `python`，不含本機路徑 |
 | `launch.env` | 選擇引擎 runtime 的環境變數：vLLM-Metal 的 `VLLM_METAL_*`，SGLang 的 `SGLANG_USE_MLX` 與 `SGLANG_MLX_*`；CUDA 上的 `CUDA_VISIBLE_DEVICES` 與 `VLLM_ATTENTION_BACKEND` 或 `SGLANG_ATTENTION_BACKEND` |
 | `hardware`、`os` | Server 所在機器的硬體與作業系統。macOS 記晶片與統一記憶體；Linux 記 CPU、記憶體，以及 `nvidia-smi` 回報的驅動版本、CUDA 版本、GPU 型號與 VRAM |
 
 Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 server：`launch.argv` 的 `--port` 必須等於連線的 port，`model.id` 必須出現在 `/v1/models`，引擎的長度旗標（vLLM 的 `--max-model-len`、SGLang 的 `--context-length`）必須等於 `/v1/models` 回報的 `max_model_len`。`engine.name` 不是已知引擎時也視為不符。檔案不存在、無法解析或任一項不符時，manifest 記為未知並附上原因，終端機印出警告。
+
+#### 取樣參數的預設值
+
+請求沒有帶的取樣欄位由 server 決定。vLLM 0.33.0 預設（`--generation-config auto`）讀模型自己的 `generation_config.json`，把其中與 transformers `GenerationConfig` 預設值不同的取樣欄位（`repetition_penalty`、`presence_penalty`、`frequency_penalty`、`temperature`、`top_k`、`top_p`、`min_p`、`max_new_tokens`、`skip_special_tokens`）當成每個請求的預設值。請求帶了的欄位以請求為準。依據是 vLLM 0.33.0 的原始碼：`vllm/config/model.py` 的 `ModelConfig.get_diff_sampling_param`，與 `chat_completion/protocol.py` 的 `to_sampling_params`（優先順序是請求、server 的預設、OpenAI 的預設）。
+
+- `--generation-config vllm` 不讀這個檔，只用 vLLM 自己的預設；給一個資料夾時讀那個資料夾的檔。
+- `--override-generation-config '{...}'` 蓋過檔中的值。
+- 模型沒有這個檔時，vLLM 由 `config.json` 建一個（`GenerationConfig.from_model_config`）。
+- 例如 `Qwen/Qwen2.5-7B-Instruct` 的檔有 `repetition_penalty` 1.05。temperature 0 時 `top_p`、`top_k` 不起作用，但 `repetition_penalty` 仍然套用。vLLM 啟動時在 log 印一行 `Default vLLM sampling parameters have been overridden by ...`，列出這些值。
+
+沒有 API 回報這些預設值：`/v1/models` 不含它們；開發模式的 `/server_info` 回報的是設定本身（`generation_config` 與 `override_generation_config`），不是算出來的值。所以 server manifest 的 `model.generation_config` 由啟動腳本在啟動引擎之前，以引擎環境的 Python 記下：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `launch` | `--generation-config` 的值（沒給時是 `auto`）與 `--override-generation-config` 的原文（沒給時是 null） |
+| `file` | 引擎會讀的 `generation_config.json` 的原文：`auto` 時是本機 Hugging Face 快取中這個 revision 的檔，資料夾時是那個資料夾的檔。`vllm`、或模型沒有這個檔時是 null |
+| `server_defaults` | vLLM 套用到請求的預設值，照 `get_diff_sampling_param` 的算法，以引擎環境的 transformers 算出（`to_diff_dict`、只留取樣欄位、套用 override、`max_new_tokens` 改名為 `max_tokens`）。只對 vLLM 算；SGLang 記為 `unknown` |
+
+`server_defaults` 是 client 端照 vLLM 原始碼重算的結果，不是引擎回報的值。要核對時，看 server log 中上面那一行。
+
+**請求中明確送出**：`rag ask`、`rag eval-generation` 與 `rag eval-judge` 的 `--repetition-penalty` 在每個請求帶 `repetition_penalty`，記在 `workload.request`。預設不送，請求與加入這個旗標之前逐字相同。只加了這個欄位，因為各執行都以 temperature 0 生成，`top_p`、`top_k`、`min_p` 不起作用，`temperature` 本來就明確送出。
+
+**舊紀錄**：沒有 `model.generation_config` 的 manifest（2026-12-05 之前），以及 `workload.request` 沒有 `repetition_penalty` 的紀錄，代表套用 server 的預設，值沒有記錄。2026-12-05 之前 VM 上的生成評測與 judge 都屬於這一種；依 vLLM 的行為，用的是各模型 `generation_config.json` 的值，但紀錄本身無法證明這一點。
 
 `trace.jsonl` 每行是一個 span，欄位是 `trace_id`、`span_id`、`parent_id`、`name`、`start_time`、`end_time`、`start_ns`、`end_ns`、`status`、`attributes` 與 `events`。一個請求是一棵 span 樹：
 
@@ -554,6 +578,7 @@ uv run rag ask "如何限制容器可以使用的 CPU 與記憶體？" --corpus 
 | `--model` | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
+| `--repetition-penalty` | 不送（請求沒有 `repetition_penalty` 欄位，套用 server 的預設）；給了就在每個請求帶這個值，見[取樣參數的預設值](#取樣參數的預設值) |
 | `--server-manifest` | `.server/manifest.json` |
 
 檢索與 `rag eval-retrieval` 共用同一個 `Retriever`，策略旗標（`--rerank-top`、`--rrf-k`、`--bm25-k1`、`--bm25-b`、`--reranker-base-url`、`--reranker-model`、`--reranker-manifest`、`--rerank-cache`、`--no-rerank-cache`）的意思見「檢索策略」。重排序開啟時需要重排序伺服器（port 8002）；`--strategy dense --no-rerank` 是原本的行為（Qdrant 精確搜尋）。其餘的 `--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
@@ -1051,6 +1076,7 @@ uv run rag eval-generation --scope all -k 8
 | `--scope` | `corpus`（只從題目的語料檢索）；`all` 不限語料 |
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
+| `--repetition-penalty` | 不送（請求沒有 `repetition_penalty` 欄位，套用 server 的預設）；給了就在每個請求帶這個值，見[取樣參數的預設值](#取樣參數的預設值) |
 | `--bank` | `questions/retrieval.jsonl` |
 
 其餘旗標與 `rag ask` 相同。`--no-rerank-cache` 讓每一對都送給重排序伺服器；量耗時的執行要用它，因為快取命中的時間不是重排序的時間。
@@ -1065,7 +1091,7 @@ uv run rag eval-generation --scope all -k 8
 | `workload.questions`、`workload.index` | 與 `eval-retrieval` 相同 |
 | `workload.retrieval` | `depth`、distance、搜尋參數、問題的前綴、策略與設定、`k`、範圍（`scope`：名稱與意思）；重排序時另有 `rerank_cache`（`on` 或 `off`）。檢索結果不受快取影響，但 `rerank_ms` 受影響，所以與 `eval-retrieval` 不同，這裡把它當成 workload 的設定，`runs diff` 會顯示 |
 | `workload.prompt` | 與 `rag ask` 相同 |
-| `workload.request` | 生成請求的參數（模型、`max_tokens`、`temperature`、串流） |
+| `workload.request` | 生成請求的參數（模型、`max_tokens`、`temperature`、串流；有 `--repetition-penalty` 時另有 `repetition_penalty`） |
 | `workload.concurrency` | 1：一次一題 |
 | `workload.scoring` | 「段落含有答案」的定義、答案集合的定義、每項確定性檢查的定義、簡體字表的字數 |
 | `observations.memory` | 開始時、每 25 題與結束時的可用記憶體百分比與 swap 用量；是觀察值，`runs diff` 不比對 |
@@ -1145,7 +1171,7 @@ uv run rag eval-judge-report <judge_run> --against <另一次 judge_run>
 uv run rag eval-answers <generation_run> --judge <judge_run> --outcome wrong --hit yes
 ```
 
-`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，回覆必須剛好是兩行：
+`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，`--repetition-penalty` 預設不送（見[取樣參數的預設值](#取樣參數的預設值)），回覆必須剛好是兩行：
 
 ```
 VERDICT: STATED 或 NOT_STATED 或 CONTRADICTED

@@ -278,3 +278,24 @@ def test_eval_judge_refuses_a_model_the_server_does_not_serve(tmp_path, capsys):
 
     assert code == 2 and not server.bodies
     assert "not 'other/model'" in capsys.readouterr().err
+
+
+def test_eval_judge_sends_and_records_a_repetition_penalty_only_when_given(tmp_path, capsys):
+    facts = tmp_path / "facts.jsonl"
+    facts.write_text(json.dumps({"id": "a", "facts": [{"fact": "Fact a0."}]}) + "\n")
+    runs = tmp_path / "runs"
+    gen = write_generation_run(runs, [generated("a", "Answer a [1].")])
+    for extra, sent in (((), None), (("--repetition-penalty", "1.0"), 1.0)):
+        server = FakeJudge({"Fact a0.": "VERDICT: STATED\nREASON: yes"})
+        before = set(runs.iterdir())
+        code = cli.main(["eval-judge", gen, "--model", JUDGE_MODEL, "--facts", str(facts), "--runs-dir", str(runs),
+                         "--server-manifest", str(tmp_path / "none.json"), *extra],
+                        transport=httpx.MockTransport(server.handle))
+        assert code == 0
+        (run_dir,) = set(runs.iterdir()) - before
+        request = json.loads((run_dir / "run.json").read_text())["workload"]["request"]
+        assert request.get("repetition_penalty") == sent
+        assert [body.get("repetition_penalty") for body in server.bodies] == [sent]
+        if sent is None:
+            assert "repetition_penalty" not in request and "repetition_penalty" not in server.bodies[0]
+    capsys.readouterr()
