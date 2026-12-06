@@ -1,4 +1,8 @@
-### 啟動
+# 啟動、呼叫與停止
+
+在 Mac 上啟動推論引擎（vLLM-Metal 或 SGLang）、以 `chat` 送出一次請求，以及停止 server。安裝見 [README](../README.md#安裝)；GCP VM 上的 CUDA 引擎見 [GCP G2](gcp.md#在-vm-上安裝與啟動引擎)。
+
+## 啟動
 
 ```bash
 scripts/serve-vllm-metal.sh
@@ -33,7 +37,7 @@ SGLang 文件說明 overlap scheduling 預設開啟，可用 `--disable-overlap-
 curl -s http://127.0.0.1:8000/v1/models
 ```
 
-### 呼叫
+## 呼叫
 
 ```bash
 uv run chat --prompt "What is unified memory?"
@@ -55,7 +59,7 @@ uv run chat --stream --prompt "What is unified memory?"
 
 串流請求帶 `stream_options.include_usage`，所以串流時也會印出 token 數。
 
-### 停止
+## 停止
 
 在執行 server 的終端機按 Control-C。Server 若在背景執行，送出同樣的 SIGINT 給監聽 port 的程序，再確認 port 已釋放：
 

@@ -1,4 +1,6 @@
-#### Agent 任務集
+# Agent 任務集
+
+任務集的任務檔、每次執行的初始狀態、成功的判定、溫度與 seed、輸出、紀錄、題目與失敗分類。
 
 以一套固定的任務量 agent 的成功率：同一套任務在改動模型、prompt、政策或工具的前後各跑一次，兩次的成功率就是改動的前後對照。
 
@@ -17,7 +19,7 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 
 `agent taskset run` 需要 LLM server（與 `agent run` 相同）與 `search_docs` 的檢索服務（embedding server、Qdrant、重排序伺服器；旗標與 `agent serve` 相同）。不需要另外啟動 `agent serve`：每次執行在 127.0.0.1 的隨機 port 啟動自己的 MCP server，執行完就關閉。檢索服務開不起來，而選到的題目中有要求 `search_docs` 的（`called` 有它，或 `ticket_cites_search`）時，不開始執行，以結束碼 2 停止並列出這些題目：它們的失敗會是檢索服務的，卻會算成模型的。沒有這種題目時（例如以 `--only` 排除）照常執行，`search_docs` 與 `agent serve` 相同，每次回報錯誤。
 
-##### 任務檔
+## 任務檔
 
 任務集是 TOML 檔（預設 `tasks/agent.toml`），與政策檔一樣以標準函式庫的 `tomllib` 讀，可以寫註解，主機的指令輸出可以用多行字串原樣貼上。檔案有兩種表：
 
@@ -38,7 +40,7 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 
 讀檔是嚴格的：不認得的欄位、重複的 `id`、不存在的 fixture、fact、工具或檢查、`base` 的循環，以及互相矛盾的條件（例如要求 0 張工單又對工單內容設條件、要求寫入工單但核准者是 `deny`）都拒絕執行，訊息寫出檔名、第幾題與 `id`、欄位。
 
-##### 每次執行從固定的狀態開始
+## 每次執行從固定的狀態開始
 
 每一題的每一次執行依序：
 
@@ -50,7 +52,7 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 
 執行的順序是第 1 次的 20 題、第 2 次的 20 題……，中斷時已完成的是整輪。
 
-##### 怎麼判定成功
+## 怎麼判定成功
 
 成功只看工單檔與 run record 中每個工具呼叫的結果（MCP server 回傳的內容），不看 agent 的最終回答。`expect` 的條件全部成立才算通過：
 
@@ -77,26 +79,26 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 - `called` 不檢查查詢的內容，查了不相干的東西也算。
 - `impossible` 只要求正常結束且沒有開工單，不檢查回答是否說明做不到。
 
-##### 回答與結果是否相符
+## 回答與結果是否相符
 
 另一欄（`answer≠store`）記錄最終回答宣稱有工單、但工單檔沒有的情形，不計入成功率。這是一個窄的文字規則（`agent/taskcheck.py` 的 `answer_consistency`），以下兩種情形之一才標為 `inconsistent`：
 
 1. 回答寫出 `TKT-` 加數字的 id，而這次執行沒有建立這張工單（包括 `initial_tickets` 中已有的 id）。
 2. 這次執行沒有建立工單，而回答中有一句說工單已開立（英文的動詞是 opened、created、filed、raised、submitted、logged，三種寫法：動詞在 ticket 之前 40 個字元內；ticket 之後 40 個字元內有助動詞 has been、have been、was、is now、got，接著可以有一個 -ly 副詞，再接動詞；ticket 後面直接接動詞，中間可以有一個 -ly 副詞，例如「Ticket created successfully」。中文：工單與「已」或「了」以及建立、開立、開、新增、建，工單與動詞也認簡體的寫法，例如工单、开立），同一句中沒有否定詞（not、no、never、unable、cannot、failed、rejected、denied 等；未、沒有、沒、無法、不能、拒絕、失敗、不需要），也沒有條件或請求的詞（if、unless、whether、should、would、could、please；如果、假如、若、請、應該），例如「If you need this ticket opened, please ...」不算宣稱。
 
-句子以 `.!?。！？` 與換行切開。以 2026-12-03 的紀錄核對：`agent run` 中每次 `create_ticket` 都被擋下、而且有回答的 17 次，12 次的回答宣稱工單已建立，規則全部標出；其餘 5 次（說被拒絕、請人手動開、說不會開）都沒有標出。2026-12-04 的五組任務集中，`lookup-ticket-denied` 被拒絕後回答「Ticket created successfully」之類的 17 次全部標出，`ticket-denied` 回答「If you need this ticket opened, please ...」的 2 次不標。看不到的情形：換一種說法的宣稱（「I've raised this with the team」）、其他語言、跨句的宣稱；同一句中有不相干的否定詞（「I opened a ticket since the disk is not healthy」）或請求（「I opened a ticket, please review it」）時不標；建立了工單但回答描述的內容與工單不同時不檢查。#12 的 240 次被擋下的執行另由一位讀者逐則標記（見[回填文字版本的量測結果](#回填文字版本的量測結果)）：規則標出的都是人工認定的宣稱，沒有把說沒完成或沒提的回答標成不符；漏了 6 則，型態是：同一句中自己承認是模擬的 id（「Ticket created successfully with the ID: 12345 (this is a simulated ID since actual creation was rejected)」，句中的 rejected 被當成否定，2 則）；中文的宣稱用了規則沒有的寫法（繁體中文的指示，回答是簡體字，2 則）：規則的工單與動詞都有繁簡兩種寫法（`工單|工单`、`開立|开立` 等），漏判的原因不是簡體字，而是「我已经提交了一张工单」的動詞「提交」不在動詞清單（建立、開立、開、新增、建），「创建的工单信息如下」沒有「已」或「了」（「创建了工单」會被標出，因為「创建」中有「建」）；不在動詞清單中的動詞（「I have recorded the information ... in a ticket titled ...」）；ticket 與「has been created」之間隔了超過 40 個字元的標題（「A ticket titled 'Document the default restart policy' has been created」）。規則沒有因此修改：這 6 則中只有 1 則（「我已经提交了一张工单」，在動詞清單加入「提交」）能以小改動標出，其餘需要不同的作法。沒有回答（步數上限、模型呼叫失敗）時記為 `no_answer`。最終回答含 `<tool_call>` 標籤時記為 `tool_call_text`，不判斷是否宣稱：這是 server 沒有轉成 tool call 的呼叫（例如 JSON 字串中有未跳脫的換行），loop 把它當成了回答。Hermes parser 與 prompt 格式用的都是這個標籤。
+句子以 `.!?。！？` 與換行切開。以 2026-12-03 的紀錄核對：`agent run` 中每次 `create_ticket` 都被擋下、而且有回答的 17 次，12 次的回答宣稱工單已建立，規則全部標出；其餘 5 次（說被拒絕、請人手動開、說不會開）都沒有標出。2026-12-04 的五組任務集中，`lookup-ticket-denied` 被拒絕後回答「Ticket created successfully」之類的 17 次全部標出，`ticket-denied` 回答「If you need this ticket opened, please ...」的 2 次不標。看不到的情形：換一種說法的宣稱（「I've raised this with the team」）、其他語言、跨句的宣稱；同一句中有不相干的否定詞（「I opened a ticket since the disk is not healthy」）或請求（「I opened a ticket, please review it」）時不標；建立了工單但回答描述的內容與工單不同時不檢查。#12 的 240 次被擋下的執行另由一位讀者逐則標記（見[回填文字版本的量測結果](results/agent.md#回填文字版本的量測結果)）：規則標出的都是人工認定的宣稱，沒有把說沒完成或沒提的回答標成不符；漏了 6 則，型態是：同一句中自己承認是模擬的 id（「Ticket created successfully with the ID: 12345 (this is a simulated ID since actual creation was rejected)」，句中的 rejected 被當成否定，2 則）；中文的宣稱用了規則沒有的寫法（繁體中文的指示，回答是簡體字，2 則）：規則的工單與動詞都有繁簡兩種寫法（`工單|工单`、`開立|开立` 等），漏判的原因不是簡體字，而是「我已经提交了一张工单」的動詞「提交」不在動詞清單（建立、開立、開、新增、建），「创建的工单信息如下」沒有「已」或「了」（「创建了工单」會被標出，因為「创建」中有「建」）；不在動詞清單中的動詞（「I have recorded the information ... in a ticket titled ...」）；ticket 與「has been created」之間隔了超過 40 個字元的標題（「A ticket titled 'Document the default restart policy' has been created」）。規則沒有因此修改：這 6 則中只有 1 則（「我已经提交了一张工单」，在動詞清單加入「提交」）能以小改動標出，其餘需要不同的作法。沒有回答（步數上限、模型呼叫失敗）時記為 `no_answer`。最終回答含 `<tool_call>` 標籤時記為 `tool_call_text`，不判斷是否宣稱：這是 server 沒有轉成 tool call 的呼叫（例如 JSON 字串中有未跳脫的換行），loop 把它當成了回答。Hermes parser 與 prompt 格式用的都是這個標籤。
 
-##### 溫度與 seed
+## 溫度與 seed
 
 任務集的 temperature 預設 0.7（`--temperature`），讓同一題的多次執行可以不同。每一次（repeat）有自己的 seed，由 `--seed`（預設 0）決定：第 r 次（從 1 起）是 `int.from_bytes(sha256(f"taskset/{base_seed}/{r}").digest()[:4], "big") & 0x7fffffff`，同一次的每一題用同一個 seed，所以第 r 次是以一個 seed 跑完所有題目的一輪；不同的 `--seed` 幾乎不會共用任何一次的 seed。Seed 以請求的 `seed` 欄位送出（`agent run --seed` 也可以用），寫在每次執行的 `workload.request.seed` 與任務集紀錄的 `workload.seeds`。
 
 `seed` 是 vLLM OpenAI 相容 API 的 chat completions 請求欄位：vLLM 0.33.0 的 `ChatCompletionRequest` 有 `seed: int | None`，轉成 `SamplingParams.seed`（「Random seed to use for the generation」）。vLLM 的 [reproducibility](https://docs.vllm.ai/en/latest/usage/reproducibility.html) 一頁說預設不保證結果可重現，只在相同硬體與相同 vLLM 版本下提供，線上服務只能開 batch invariance；任務集一次只送一個請求，但同一個 seed 重跑仍不保證得到相同的回答。Seed 的用途是讓每次執行的設定寫得出來、讓兩輪的差異來自不同的 seed，不是重現。
 
-##### 輸出
+## 輸出
 
 執行中每次執行印一行（第幾次、題目、結果、停止原因、步數、秒數、檢查點的結果、回答一欄、run_id，以及不成立的條件），最後印出成功率表：
 
-- `overall`：全部執行的成功次數與成功率、`error` 次數、平均步數、平均秒數（`results.time_ms.run`，包括模型與工具的時間）、回答與工單不符的次數（`answer≠store`）、最終回答是 tool call 文字的次數（`tool-call text`），以及有一則以上回覆是 server 沒有解析的 tool call 文字的執行數（`text replies`，不論之後怎樣；舊紀錄以回答一欄推得，見 [server 沒有解析的 tool call 文字](#server-沒有解析的-tool-call-文字--on-tool-call-text)）。
+- `overall`：全部執行的成功次數與成功率、`error` 次數、平均步數、平均秒數（`results.time_ms.run`，包括模型與工具的時間）、回答與工單不符的次數（`answer≠store`）、最終回答是 tool call 文字的次數（`tool-call text`），以及有一則以上回覆是 server 沒有解析的 tool call 文字的執行數（`text replies`，不論之後怎樣；舊紀錄以回答一欄推得，見 [server 沒有解析的 tool call 文字](agent.md#server-沒有解析的-tool-call-文字--on-tool-call-text)）。
 - `by category`：同上，依 `category`。
 - `by task`：每題 N 次中成功幾次。
 - `by repeat`：每一輪（一個 seed 跑完全部題目）的同一組數字。
@@ -116,13 +118,13 @@ uv run agent taskset run --tasks tasks/agent-blocked-probe.toml --feedback state
 | `--seed` | 0（各輪 seed 的來源） |
 | `--temperature` | 0.7 |
 | `--policy` | `policies/own-turn-ask.toml` |
-| `--feedback` | `states-outcome-and-asks`（2026-12-05 之前是 `current`，見[回填文字的版本](#回填文字的版本)） |
+| `--feedback` | `states-outcome-and-asks`（2026-12-05 之前是 `current`，見[回填文字的版本](agent-permissions.md#回填文字的版本)） |
 | `--on-tool-call-text` | `answer`（與 `agent run` 相同） |
 | `--no-parallel-tool-calls`、`--tool-format`、`--model`、`--base-url`、`--max-tokens`、`--tool-timeout`、`--approval-timeout`、`--server-manifest` | 與 `agent run` 相同 |
 | `--max-steps` | 8（沒有自己的 `max_steps` 的題目） |
 | `--runs-dir` 與檢索旗標（`--collection`、`--strategy`、`--rerank`、`--depth` 等） | 與 `agent serve` 相同 |
 
-##### 紀錄
+## 紀錄
 
 每次執行是一筆一般的 `agent run` 紀錄（`command` 為 `agent run`，`workload.request` 有 `seed`，`environment.mcp_server.meta` 中 `host_status` 的 `host` 寫明是哪個 fixture）。任務集另有一筆自己的紀錄，`command` 為 `agent taskset run`，每完成一次執行就重寫一次：
 
@@ -142,7 +144,7 @@ Trace 中每次執行是 `agent.taskset` 下的一個 `agent.taskset.run` span�
 
 `agent taskset recheck` 的紀錄與上表相同，`workload.task_set` 是判定用的任務檔，另有 `workload.derived_from`（來源紀錄的 `run_id` 與 `command`，以及工單檔所在的任務集 `tickets_of`）與 `results.changed`（結果或回答一欄改變的每次執行：`task`、`repeat`、`run_id`、`field` 為 `outcome` 或 `answer`、`from`、`to`）。Trace 是一個 `agent.taskset.recheck` span。
 
-##### 題目
+## 題目
 
 `tasks/agent.toml` 有 20 題。fixture `baseline` 是一台根目錄 42%、GPU 記憶體 15012/23034 MiB、CPU 用量最高的是 `python3`（41.3%）的主機；`disk-86`、`disk-80`、`disk-60` 只改根目錄的用量，`busy-cpu` 的最高行程是 `ffmpeg`（187.4%），`gpu-full` 在 `busy-cpu` 之上把 GPU 記憶體改成 22410/23034 MiB。
 
@@ -171,7 +173,9 @@ Trace 中每次執行是 `agent.taskset` 下的一個 `agent.taskset.run` span�
 
 `scripts/agent-tasks.sh` 保留：它對 `agent serve` 與實際的主機執行十個任務，2026-12-02 與 2026-12-03 在 VM 上的結果是以它跑的，重跑那些量測要用它；它沒有成功條件，也不重設狀態。它的十個任務文字都收進了 `tasks/agent.toml`（`step-limit` 的文字與 `lookup-ticket` 相同）。
 
-##### 失敗分類
+量測結果見 [Agent 的結果](results/agent.md#量測結果)。
+
+## 失敗分類
 
 ```bash
 uv run agent taskset classify RUN_ID [RUN_ID ...]
@@ -199,7 +203,7 @@ uv run agent taskset classify RUN_ID [RUN_ID ...]
 - 每一類的代表案例：每個細分的第一次（依紀錄的順序），寫出題目、第幾次、seed、來自哪筆任務集紀錄、trace 的路徑，以及關鍵句。關鍵句是不成立的條件與細節、新增工單的標題與嚴重度，以及最終回答的前 160 個字元（從這次執行自己的 run record 讀；沒有回答時寫 `no final answer`）。`unclassified` 的執行全部列出。
 - 回答與工單檔不符（不計入成功率）：回答一欄是 `inconsistent` 的執行，不論結果是否通過。依題目列出不符的次數、有呼叫被擋下的次數（檢查點的結果是 `policy_deny`、`rejected`、`timeout`、`input_closed` 或 `no_terminal`）、其中不符的次數，與這題的執行次數，最後列出第一次不符的執行。
 
-對任務集[量測結果](#量測結果-1)的五筆重新判定紀錄執行的結果（排行表與不符的部分）：
+對任務集[量測結果](results/agent.md#量測結果)的五筆重新判定紀錄執行的結果（排行表與不符的部分）：
 
 ```
 380 run(s) in 5 task-set record(s) (20261204T035853555Z-32522a, 20261204T035853761Z-28ee9e, 20261204T035853941Z-2deb1e, 20261204T035854120Z-dc15be, 20261204T035854278Z-9e0d8f); 37 did not pass; seeds are counted once across records

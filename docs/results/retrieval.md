@@ -1,4 +1,8 @@
-#### 2026-12-01 的基線結果
+# 檢索評測的結果
+
+[檢索評測](../retrieval-eval.md)的量測結果，依日期排序。條件（索引、題庫、策略、`--depth`、答案集合）寫在各節開頭。表中的 run id 是 `runs/<run_id>/` 的目錄名稱（`runs/` 不納入版控）；以 `uv run rag eval-report <run_id>` 可從紀錄重算。
+
+## 2026-12-01 的基線結果
 
 索引 `20261130T175348318Z-440d83`（固定長度切塊、bge-m3、精確搜尋），題庫補上 `pooled` 與 `review` 段落、截短表格列之後（run `20261201T145724998Z-076e2f`），英文原題的嚴格命中：
 
@@ -12,7 +16,7 @@
 
 不限語料時，`lodash` 前 5 名有 47% 來自其他語料，在 k=5 少了 6 題命中；`react-hook-form` 少 2 題；`react` 與 `kubernetes` 不變。在 `corpus` 範圍、k=5，30 組原題與翻譯題中 22 組兩題都命中、1 組只有英文命中、7 組兩題都沒命中，沒有只有中文命中的組。同一題庫跑兩次，排名、分數與指標完全相同。下一節的切塊比較之後，題庫又從新切塊方式的結果補了段落，基線在最終題庫上的分數見下一節。
 
-#### 2026-12-02 的切塊比較
+## 2026-12-02 的切塊比較
 
 三個索引用同樣的四份語料、同樣的 canonical text（三個索引的 `documents/` 逐位元組相同）、同樣的 embedding 與精確搜尋，只有切塊方式不同。`paragraph` 與 `heading` 的上限是 1000 個字元，與基線的長度相同，不重疊。
 
@@ -81,7 +85,7 @@
 
 上面的數字以補段落後、審閱答案等級之前的題庫計算，以全部段落評分（相當於現在的 `--gold all`）；以 `uv run rag eval-report <run> --gold all` 重算這三次執行，結果與上表逐格相同。最終題庫上的結果見下一節。
 
-#### 2026-12-02 的最終結果：四個索引、兩種答案集合
+## 2026-12-02 的最終結果：四個索引、兩種答案集合
 
 第四個索引是 `heading` 加上 `--min-chunk-size 200`（`rag-heading-min200`，建立索引的 run `20261201T164157337Z-c32d92`，24,334 個 chunk，4,578,687 個 token，17.5 分），其餘設定與 `rag-heading` 相同。`rag chunk-stats` 比較：
 
@@ -150,7 +154,7 @@
 
 完整的表：`uv run rag eval-compare <四次 run>` 與 `--gold all`。
 
-#### 2026-12-02 的檢索策略比較
+## 2026-12-02 的檢索策略比較
 
 四個索引（`rag-baseline`、`rag-paragraph`、`rag-heading`、`rag-heading-min200`）各以五種策略評測，`--depth 200`，都以同一份題庫（SHA-256 `f9fdf933…`，460 段，英文題 289 段 `direct`）。題庫在這一輪先從 BM25 與 `hybrid` 的第一次評測補段落（只有 BM25 取到的段落只看它的前 5 名；讀了 2,288 個候選段落，加入 21 段），再從兩種重排序策略的第一次評測補段落（讀了 1,336 個，加入 16 段），全部是 `pooled`、`direct`，每個讀過的段落都記在 `questions/judgements.jsonl`。之後 20 種組合都以最終題庫各跑兩次，兩次的排名與指標完全相同，排名也與各自的第一次評測相同；重排序的兩次都從快取讀出全部分數。
 
@@ -190,7 +194,7 @@
 
 這些 p 值沒有校正多重比較。完整的矩陣（每份語料、兩種範圍、兩種答案集合）記在 PR #22 的說明中；同一批執行可用 `uv run rag eval-compare` 與 `uv run rag eval-paired` 重算。
 
-#### 2026-12-02 在 VM 上重現檢索
+## 2026-12-02 在 VM 上重現檢索
 
 VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-stack-cuda.sh up` 啟動四個伺服器（Qdrant 是 1.20.2 執行檔，build commit `23065a0b` 與 Mac 的 Docker 映像檔相同）。之後以與 Mac 相同的指令 `rag fetch`、建立四個索引（`rag index`、`--chunker paragraph`、`--chunker heading`、`--chunker heading --min-chunk-size 200`），以 `rag eval-retrieval --depth 200 --no-rerank-cache` 跑票 7 的 20 種組合，用 `rag eval-agree` 與 Mac 的最終執行逐個排名比較。
 
@@ -224,6 +228,6 @@ VM 在 us-central1-b，以 `setup-rag-cuda.sh` 從新的映像檔安裝，`rag-s
 
 - BM25 沒有模型，四個索引上與 Mac 完全相同：排名與分數都一樣。
 - `dense` 的 cosine 分數最多差 0.0026，是 bge-m3 在 Mac（vLLM-Metal、MLX、float16）與 L4（vLLM、CUDA、float16）上算出的向量不同；兩個分數很接近的段落因此可能交換名次，所以前 5 名順序相同的排名是 124 到 141 個。重排序的分數（logit）最多差 0.067，p99 不到 0.009。
-- 指標：Mac 的 20 次執行重算的數字與上面「2026-12-02 的檢索策略比較」的表相同；VM 的每一格與 Mac 相差最多一題（英文原題 120 題中的 1 題，0.008），k=5 時每種組合最多 1 題只有一邊命中。
+- 指標：Mac 的 20 次執行重算的數字與上面[「2026-12-02 的檢索策略比較」](#2026-12-02-的檢索策略比較)的表相同；VM 的每一格與 Mac 相差最多一題（英文原題 120 題中的 1 題，0.008），k=5 時每種組合最多 1 題只有一邊命中。
 - 票 7 的結論在 VM 上都成立。重排序在四個索引上都提高命中（`rag-baseline` 的 `dense` 對 `dense+rerank`：`corpus` 範圍 k=5 是 5 比 16，p = 0.027；`all` 範圍 3 比 17，p = 0.003，與 Mac 相同）；`rag-paragraph` 的 `hybrid+rerank` 對 `rag-baseline` 的 `dense` 在 5,000 字元內是 3 比 20 與 4 比 22（Mac 4 比 23），p ≤ 0.001；BM25 單獨使用時比 `dense` 差（`heading` 上 24 比 10，p = 0.024，與 Mac 相同）。只有兩處細節差一題：`heading-min200` 的 `dense` 對 `dense+rerank` 在 `corpus` 範圍是 5 比 12（p = 0.143，Mac 5 比 13，p = 0.096），以及 `rag-paragraph` 的 `dense+rerank` 在 VM 上的 recall@5 是 0.900，比 `hybrid+rerank` 的 0.892 多一題，所以 `hybrid+rerank` 在 VM 上不再是 recall@5 並列最高，MRR 仍是最高。
-- 2026-12-03 VM 在 us-central1-c 重建後再建一次四個索引：文件的 SHA-256、chunk 數與 `verify-search` 都與上面相同，`rag-paragraph` 的 `hybrid+rerank` 與 2026-12-02 在舊 VM 上的執行嚴格名次 150／150 相同（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。
+- 2026-12-03 VM 在 us-central1-c 重建後再建一次四個索引：文件的 SHA-256、chunk 數與 `verify-search` 都與上面相同，`rag-paragraph` 的 `hybrid+rerank` 與 2026-12-02 在舊 VM 上的執行嚴格名次 150／150 相同（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](agent.md#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。

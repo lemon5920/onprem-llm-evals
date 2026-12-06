@@ -1,4 +1,6 @@
-### 執行紀錄
+# 執行紀錄
+
+每次執行寫下的 run record 與 trace，以及 `runs` 指令與取樣參數的預設值。
 
 每次 `chat` 呼叫是一次執行，結束時印出 `run_id` 與目錄。目錄是 `runs/<run_id>/`，裡面有 `run.json`（run record）與 `trace.jsonl`（一行一個 span）。`run_id` 的格式是 `20261115T134042864Z-3fa9c1`，前半是開始時間（UTC，到毫秒），後半是隨機字串，所以依名稱排序就是依時間排序。`runs/` 與 `.server/` 都不納入版控。
 
@@ -40,7 +42,7 @@ Server manifest 的欄位：
 
 Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 server：`launch.argv` 的 `--port` 必須等於連線的 port，`model.id` 必須出現在 `/v1/models`，引擎的長度旗標（vLLM 的 `--max-model-len`、SGLang 的 `--context-length`）必須等於 `/v1/models` 回報的 `max_model_len`。`engine.name` 不是已知引擎時也視為不符。檔案不存在、無法解析或任一項不符時，manifest 記為未知並附上原因，終端機印出警告。
 
-#### 取樣參數的預設值
+## 取樣參數的預設值
 
 請求沒有帶的取樣欄位由 server 決定。vLLM 0.33.0 預設（`--generation-config auto`）讀模型自己的 `generation_config.json`，把其中與 transformers `GenerationConfig` 預設值不同的取樣欄位（`repetition_penalty`、`presence_penalty`、`frequency_penalty`、`temperature`、`top_k`、`top_p`、`min_p`、`max_new_tokens`、`skip_special_tokens`）當成每個請求的預設值。請求帶了的欄位以請求為準。依據是 vLLM 0.33.0 的原始碼：`vllm/config/model.py` 的 `ModelConfig.get_diff_sampling_param`，與 `chat_completion/protocol.py` 的 `to_sampling_params`（優先順序是請求、server 的預設、OpenAI 的預設）。
 
@@ -72,11 +74,11 @@ Client 讀到 manifest 後，以 endpoint 檢查它是否描述正在連線的 s
 **與舊紀錄比較**：
 
 - 新紀錄（送 1.05）與舊紀錄（不送）的請求差一個欄位，`eval-generation-compare` 的 request 一行會顯示。
-- 對 Qwen2.5 的模型（bf16 與 AWQ 的 `generation_config.json` 都是 1.05），vLLM 實際套用的值兩邊相同，所以可以直接比較。bf16 已量過：同一個 server 上送 1.05 與不送的回答 150/150 逐字相同，見[明確送 1.05 與不送](#明確送-105-與不送2026-12-05-量測)。AWQ 沒有量。
+- 對 Qwen2.5 的模型（bf16 與 AWQ 的 `generation_config.json` 都是 1.05），vLLM 實際套用的值兩邊相同，所以可以直接比較。bf16 已量過：同一個 server 上送 1.05 與不送的回答 150/150 逐字相同，見[明確送 1.05 與不送](results/generation.md#明確送-105-與不送2026-12-05-量測)。AWQ 沒有量。
 - 要確認時有兩種方式：看新紀錄 manifest 的 `server_defaults`，或以 `--repetition-penalty server` 在同一個 server 上重跑一次，與送 1.05 的執行比逐字是否相同（`eval-generation-compare`）。
 - 對 `generation_config.json` 沒有 1.05 的模型，兩者不同，不能直接比較。
 
-2026-12-05 在 VM 上的實測（manifest 與啟動訊息的值、1.05 對 1.0）見 [2026-12-05 在 VM 上比較取樣預設值與 AWQ](#2026-12-05-在-vm-上比較取樣預設值與-awq)。
+2026-12-05 在 VM 上的實測（manifest 與啟動訊息的值、1.05 對 1.0）見 [2026-12-05 在 VM 上比較取樣預設值與 AWQ](results/generation.md#2026-12-05-在-vm-上比較取樣預設值與-awq)。
 
 `trace.jsonl` 每行是一個 span，欄位是 `trace_id`、`span_id`、`parent_id`、`name`、`start_time`、`end_time`、`start_ns`、`end_ns`、`status`、`attributes` 與 `events`。一個請求是一棵 span 樹：
 

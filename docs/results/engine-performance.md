@@ -1,4 +1,8 @@
-#### 2026-11-29 的結果
+# 引擎效能的結果
+
+以 [`sweep`](../benchmark.md) 與 `scripts/bench-cuda.sh` 量的 TTFT、decode 速度與吞吐量，依日期排序。M1 Pro 上的比較節錄在[比較兩次掃描](../benchmark.md#比較兩次掃描)。表中的 sweep id 以 `uv run runs compare <sweep_id_a> <sweep_id_b>` 並列；bench 紀錄在 `.server/gcp-bench/`（不納入版控）。
+
+## 2026-11-29 的結果
 
 `workloads/explain-128.toml` 的預設掃描，每格是三次重複的中位數。VM 在 us-central1-c（Iowa）；「Mac 經通道」一列從台灣的 M1 Pro 經 SSH 通道量測，TTFT 含跨太平洋的網路往返。六次掃描都沒有失敗的請求，每個請求都輸出 128 個 token，`finish_reason` 都是 `length`。
 
@@ -13,7 +17,7 @@
 
 同一種權重下兩個引擎的 decode 與吞吐量差距在 1% 以內；AWQ 的 decode 約為 bf16 的 3 倍。Mac（M1 Pro，MLX 4-bit）與 G2 的權重格式不同（MLX 4-bit group 64 對 AWQ 4-bit group 128），比較時要一併說明。在 VM 內量測時，`MEM%` 與 `SWAP_MB` 記為 `unknown`：client 的可用記憶體與 swap 目前只在 macOS 上量。
 
-#### 2026-12-05 的結果：14B AWQ
+## 2026-12-05 的結果：14B AWQ
 
 以 `scripts/bench-cuda.sh` 在 G2（L4）上量 `Qwen/Qwen2.5-14B-Instruct-AWQ`（AWQ 4-bit，group size 128），條件與 2026-11-29 相同：兩個引擎都只指定長度上限 8192，其餘用預設值（vLLM `--gpu-memory-utilization` 0.92；SGLang 自己選的 `mem_fraction_static` 0.684），`workloads/explain-128.toml` 的預設掃描，在 VM 內量測。每個引擎另以同一台主機量一次 7B AWQ 當對照。四次掃描各 12 次執行，都沒有失敗的請求。VM 上的程式是 `8f87043`。
 
@@ -89,7 +93,7 @@
 | 19:54:17、19:58:51 | SGLang 14B AWQ、7B AWQ | 立刻結束（結束碼 1） | 這台 VM 在 2026-12-04 重建後沒有安裝 SGLang：`.engines/sglang-cuda/bin/python not found` |
 | 20:47:52、20:50:04 | SGLang 14B AWQ、7B AWQ | 約 2 分鐘與 1 分 17 秒後結束（結束碼 137） | 載入 AWQ 權重時以 JIT 編譯 `sgl_kernel_jit_awq_marlin_repack`，`ninja` 連結時 `c++: not found` |
 
-- 第一組之後在 northamerica-northeast2-a 安裝 SGLang：VM 上有 `gcc` 12.3.0 與 `/usr/bin/g++-12`，沒有 `g++` 也沒有 `c++`，`apt-get install g++-12` 回報已是最新版，`install-sglang-cuda.sh` 的 `nvcc` 檢查因 `g++: not found` 失敗；手動把 `g++` 連到 `g++-12` 後安裝成功（98 秒），但伺服器啟動時仍因沒有 `c++` 失敗（第二組）；再把 `c++` 連到 `g++` 後兩組都量測成功。現在由 `install-cxx.sh` 建立這兩個連結，`install-sglang-cuda.sh` 與 `bench-cuda.sh` 在開始前以 `check-cxx.sh` 檢查（見[在 VM 上安裝與啟動引擎](#在-vm-上安裝與啟動引擎)）。
+- 第一組之後在 northamerica-northeast2-a 安裝 SGLang：VM 上有 `gcc` 12.3.0 與 `/usr/bin/g++-12`，沒有 `g++` 也沒有 `c++`，`apt-get install g++-12` 回報已是最新版，`install-sglang-cuda.sh` 的 `nvcc` 檢查因 `g++: not found` 失敗；手動把 `g++` 連到 `g++-12` 後安裝成功（98 秒），但伺服器啟動時仍因沒有 `c++` 失敗（第二組）；再把 `c++` 連到 `g++` 後兩組都量測成功。現在由 `install-cxx.sh` 建立這兩個連結，`install-sglang-cuda.sh` 與 `bench-cuda.sh` 在開始前以 `check-cxx.sh` 檢查（見[在 VM 上安裝與啟動引擎](../gcp.md#在-vm-上安裝與啟動引擎)）。
 - 11-29 沒有遇到：當時在 VM 上安裝的是 `g++` 套件（帶進 `g++-11`、`/usr/bin/g++` 與 `c++`，並把 `gcc` 換成 11.4），之後才另裝 `g++-12`；README 當時寫的 `apt-get install g++-<主版本>` 沒有在全新的映像檔上執行過。
 - 這幾次失敗時 `bench.txt` 的 `outcome` 只寫 `see serve.log`：當時 `bench-cuda.sh` 只認得兩種記憶體不足。現在會寫出這兩種原因。
 

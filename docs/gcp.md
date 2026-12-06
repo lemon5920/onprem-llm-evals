@@ -1,8 +1,10 @@
-### GCP G2
+# GCP G2
+
+在 GCP 的 VM 上執行引擎與評測：前置條件、VM 的規格、`scripts/gcp/` 的腳本、安裝與啟動引擎、執行 RAG 評測、計費與關機。在 VM 上量效能見[效能量測](benchmark.md#量測)。
 
 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
 
-#### 前置條件
+## 前置條件
 
 - 已安裝並登入 [gcloud CLI](https://cloud.google.com/sdk/docs/install)，帳號在目標專案有建立 VM 的權限，專案已啟用 Compute Engine API。
 - 專案的 `GPUS_ALL_REGIONS` 與下面每個區域（us-central1、us-east1、us-west1、us-east4、us-west4、northamerica-northeast1、northamerica-northeast2）的 `NVIDIA_L4_GPUS` 配額至少 1。
@@ -16,7 +18,7 @@ export GCP_PROJECT=<project-id>
 export GCP_ACCOUNT=<account-email>
 ```
 
-#### VM 的規格
+## VM 的規格
 
 固定在 `scripts/gcp/common.sh`：
 
@@ -31,7 +33,7 @@ export GCP_ACCOUNT=<account-email>
 | 服務帳號 | 無（`--no-service-account --no-scopes`） |
 | SSH 金鑰 | `block-project-ssh-keys=TRUE`，`gcloud compute ssh` 把金鑰寫進這台執行個體的 metadata，不寫進專案的 metadata |
 
-#### 腳本
+## 腳本
 
 ```bash
 scripts/gcp/create.sh     # 建立並啟動，並設定 120 分鐘後自動關機；已存在時什麼都不做
@@ -79,13 +81,15 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
   - 搬移只認 VM 的第一顆磁碟（開機磁碟）。
   - 新的 zone 中若已有同名、沒有掛載的磁碟（例如在主控台留下的），建立會失敗並停止。
 
+`start.sh` 的實測見 [GCP 操作的實測](results/gcp-operations.md)。
+
 `keepalive.sh 分鐘` 在 VM 上執行 `sudo shutdown -h +分鐘`，取代之前排定的關機，印出 systemd 排定的時間（UTC）。這是防止忘記停機的保險，不依賴本機或任何人還在：時間到時 VM 從系統內關機，執行個體變成 `TERMINATED`，下一次 `start.sh` 或 `stop.sh` 會補記這次停機。`create.sh` 建立成功後與 `start.sh` 啟動後一律設定 120 分鐘，設定失敗時結束碼為 1（VM 仍在執行）。關機前 5 分鐘起 systemd 拒絕新的 SSH 登入。
 
 `job.sh start` 在 VM 的 `~/onprem-llm-evals` 以 `nohup` 執行指令（`uv` 在 `PATH` 上），輸出寫到 `.server/jobs/<名稱>.log`，結束時把結束碼寫到 `.server/jobs/<名稱>.exit`；開始前先以 `--keepalive`（預設 120）重設自動關機，所以比這更久的工作要給更長的時間。同名的工作還在執行時拒絕再啟動。`job.sh wait` 每 60 秒經 SSH 查一次，結束時印出記錄的最後 40 行；VM 連續 5 次沒有回應時（例如已自動關機）結束碼為 3。
 
 第一次執行 `gcloud compute ssh` 時，`gcloud` 會在本機產生 `~/.ssh/google_compute_engine` 金鑰。
 
-#### 在 VM 上安裝與啟動引擎
+## 在 VM 上安裝與啟動引擎
 
 ```bash
 scripts/gcp/ssh.sh
@@ -114,7 +118,7 @@ scripts/serve-sglang-cuda.sh --model Qwen/Qwen2.5-7B-Instruct-AWQ
 
 Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA 版本；`hardware` 是 CPU、記憶體，以及 `nvidia-smi` 回報的驅動版本、驅動支援的 CUDA 版本、每顆 GPU 的型號與 VRAM（MiB）；`launch.env` 只記 `CUDA_VISIBLE_DEVICES` 與選擇 attention backend 的變數。
 
-#### 在 VM 上執行 RAG 評測
+## 在 VM 上執行 RAG 評測
 
 整套 RAG 評測（LLM、embedding、重排序伺服器與 Qdrant）可以都在 VM 上執行，評測的 client 也在 VM 上，所以耗時不含網路。三個模型伺服器共用一顆 24 GB 的 L4，各自有明確的 GPU 記憶體份額：
 
@@ -125,7 +129,7 @@ Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA �
 | 重排序 | `serve-reranker-cuda.sh`（Infinity 0.0.80） | `BAAI/bge-reranker-v2-m3`，revision 與 `serve-reranker.sh` 相同，float16，batch 32 | 8002 | Torch 的 `set_per_process_memory_fraction(0.10)` |
 | Qdrant | `qdrant.sh`（VM 的映像檔沒有 Docker，所以是固定 SHA-256 的 1.20.2 執行檔） | | 6333 | |
 
-2026-12-02 在 L4（23,034 MiB）上量到的 `nvidia-smi` 每個行程的用量：LLM 16,176 到 17,396 MiB（權重 14.29 GiB，KV 快取 0.6 或 1.12 GiB，見下面的生成評測），embedding 1,612 到 1,756 MiB，重排序 2,450 到 2,460 MiB；四個一起時最多 21,631 MiB。份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載靜態連結的 `qdrant-x86_64-unknown-linux-musl.tar.gz`（glibc 版需要 glibc 2.38，Ubuntu 22.04 只有 2.35），比對 GitHub 列出的 SHA-256（`7c3e956b…`）後解到 `.engines/qdrant-v1.20.2-musl/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
+2026-12-02 在 L4（23,034 MiB）上量到的 `nvidia-smi` 每個行程的用量：LLM 16,176 到 17,396 MiB（權重 14.29 GiB，KV 快取 0.6 或 1.12 GiB，見[下面的生成評測](results/generation.md#2026-12-02-在-vm-上的生成評測)），embedding 1,612 到 1,756 MiB，重排序 2,450 到 2,460 MiB；四個一起時最多 21,631 MiB。份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載靜態連結的 `qdrant-x86_64-unknown-linux-musl.tar.gz`（glibc 版需要 glibc 2.38，Ubuntu 22.04 只有 2.35），比對 GitHub 列出的 SHA-256（`7c3e956b…`）後解到 `.engines/qdrant-v1.20.2-musl/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
 
 `setup-rag-cuda.sh` 在 VM 上安裝缺少的部分，不假設 VM 上已有任何東西（例如重建 VM 之後）：`check-cxx.sh` 不通過時執行 `install-cxx.sh`、`uv sync`、引擎環境無法匯入 vLLM 或 Infinity 時執行 `install-vllm-cuda.sh` 或 `install-infinity-cuda.sh`，最後確認 Docker 可用（直接或經 `sudo`）並印出版本與 GPU。
 
@@ -156,7 +160,7 @@ scripts/rag-stack-cuda.sh down               # 全部停止
 
 `up` 跳過已經回應的伺服器，其餘以 `nohup setsid` 在背景啟動，記錄寫到 `.server/logs/<伺服器>.log`，行程編號寫到 `.server/<伺服器>.pid`，每 5 秒檢查一次 `/v1/models`（Qdrant 是 `/readyz`），最多等 1200 秒（第一次啟動要下載 15 GB 的權重；可用 `READY_TIMEOUT_S` 改變）；伺服器在回應前結束時印出記錄的最後 30 行。`down` 依反序停止：三個模型伺服器只停這個腳本啟動的（依 `.server/<伺服器>.pid`），對整個行程群組送 `SIGINT`，60 秒內沒結束再送 `SIGTERM`、`SIGKILL`；Qdrant 以 `qdrant.sh stop` 停止，保留資料。
 
-#### 計費與關機
+## 計費與關機
 
 - VM 在 `RUNNING` 時，機器（含 GPU）與磁碟都計費。2026-11-29 us-central1 隨需價格：`g2-standard-8` 每小時 US$0.853624312，`pd-balanced` 每 GiB 每小時 US$0.000136986（100 GB 約每小時 US$0.0137）。2026-12-02 從 [accelerator-optimized 價格頁](https://cloud.google.com/products/compute/pricing/accelerator-optimized) 讀到的 `g2-standard-8` 每小時價格：us-east1 與 us-west1 與 us-central1 相同（US$0.853624312），us-east4 是 US$0.850829188。這三個區域的 `pd-balanced` 價格沒有查，`gcp_usage` 暫用 us-central1 的價格，並在磁碟那一列註明是假設值。
 - 停機的 VM 與開機磁碟綁在建立時的 zone。那個 zone 缺貨時，`start.sh` 以磁碟快照把 VM 搬到其他 zone，舊的 VM、磁碟與快照在新 VM 執行後刪除（見[腳本](#腳本)）。搬移期間短暫同時有兩顆磁碟與一個快照。

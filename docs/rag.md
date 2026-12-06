@@ -1,4 +1,6 @@
-### RAG 基線
+# RAG 基線
+
+RAG 基線的元件（embedding、重排序伺服器、Qdrant）、語料、解析、切塊、索引與提問。以題庫評分見[檢索評測](retrieval-eval.md)與[生成評測](generation-eval.md)。
 
 最簡單的 RAG pipeline，作為比較切塊方式與檢索策略的對照組。流程是：把四份公開文件解析成純文字，切成 chunk（基線是固定長度），用 `BAAI/bge-m3` 轉成向量寫入 Qdrant；提問時把問題轉成向量，以檢索策略取 top-k，組成編號的 prompt 交給 LLM，回答以編號引用來源。每個階段都是可替換的模組，設定都寫進 run record。
 
@@ -10,7 +12,7 @@ rag index    解析 → 切塊 → embedding（:8001）→ 寫入 Qdrant（:6333
 rag ask      問題 → embedding → 檢索策略（預設 hybrid + 重排序，:8002）→ top-k → prompt → LLM（:8000）→ 回答與引用
 ```
 
-#### 啟動 embedding server 與 Qdrant
+## 啟動 embedding server 與 Qdrant
 
 ```bash
 scripts/serve-embedding.sh
@@ -23,7 +25,7 @@ vLLM-Metal 以 CLS pooling 並正規化產生 1024 維向量（取自模型的 s
 
 `--cache-limit-mb`（預設 1024）限制 MLX 的 buffer cache。vLLM-Metal 只在 decoder 模型啟動時設定這個上限，encoder 模型沒有設定，cache 會隨每個新的輸入長度增加：在 M1 Pro 上 embed 242 個 chunk 後，engine 的記憶體從 2 GB 增加到 18 GB，之後與 LLM server 同時執行時大量換頁。腳本把 `scripts/mlx-cache-limit` 加到 `PYTHONPATH`，其中的 `sitecustomize.py` 在每個 engine 程序啟動時讀 `MLX_CACHE_LIMIT_MB` 並呼叫 `mlx.core.set_cache_limit`。設為 1024 後，同樣 242 個 chunk 結束時是 3.1 GB，embedding 吞吐量少約 6%。Manifest 的 `launch.env` 記錄 `MLX_CACHE_LIMIT_MB`。
 
-`qdrant.sh` 以 Docker 執行 Qdrant 1.20.2（沒有 Docker 的 Linux 主機見「在 VM 上執行 RAG 評測」），映像檔以 digest 固定，REST port 只綁定 `127.0.0.1:6333`，資料放在 Docker volume `onprem-llm-evals-qdrant`，並關閉 telemetry。Container 與 volume 都叫 `onprem-llm-evals-qdrant`，腳本不動其他 container、映像檔或 volume。
+`qdrant.sh` 以 Docker 執行 Qdrant 1.20.2（沒有 Docker 的 Linux 主機見[「在 VM 上執行 RAG 評測」](gcp.md#在-vm-上執行-rag-評測)），映像檔以 digest 固定，REST port 只綁定 `127.0.0.1:6333`，資料放在 Docker volume `onprem-llm-evals-qdrant`，並關閉 telemetry。Container 與 volume 都叫 `onprem-llm-evals-qdrant`，腳本不動其他 container、映像檔或 volume。
 
 ```bash
 scripts/qdrant.sh status
@@ -38,9 +40,9 @@ kill -INT $(lsof -nP -tiTCP:8001 -sTCP:LISTEN)
 lsof -nP -iTCP:8001 -sTCP:LISTEN || echo "port 8001 free"
 ```
 
-#### 重排序伺服器
+## 重排序伺服器
 
-`rerank` 策略（見「檢索策略」）用一個 cross-encoder 重新排序，模型是 `BAAI/bge-reranker-v2-m3`，固定在 revision `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`，以 HTTP 在 port 8002 提供 `POST /v1/rerank`：
+`rerank` 策略（見[「檢索策略」](retrieval-eval.md#檢索策略)）用一個 cross-encoder 重新排序，模型是 `BAAI/bge-reranker-v2-m3`，固定在 revision `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e`，以 HTTP 在 port 8002 提供 `POST /v1/rerank`：
 
 ```bash
 scripts/install-infinity.sh      # 一次即可：建立 .engines/infinity
@@ -54,7 +56,7 @@ vLLM-Metal 0.33.0 不能提供這個模型：它的 encoder pooling 只支援 `X
 
 建立索引時不需要 LLM server。MLX 引擎在啟動時依可用記憶體決定 KV cache 大小，所以 LLM server 最好在建完索引後才啟動；embedding server、Qdrant 與 LLM server 可以同時執行。
 
-#### 語料
+## 語料
 
 語料列在 `corpora.toml`，每份固定在一個 commit（2026-11-30 預設分支的最新 commit）：
 
@@ -86,7 +88,7 @@ uv run rag fetch --corpus react
 
 語料的檔案是路徑下所有 `.md` 與 `.mdx`。
 
-#### 解析
+## 解析
 
 每份文件解析成一份 canonical text：保留 Markdown 結構的純文字。之後所有位置都以它為準。文件的 ID 是 `<語料>/<repo 內的路徑>`，例如 `react/src/content/reference/react/useState.md`。
 
@@ -111,7 +113,7 @@ Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則�
 
 每份文件記錄丟棄了哪些東西與次數（例如 `front_matter`、`jsx:Sandpack`、`shortcode:include`），`rag index` 的 run record 依語料加總。
 
-#### 切塊
+## 切塊
 
 三種切塊方式都以 canonical text 的字元計，每個 chunk 帶 `(doc_id, start, end)`，`canonical_text[start:end]` 就是 chunk 的文字，所以以文件與字元範圍標示的答案位置不受切塊方式影響。Chunk 另外記錄它第一個字元所在的標題階層（例如 `useState > Reference > useState(initialState)`）。Embedding 的輸入只有 chunk 的文字，不加標題或文件名稱。
 
@@ -142,7 +144,7 @@ Hugo 的 shortcode 在程式碼區塊內也會展開，所以 `hugo` 的規則�
 
 限制：被切開的表格只有第一段帶表頭，之後的段落不重複表頭，因為 chunk 必須等於 canonical text 的一段。沒有開頭 `|` 的表格（`a | b`）視為段落。沒有空行分隔的清單是一個段落區塊，過長時在句子之間切。
 
-#### 建立索引
+## 建立索引
 
 ```bash
 uv run rag index
@@ -180,7 +182,7 @@ Qdrant 中每個 point 的 payload 是 `corpus`、`doc_id`、`path`、`title`、
 - `.rag/<collection>/index.json`：索引的描述，內容是建立這個索引的 `run_id`、語料與 commit、解析與切塊設定（切塊方式與它的規則、上限或長度、重疊）、embedding 模型與設定、embedding server 的 manifest、Qdrant 版本、distance 與向量維度，以及總數。`rag ask` 讀它，並嵌入自己的 run record。
 - `.rag/<collection>/documents/<語料>.jsonl`：每份文件一行，內容是 `doc_id`、`title`、canonical text、標題（位置、層級、文字）與丟棄的項目。Chunk 的位置以這裡的文字為準。
 
-#### 檢查切塊
+## 檢查切塊
 
 ```bash
 uv run rag chunk-stats
@@ -191,7 +193,7 @@ uv run rag chunk-stats --collection rag-heading
 
 有下列任一情況時結束碼為 1：重新切出的範圍與 Qdrant 中的不同、有字元不在任何 chunk 中、不重疊的切塊方式有重疊、某個 chunk 的 token 數超過 embedding 模型的輸入上限。需要 Qdrant，不需要 embedding server。
 
-#### 提問
+## 提問
 
 ```bash
 uv run rag ask "How do I split an array into groups of a given size?"
@@ -212,10 +214,10 @@ uv run rag ask "如何限制容器可以使用的 CPU 與記憶體？" --corpus 
 | `--model` | `mlx-community/Qwen2.5-7B-Instruct-4bit` |
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
-| `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](#取樣參數的預設值) |
+| `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](runs.md#取樣參數的預設值) |
 | `--server-manifest` | `.server/manifest.json` |
 
-檢索與 `rag eval-retrieval` 共用同一個 `Retriever`，策略旗標（`--rerank-top`、`--rrf-k`、`--bm25-k1`、`--bm25-b`、`--reranker-base-url`、`--reranker-model`、`--reranker-manifest`、`--rerank-cache`、`--no-rerank-cache`）的意思見「檢索策略」。重排序開啟時需要重排序伺服器（port 8002）；`--strategy dense --no-rerank` 是原本的行為（Qdrant 精確搜尋）。其餘的 `--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
+檢索與 `rag eval-retrieval` 共用同一個 `Retriever`，策略旗標（`--rerank-top`、`--rrf-k`、`--bm25-k1`、`--bm25-b`、`--reranker-base-url`、`--reranker-model`、`--reranker-manifest`、`--rerank-cache`、`--no-rerank-cache`）的意思見[「檢索策略」](retrieval-eval.md#檢索策略)。重排序開啟時需要重排序伺服器（port 8002）；`--strategy dense --no-rerank` 是原本的行為（Qdrant 精確搜尋）。其餘的 `--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
 
 Dense 的搜尋是精確搜尋（`"params": {"exact": true}`），以 cosine 相似度掃過全部向量，不經過 HNSW 索引。問題原樣送去 embedding：bge-m3 的模型卡說明 dense 檢索的問題與段落都不需要加指令前綴。
 
@@ -223,7 +225,7 @@ Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板，system mess
 
 開始前，`rag ask` 確認三件事，不符合時結束碼為 2：embedding server 提供的模型與建立索引時相同，兩邊 manifest 的模型 revision 相同，Qdrant 的 point 數等於 `index.json` 記錄的數目。使用 BM25 時另外確認從 Qdrant 讀回的 point 數相同；重排序時確認重排序伺服器提供該模型。
 
-#### 驗證搜尋
+## 驗證搜尋
 
 ```bash
 uv run rag verify-search
@@ -232,7 +234,7 @@ uv run rag verify-search -k 20 --question "react=What is a ref?" --question "Wha
 
 `rag verify-search` 從 Qdrant 讀回全部的向量，對每個問題以純 Python 計算 cosine 相似度的 top-k，與 Qdrant 精確搜尋的結果比較，限定問題的語料與不限語料各比一次。兩邊的分數要逐名次相同（差在 1e-5 以內），point ID 也要逐名次相同，但分數差在 1e-5 以內的並列可以互換。一組並列的 point 可能跨過第 k 名（例如 Kubernetes 參考頁中文字相同的 chunk），這時 Qdrant 取哪幾個都對，所以純 Python 那邊也列出第 k 名之後、與第 k 名分數差在 1e-5 以內的 point，Qdrant 回傳其中任何一個都算相符；不是並列的 ID 或分數不同仍算不符。全部相符時結束碼為 0，否則為 1。預設的 8 個問題涵蓋四份語料，其中 3 個是繁體中文；`--question` 可以寫成 `<語料>=<問題>`。
 
-#### 紀錄
+## 紀錄
 
 `rag index` 與 `rag ask` 每次執行都寫一筆 run record 與 trace，`runs list` 與 `runs diff` 照常可用。`runs diff` 不比對 manifest 的 `started_at`。
 
@@ -265,7 +267,7 @@ Trace 的根是 `rag.index`，每份語料一個 `rag.corpus`，底下是 `rag.p
 | `workload.request` | LLM 請求的參數，與 `chat` 相同 |
 | `results.retrieved[]` | 每個來源的名次（`rank`，即 prompt 中的編號）、point ID、分數、語料、`doc_id`、`start`、`end`、標題階層與 token 數；重排序時另有 `first_stage_rank` 與 `first_stage_score` |
 | `results.answer`、`results.cited`、`results.cited_unknown` | 回答、引用的編號、引用了但不存在的編號 |
-| `results.durations` | 各階段的毫秒數，從 trace 讀出，定義見「生成評測」的階段耗時 |
+| `results.durations` | 各階段的毫秒數，從 trace 讀出，定義見[「生成評測」的階段耗時](generation-eval.md#階段耗時) |
 | `results.requests[]` | LLM 請求的結果，與 `chat` 相同 |
 | `results.rerank_cache` | 使用重排序快取時：路徑與命中、未命中的數目 |
 

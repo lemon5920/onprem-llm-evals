@@ -1,4 +1,6 @@
-### 生成評測
+# 生成評測
+
+生成評測的指令、紀錄、確定性檢查（含繁體中文用字檢查）、階段耗時、報告與比較，以及 LLM judge。量測結果見[生成評測的結果](results/generation.md)。
 
 以預設 pipeline 回答題庫的每一題，把之後評分（以關鍵事實與 LLM judge）所需的一切寫進 run record，並從 trace 分出每個階段的耗時。這是品質評測與耗時歸因，不是效能評測：一次只問一題，不量吞吐量。
 
@@ -9,14 +11,14 @@ rag eval-answers            列出某一格的題目、回答、段落與 trace�
 rag eval-generation-compare 並列同一題庫的兩次生成執行：回答、judge 的結果、decode 耗時（離線）
 ```
 
-#### 執行
+## 執行
 
 ```bash
 uv run rag eval-generation --no-rerank-cache
 uv run rag eval-generation --scope all -k 8
 ```
 
-需要 LLM server、embedding server、重排序伺服器（預設策略）與 Qdrant。開始前的檢查與 `eval-retrieval` 相同（題庫以 `check` 的規則驗證，embedding 模型、revision 與 point 數要與索引相符），另外檢查 LLM server 的 manifest。之後依題庫順序一次一題：問題原樣 embedding，以策略在一種範圍檢索，取前 k 個段落組成 prompt（system message 依問題的語言選擇，見「提問」），以串流送出生成請求。
+需要 LLM server、embedding server、重排序伺服器（預設策略）與 Qdrant。開始前的檢查與 `eval-retrieval` 相同（題庫以 `check` 的規則驗證，embedding 模型、revision 與 point 數要與索引相符），另外檢查 LLM server 的 manifest。之後依題庫順序一次一題：問題原樣 embedding，以策略在一種範圍檢索，取前 k 個段落組成 prompt（system message 依問題的語言選擇，見[「提問」](rag.md#提問)），以串流送出生成請求。
 
 | 旗標 | 預設值 |
 | --- | --- |
@@ -27,12 +29,12 @@ uv run rag eval-generation --scope all -k 8
 | `--scope` | `corpus`（只從題目的語料檢索）；`all` 不限語料 |
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
-| `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](#取樣參數的預設值) |
+| `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](runs.md#取樣參數的預設值) |
 | `--bank` | `questions/retrieval.jsonl` |
 
 其餘旗標與 `rag ask` 相同。`--no-rerank-cache` 讓每一對都送給重排序伺服器；量耗時的執行要用它，因為快取命中的時間不是重排序的時間。
 
-#### 紀錄
+## 紀錄
 
 `rag eval-generation` 的 `run.json`：
 
@@ -66,7 +68,7 @@ embedding、Qdrant 或重排序伺服器在某一題失敗時（HTTP 錯誤、�
 
 段落的文字不寫進紀錄：以 `doc_id`、`start`、`end` 從 `.rag/rag-paragraph/documents/` 取得，與 `eval-misses` 相同；`workload.index.index_run_id` 指出是哪一個索引。
 
-#### 確定性檢查
+## 確定性檢查
 
 `eval-generation-report` 與 `eval-answers` 從紀錄計算以下檢查，不用任何模型：
 
@@ -109,7 +111,7 @@ embedding、Qdrant 或重排序伺服器在某一題失敗時（HTTP 錯誤、�
 
 表的產生不連網、不用任何轉換或斷詞的套件；`scripts/build-zh-tables.py` 讀下載的 OpenCC 字典資料夾，再執行一次應得到相同的檔案。
 
-#### 階段耗時
+## 階段耗時
 
 每題的 trace 是一棵樹：`rag.question` 底下是 `rag.embed_query`、`rag.retrieve`（其下 `rag.dense`、`rag.bm25`、`rag.fuse`）、`rag.rerank` 與 `chat.completions`（其下 `http.response_headers` 與 `http.response_body`，後者每個 SSE 事件是一個 `chunk` event）。`durations` 從這棵樹讀出：
 
@@ -126,7 +128,7 @@ embedding、Qdrant 或重排序伺服器在某一題失敗時（HTTP 錯誤、�
 
 階段耗時表的每一列是一個階段，或一個階段扣掉其中已列出的部分：`retrieve, rest`（第一階段扣掉搜尋、BM25 與合併）、`generate, rest`（生成扣掉 prefill 與 decode，主要是最後一個 chunk 之後的 usage 與 `[DONE]`）、`other`（總時間扣掉 embedding、檢索、重排序與生成，即組 prompt 等）。所以每題各列相加等於總時間。每列印出題數、平均、中位數、p90（nearest-rank）與佔比；佔比是這一列在所有題目上的總和除以所有題目總時間的總和。
 
-#### 報告與列出題目
+## 報告與列出題目
 
 ```bash
 uv run rag eval-generation-report <run_id>
@@ -140,7 +142,7 @@ uv run rag eval-answers <run_id> --hit no --check abstained=false --trace
 
 `eval-answers` 列出某一格的題目，條件可以組合：`--corpus`、`--language`、`--hit yes|no`（以 `--gold`，預設 `direct`）、可重複的 `--check 名稱=true|false`。每題印出 ID、`trace_id`、命中情況、`finish_reason`、token 數、各項檢查、k 個段落（標出被引用的）、各階段耗時與完整的回答；`--trace` 另外從 `trace.jsonl` 印出這一題的 span 樹與每個 span 的耗時。
 
-#### 比較兩次生成執行
+## 比較兩次生成執行
 
 ```bash
 uv run rag eval-generation-compare <run_a> <run_b>
@@ -155,7 +157,7 @@ uv run rag eval-generation-compare <run_a> <run_b> --judge-a <run_a 的 judge_ru
 - 兩邊都給了 judge 執行時：兩邊各類結果（`correct`、`wrong`、`abstained`、`unjudged`、`no_answer`）的題數，以及結果改變的題目，依「A 的結果 → B 的結果」分組。每個 judge 執行必須是判斷對應那次生成執行的；只給一邊時拒絕執行。
 - 每題的 decode 毫秒（平均與中位數）、completion token 數的平均、每個 token 的 decode 毫秒的中位數（decode 時間除以 completion token 數減 1：decode 從第一個文字 chunk 算到最後一個），以及每題總時間的平均。
 
-#### 判斷答案是否正確（LLM judge）
+## 判斷答案是否正確（LLM judge）
 
 ```bash
 uv run rag eval-judge <generation_run> --model Qwen/Qwen2.5-14B-Instruct-AWQ --control questions/judge-control.jsonl
@@ -164,7 +166,7 @@ uv run rag eval-judge-report <judge_run> --against <另一次 judge_run>
 uv run rag eval-answers <generation_run> --judge <judge_run> --outcome wrong --hit yes
 ```
 
-`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，`--repetition-penalty` 預設 1.05（2026-12-05 起，見[取樣參數的預設值](#取樣參數的預設值)），回覆必須剛好是兩行：
+`rag eval-judge` 讀一次 `eval-generation` 的紀錄與 `questions/facts.jsonl`，對每個回答的每個關鍵事實問 judge 模型一個問題（LLM server 在 port 8000，`--model` 必填）：回答是否說出這個事實。judge 只看到問題、事實與回答，看不到段落；繁體中文題以它所翻譯的原題的英文事實判斷。prompt 是手寫的，temperature 0，`--max-tokens` 預設 128，`--repetition-penalty` 預設 1.05（2026-12-05 起，見[取樣參數的預設值](runs.md#取樣參數的預設值)），回覆必須剛好是兩行：
 
 ```
 VERDICT: STATED 或 NOT_STATED 或 CONTRADICTED

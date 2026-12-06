@@ -1,4 +1,8 @@
-#### 量測結果
+# 生成評測的結果
+
+[生成評測](../generation-eval.md)與 LLM judge 的量測結果，依日期排序。硬體、模型、commit 與 server 設定寫在各節開頭。表中的 run id 是 `runs/<run_id>/` 的目錄名稱（`runs/` 不納入版控）；以 `uv run rag eval-generation-report <run_id>` 與 `eval-judge-report` 可從紀錄重算。
+
+## 量測結果
 
 在 Apple M1 Pro（32 GB 記憶體）上，三個模型伺服器與 Qdrant 同時執行，以預設 pipeline 跑完整個題庫（150 題）。耗時的執行是 `20261202T111919459Z-b2abc2`（`--no-rerank-cache`）。答案與檢查的數字不受記憶體狀況影響：較早一次在不同的記憶體狀況下執行，150 個回答逐字相同（見下面的確定性）。
 
@@ -30,7 +34,7 @@
 - 沒有回答因 `max_tokens` 被截斷（150 題都是 `stop`，輸出最多 417 個 token）。
 - 命中卻放棄的 3 題：`lodash-013`、`react-hook-form-009`、`react-hook-form-026`。其中 `react-hook-form-009` 先正確回答再接上放棄的句子；`kubernetes-008`（未命中）在放棄的句子前列出引用編號。`abstained` 只看是否含有那句話，所以這兩題都算放棄。
 - 7 題繁體中文題用了簡體字：`lodash-006-zh`、`lodash-030-zh`、`react-006-zh`、`react-011-zh`、`react-hook-form-010-zh`、`react-hook-form-015-zh`、`react-hook-form-022-zh`。多半是一句中途轉成簡體，或把「資料來源」寫成簡體。字表只看字形，以繁體字寫的大陸用語（數據、組件、用戶、字段）沒有算進去，所以 23/30 是上限，不是「用台灣的繁體中文回答」的題數。
-- `cites_direct_gold` 不是正確性：沒有引用的回答（`lodash-015`、`lodash-020`）與引用了相鄰段落的正確回答都不通過。回答是否正確見「GCP G2」的「2026-12-02 在 VM 上評選 judge 與歸因」（VM 上的生成執行）。
+- `cites_direct_gold` 不是正確性：沒有引用的回答（`lodash-015`、`lodash-020`）與引用了相鄰段落的正確回答都不通過。回答是否正確見[「GCP G2」的「2026-12-02 在 VM 上評選 judge 與歸因」](#2026-12-02-在-vm-上評選-judge-與歸因)（VM 上的生成執行）。
 
 階段耗時（每題平均；佔比是各列總和除以總時間總和）：
 
@@ -45,7 +49,7 @@
 | 其餘 | 46 | 0.2% | 0.3% |
 | 總計 | 28327 | 100% | 100% |
 
-這張表要小心讀；沒有記憶體壓力的耗時見「GCP G2」的「2026-12-02 在 VM 上的生成評測」，那是新的參考執行。兩次執行的程式、題目與回答都相同，每題的總時間卻差一倍：這次平均 28.3 秒，較早一次（`20261202T053748357Z-86c0f6`）14.7 秒。兩次都在記憶體不足下執行：三個模型伺服器約佔 14 GB，執行後量到 Docker Desktop 的 VM（Qdrant 在其中）約 17 GB。swap 總量約 15 GB。較早一次的 swap 從 11.2 GB 增加到 15.5 GB；這次在 10.2 到 14.3 GB 之間，開始與結束都約 14 GB，沒有再增加，但可用記憶體在 5% 與 80% 之間來回。decode 兩次差不多（2.7 與 2.8 秒）。變慢的是每個階段的開頭：embedding 從 0.5 秒變成 5.7 秒，prefill 從 6.3 秒變成 12.5 秒。推論是每個伺服器的權重在其他伺服器執行時被換出，下次使用時要先換入，這沒有量測證實。所以這些毫秒數不是各階段在這台機器上的延遲，連佔比也隨記憶體狀況改變（embedding 3.4% 對 20.1%）。可以確定的只有：生成（prefill + decode）與重排序加起來佔每題時間的大部分，兩次都超過 75%；檢索本身（Qdrant、BM25、合併）不到 1%。
+這張表要小心讀；沒有記憶體壓力的耗時見[「GCP G2」的「2026-12-02 在 VM 上的生成評測」](#2026-12-02-在-vm-上的生成評測)，那是新的參考執行。兩次執行的程式、題目與回答都相同，每題的總時間卻差一倍：這次平均 28.3 秒，較早一次（`20261202T053748357Z-86c0f6`）14.7 秒。兩次都在記憶體不足下執行：三個模型伺服器約佔 14 GB，執行後量到 Docker Desktop 的 VM（Qdrant 在其中）約 17 GB。swap 總量約 15 GB。較早一次的 swap 從 11.2 GB 增加到 15.5 GB；這次在 10.2 到 14.3 GB 之間，開始與結束都約 14 GB，沒有再增加，但可用記憶體在 5% 與 80% 之間來回。decode 兩次差不多（2.7 與 2.8 秒）。變慢的是每個階段的開頭：embedding 從 0.5 秒變成 5.7 秒，prefill 從 6.3 秒變成 12.5 秒。推論是每個伺服器的權重在其他伺服器執行時被換出，下次使用時要先換入，這沒有量測證實。所以這些毫秒數不是各階段在這台機器上的延遲，連佔比也隨記憶體狀況改變（embedding 3.4% 對 20.1%）。可以確定的只有：生成（prefill + decode）與重排序加起來佔每題時間的大部分，兩次都超過 75%；檢索本身（Qdrant、BM25、合併）不到 1%。
 
 確定性（temperature 0，三次執行，程式、題庫、索引與模型都相同；每次的前 5 個段落與分數完全相同，也與票 7 的檢索執行 `20261202T003802081Z-9f007e` 相同）：
 
@@ -56,7 +60,7 @@
 
 第二次的 28 題不同，送出的 prompt 卻逐字相同（段落、分數與 prompt token 數都一樣）。LLM server（vLLM-Metal）預設開啟 prefix caching：第二次執行時每題的 prompt 已在快取中，prefill 平均從 12.5 秒降到 0.67 秒，server 記錄的 prefix cache 命中率累計 53%。推論是從快取讀出的 KV 與重新計算的在數值上略有不同，使 greedy decoding 在某個 token 選了另一個字；這沒有以關閉 prefix caching 的 server 驗證。不同多半是用字或句子長短，只有 3 題的檢查結果改變（`lodash-004` 的 `cites_direct_gold`、`react-003-zh` 的 `cites_direct_gold`、`lodash-016-zh` 的 `no_simplified`）。所以同一個 server 上重跑同一份題庫，回答不保證逐字相同；要比較兩次執行的回答，兩次都應在剛啟動的 LLM server 上執行。第二次執行的階段耗時不能代表重排序（全部來自快取）或 prefill（全部命中 prefix cache）。
 
-#### 2026-12-02 在 VM 上的生成評測
+## 2026-12-02 在 VM 上的生成評測
 
 以預設 pipeline 在 VM 上回答整個題庫（`rag eval-generation --model Qwen/Qwen2.5-7B-Instruct --no-rerank-cache`，client 也在 VM 上）。這是生成評測新的參考執行：`20261202T143425134Z-9196c6`，LLM 是 bf16 的 `Qwen/Qwen2.5-7B-Instruct`（vLLM 0.33.0），其餘設定與 Mac 相同。執行期間 GPU 記憶體最多用到 20,967 MiB（共 23,034 MiB），GPU 使用率平均 94%；主機沒有 swap，`vmstat` 每 30 秒一次、182 次取樣中 swap 進出都是 0，可用記憶體約 22 GB。
 
@@ -73,7 +77,7 @@
 | 其餘 | 59.2 | - | - | 0.9% |
 | 總計 | 6,919.6 | 5,308.9 | 12,369.1 | 100% |
 
-沒有記憶體壓力時，每題的時間幾乎都在 decode：bf16 的 7B 模型在 L4 上每秒約 17 個 token，平均每題輸出 108 個 token。檢索（embedding、Qdrant、BM25）合計不到 100 ms，重排序與 prefill 各約 0.35 秒。Mac 上的耗時表（見「生成評測」的量測結果）受記憶體不足影響，不能與這張表比較毫秒數。
+沒有記憶體壓力時，每題的時間幾乎都在 decode：bf16 的 7B 模型在 L4 上每秒約 17 個 token，平均每題輸出 108 個 token。檢索（embedding、Qdrant、BM25）合計不到 100 ms，重排序與 prefill 各約 0.35 秒。Mac 上的耗時表（見[「生成評測」的量測結果](#量測結果)）受記憶體不足影響，不能與這張表比較毫秒數。
 
 確定性檢查與檢索命中，VM 的五次執行與 Mac 的執行並列（Mac 與 VM 的權重不同：MLX 4-bit 對 bf16，所以只比較總數，不逐題比較回答）：
 
@@ -101,7 +105,7 @@
 
 關閉 prefix caching 時兩次執行逐字相同；開啟時同一個 server 上的兩次執行就有 15 題不同，而每一對送出的 prompt 都相同。所以在這套環境中，回答在兩次執行之間不同的原因是 prefix caching：命中快取的 KV 區塊與重新計算的結果在數值上略有不同（推論，沒有讀 vLLM 的實作確認）。開啟時 server 記錄的 prefix cache 命中率累計約 7%，因為 KV 快取只有 11,312 到 20,928 個 token，裝不下上一次執行的 150 個 prompt，命中的主要是相同的 system message。所以要逐題比較兩次執行的回答時，LLM server 要以 `rag-stack-cuda.sh up chat -- --disable-prefix-caching` 啟動。兩個預設 server 的 KV 快取大小不同（第一次在 GPU 上只有 LLM 時啟動是 11,312 個 token，其他兩個伺服器已載入後重新啟動是 20,928 個 token，份額都是 0.75），這沒有解釋；不同大小的快取淘汰的區塊不同，可能是兩個預設 server 之間只有 110 題相同的原因之一。關閉 prefix caching 時，VM 重新開機後另外啟動的 server 執行（`20261202T162432361Z-acede8`）與上表兩次關閉 prefix caching 的執行 150/150 逐字相同。
 
-#### 2026-12-02 在 VM 上評選 judge 與歸因
+## 2026-12-02 在 VM 上評選 judge 與歸因
 
 判斷的對象是 `20261202T162432361Z-acede8`（關閉 prefix caching 的生成執行，150 個回答，其中 6 個只有放棄句子，由程式判斷，judge 實際被問 182 對）。每個候選以 `scripts/serve-vllm-cuda.sh --max-model-len 4096 -- --gpu-memory-utilization 0.92 --disable-prefix-caching` 單獨啟動（GPU 上沒有其他伺服器），以 `eval-judge --control questions/judge-control.jsonl` 判斷兩次。
 
@@ -154,7 +158,7 @@
 - 命中而放棄的 3 題是 `lodash-012`、`lodash-013`、`lodash-025`；沒有回答接上放棄的句子。停在 `max_tokens` 的 `react-033` 照原樣判斷，judge 與標註都判為正確。
 - judge 對繁體中文回答寫的理由是簡體中文；判斷的格式不受影響。
 
-#### 2026-12-05 在 VM 上比較取樣預設值與 AWQ
+## 2026-12-05 在 VM 上比較取樣預設值與 AWQ
 
 **條件**：
 
@@ -162,7 +166,7 @@
 - **引擎與程式**：vLLM 0.33.0，commit `485b0ba`（每筆紀錄的 `environment.client.git`，`dirty: false`），用戶端也在 VM 上。
 - **評測設定**：`rag-paragraph` 索引（`20261203T183018671Z-11230e`），hybrid 加重排序，前 5 段，限定語料，150 題，temperature 0，`max_tokens` 512。
 - **LLM server**：以 `rag-stack-cuda.sh` 啟動，`--max-model-len 8192 --gpu-memory-utilization 0.75 --disable-prefix-caching`。
-- **judge**：`Qwen/Qwen2.5-14B-Instruct-AWQ`，單獨啟動（`--max-model-len 4096 --gpu-memory-utilization 0.92 --disable-prefix-caching`），不帶 `--control`（對照組只適用於它對應的那次生成執行，見[判斷答案是否正確](#判斷答案是否正確llm-judge)）。
+- **judge**：`Qwen/Qwen2.5-14B-Instruct-AWQ`，單獨啟動（`--max-model-len 4096 --gpu-memory-utilization 0.92 --disable-prefix-caching`），不帶 `--control`（對照組只適用於它對應的那次生成執行，見[判斷答案是否正確](../generation-eval.md#判斷答案是否正確llm-judge)）。
 - **次數**：每種設定只跑一次。
 
 | 代號 | 設定 | 生成執行 | judge 執行 |
@@ -174,16 +178,16 @@
 | G5 | 同 G4 的 server 再跑一次 | `20261205T081051364Z-0ede9c` | 無 |
 | G6 | 基準的 commit `6f0b059`，LLM 最後啟動，其他同 G1（`git.dirty` 是 true） | `20261205T084921497Z-ac8044` | 無 |
 
-##### 取樣預設值的實測
+### 取樣預設值的實測
 
 - **各 server 的 manifest**：三個 LLM server（G1/G2、G3、G4/G5）與 judge 的 manifest，`model.generation_config.server_defaults` 都是 `repetition_penalty 1.05, temperature 0.7, top_k 20, top_p 0.8`。
 - **與啟動訊息一致**：vLLM 啟動時印出的 `Default vLLM sampling parameters have been overridden by ...` 是同一組值。
 - **兩份 `generation_config.json`**：bf16 與 AWQ 只差 `transformers_version`（4.37.0 對 4.41.1）。
 - **請求實際生效的值**：請求都送 `temperature`（0），所以 `temperature`、`top_k`、`top_p` 的預設值不起作用。沒送 `repetition_penalty` 的請求套用 1.05。
 - **judge 也套用 1.05**：judge 的請求同樣沒有送 `repetition_penalty`。
-- **不含 `de24922` 的程式產生的紀錄**（例如 2026-12-02 的基準與 G6）：生成與 judge 的 manifest 都沒有這個欄位，見[取樣參數的預設值](#取樣參數的預設值)的舊紀錄讀法。
+- **不含 `de24922` 的程式產生的紀錄**（例如 2026-12-02 的基準與 G6）：生成與 judge 的 manifest 都沒有這個欄位，見[取樣參數的預設值](../runs.md#取樣參數的預設值)的舊紀錄讀法。
 
-##### 1.05 對 1.0，bf16 對 AWQ
+### 1.05 對 1.0，bf16 對 AWQ
 
 | | G1 bf16（預設 1.05） | G2 bf16，1.0 | G3 AWQ（預設 1.05） |
 | --- | --- | --- | --- |
@@ -231,7 +235,7 @@
 
 AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 53 毫秒。decode 佔總時間的比例由 87% 降到 70%，重排序與 prefill 的比例相對變大（12% 與 14%）。
 
-##### 跨主機的可重現性
+### 跨主機的可重現性
 
 **拿 2026-12-02 的基準與 G1 比**：
 
@@ -285,11 +289,11 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
 - AWQ 與 bf16 只比了一組權重（Qwen 官方的 AWQ），在一張 L4 上，vLLM 選用的 AWQ kernel 沒有記錄。
 - 1.0 只比了 `repetition_penalty` 一個欄位；judge 在三組中都套用 1.05。
 
-##### 明確送 1.05 與不送（2026-12-05 量測）
+### 明確送 1.05 與不送（2026-12-05 量測）
 
 #25 第二批時，「請求明確送 `repetition_penalty` 1.05」與「不送、由 server 套用 `generation_config.json` 的 1.05」結果相同，是從 vLLM 的行為推論的。這裡在同一個 server 上量過。
 
-- **硬體與位置**：GCP G2（一顆 NVIDIA L4），VM 在 `us-central1-c`（`start.sh` 在 2026-12-05 16:10 UTC 從 `us-east4-c` 搬過去的，見[腳本](#腳本)的實測）。
+- **硬體與位置**：GCP G2（一顆 NVIDIA L4），VM 在 `us-central1-c`（`start.sh` 在 2026-12-05 16:10 UTC 從 `us-east4-c` 搬過去的，見[腳本](../gcp.md#腳本)的實測）。
 - **程式**：commit `46385d6`（三筆紀錄的 `environment.client.git`，`dirty: false`），用戶端在 VM 上。
 - **server**：vLLM 0.33.0，`Qwen/Qwen2.5-7B-Instruct` bf16（revision `a09a354`），`--max-model-len 8192 --gpu-memory-utilization 0.75 --disable-prefix-caching`。
   - 三筆紀錄是同一個 LLM server（manifest 的 `started_at` 都是 16:13:44）。
@@ -319,7 +323,7 @@ D1 是第一筆在請求中帶 1.05 的評測紀錄（`workload.request.repetiti
 - **附帶觀察**：D1 與 G1 在不同 zone 的主機上逐字相同，與 12-02 的基準則仍只有 82/150。所以 12-02 的基準與 12-05 的差異，不是「換了主機回答就不同」這麼簡單。原因仍未查明。
 - **限制**：只量了 bf16 的 `Qwen2.5-7B-Instruct`，AWQ 與 judge 的請求沒有量；每種設定一次。
 
-#### 寬鬆命中與四類歸因（2026-12-05 重算）
+## 寬鬆命中與四類歸因（2026-12-05 重算）
 
 [issue #25](https://github.com/lemon5920/onprem-llm-evals/issues/25) 的決定是保留嚴格命中，另外並列一欄寬鬆命中。這一節定義寬鬆命中，並以兩次生成執行重算四類歸因表。
 
@@ -379,9 +383,9 @@ D1 是第一筆在請求中帶 1.05 的評測紀錄（`workload.request.repetiti
 - 題庫沒有標的段落仍然不算，所以「未命中但正確」不會因此歸零。
 - judge 的誤差見 [2026-12-02 的評選](#2026-12-02-在-vm-上評選-judge-與歸因)。
 
-#### 繁體中文用字檢查（2026-12-05 重算）
+## 繁體中文用字檢查（2026-12-05 重算）
 
-以 `eval-generation-report <run> --wording` 對兩次生成執行的 30 題繁體中文題重算（定義見[確定性檢查](#確定性檢查)），每格是抓到的題數：
+以 `eval-generation-report <run> --wording` 對兩次生成執行的 30 題繁體中文題重算（定義見[確定性檢查](../generation-eval.md#確定性檢查)），每格是抓到的題數：
 
 | 執行 | 舊表（228 字） | 寬字表 | 明確用語 | 有爭議用語 |
 | --- | --- | --- | --- | --- |

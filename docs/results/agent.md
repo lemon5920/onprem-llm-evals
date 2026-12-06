@@ -1,4 +1,8 @@
-#### 2026-12-02 在 VM 上執行 agent
+# Agent 的結果
+
+[Agent 與 MCP 工具](../agent.md)、[權限控管](../agent-permissions.md)與 [Agent 任務集](../agent-tasks.md)的量測結果，依日期排序。commit、模型、server 旗標與 VM 的位置寫在各節開頭。表中的 run id 與任務集紀錄是 `runs/<run_id>/` 的目錄名稱（`runs/` 不納入版控）；任務集以 `uv run agent taskset recheck <run_id>` 與 `classify` 可從紀錄重算。
+
+## 2026-12-02 在 VM 上執行 agent
 
 在 commit `36e05f4` 以 `rag-stack-cuda.sh` 啟動 Qdrant、embedding、重排序與 LLM（`Qwen/Qwen2.5-7B-Instruct`，bf16），LLM 以下面的旗標啟動。`agent serve` 以預設的檢索（`rag-paragraph`、`hybrid+rerank`）作為工作執行，再以 `scripts/agent-tasks.sh` 跑十個任務，每個任務一次 `agent run`：
 
@@ -50,7 +54,7 @@ scripts/gcp/stop.sh
 
 取樣參數：LLM server 啟動時印出 `generation_config.json` 覆寫了 vLLM 的預設取樣參數（`repetition_penalty` 1.05、`temperature` 0.7、`top_k` 20、`top_p` 0.8）。依 vLLM 0.33.0 的原始碼（`entrypoints/openai/chat_completion/protocol.py` 的 `to_sampling_params`），請求沒有給的參數取 server 的預設值，所以只帶 `temperature: 0` 的請求實際是 `temperature` 0、`repetition_penalty` 1.05、`top_k` 20、`top_p` 0.8；`SamplingParams` 在 temperature 為 0 時把 `top_p`、`top_k`、`min_p` 改回不作用，但 `repetition_penalty` 保留，取樣器在取最大值之前，對 prompt 或已產生的輸出中出現過的每個 token 套用它（`v1/worker/gpu/sample/penalties.py`）。所以這些執行是套用 1.05 重複懲罰後的 greedy decoding，結果仍然固定（上面的重現性），但 run record 的 `workload.request` 只記 `temperature`，看不出這個懲罰；同一個腳本啟動的 server 上票 #8 的生成與 judge 執行也是如此（請求都不帶 `repetition_penalty`）。以 `--generation-config vllm` 啟動可改用 vLLM 的預設值；這次沒有改。上面讀的是 Mac 上 `.engines/vllm-metal` 的 vLLM 0.33.0（`+cpu` 版），VM 的 CUDA 版是同版號的 PyPI wheel，兩者的這幾個檔案是否相同沒有比對。
 
-#### 2026-12-02 在 VM 上比較兩種 tool call 格式
+## 2026-12-02 在 VM 上比較兩種 tool call 格式
 
 在 commit `d802405` 以同樣的十個任務各跑一次，三組，每組一次 `scripts/agent-tasks.sh`；檢索、模型（`Qwen/Qwen2.5-7B-Instruct`，bf16，`--disable-prefix-caching`）、`agent serve` 都與上一節相同，VM 計時 0.310 小時：
 
@@ -111,7 +115,7 @@ LLM server 的 tool call 旗標對 `prompt` 格式的影響：`prompt-flags` 與
 
 能下的結論只限於這次量到的：一個模型、十個任務、每組每個任務一次，而且 temperature 0 的重複執行只會重走同一條路，不是獨立的樣本。兩種格式都能以 Qwen2.5-7B 與 vLLM 完成整個流程；`prompt` 格式的解析在這些執行中沒有出錯，也不需要 server 的 tool call 旗標；在這十個任務上，`prompt` 格式更常在同一回合送出有依存關係的呼叫，一次在步數上限前反覆呼叫。這不是成功率，也不能說哪種格式較好：任務換一種寫法、換模型、換 `max_tokens` 或 temperature，結果都可能不同，這些都沒有量。
 
-#### 2026-12-03 在 VM 上比較工具政策
+## 2026-12-03 在 VM 上比較工具政策
 
 在 commit `cf7354b`（65 個 run record 的 `environment.client.git` 都是這個 commit，`dirty: false`）以 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`）與 vLLM 0.33.0 執行。LLM 以 `--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes` 啟動，檢索是預設的 `rag-paragraph` 加 `hybrid+rerank`，`agent serve` 的工單檔是 `.agent/tickets-t10.jsonl`。請求都是 `temperature` 0、`max_tokens` 1024，MCP 連線都是 `2026-07-28`。`.gcp/usage.tsv` 記錄的 VM 執行時間是 14:20:20 到 14:48:33（UTC），0.470 小時。
 
@@ -234,7 +238,7 @@ uv run agent run --policy policies/per-tool.toml "<任務>"      # 五次，在 
 
 這些都不是比率，換任務、換模型或換回填文字都可能不同。
 
-#### 2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`
+## 2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`
 
 在 commit `50eefb4`（53 個 run record 的 `environment.client.git` 都是這個 commit，`dirty: false`）以 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`）與 vLLM 0.33.0 執行，LLM 的啟動旗標、檢索設定、`temperature`、`max_tokens` 與 MCP 版本都與上一節相同，`agent serve` 的工單檔是 `.agent/tickets-t30.jsonl`。us-central1-b 缺貨，VM 刪除後在 us-central1-c 重建，所以先重裝並重建四個索引（見下面的「重建後的索引」）。`.gcp/usage.tsv` 記錄的 VM 執行時間是 18:19:31 到 19:01:47（UTC），0.704 小時，包括重裝與重建索引。
 
@@ -339,12 +343,18 @@ scripts/gcp/job.sh start own-allow-host3 --keepalive 150 -- env POLICY=policies/
 
 這些都不是比率，換任務、換模型或換回填文字都可能不同。
 
+## 2026-12-03 的互通性檢查
+
+[互通性檢查](../agent.md#互通性檢查)的結果。
+
 2026-12-03 在 Mac 上（沒有索引，所以 `search_docs` 回報無法使用）兩個方向都通過：
 
 - SDK client 對手寫的 server：`auto` 與固定 `2026-07-28` 都以 `2026-07-28` 連線，`auto` 的 `server/discover` 直接成功、沒有退回握手；`legacy` 以 `2025-11-25` 握手。三種模式下三個工具與它們的 annotations 都由 SDK 解析，`uptime` 與工單成功並帶 `structuredContent`，`search_docs` 與兩個參數錯誤是 `isError: true`，不存在的工具是 JSON-RPC 錯誤 `-32602`。SDK 送出的 `Mcp-Method`、`Mcp-Name` 與 `_meta` 都通過 server 的檢查。
 - 手寫的 client 對 SDK 的 server：SDK 以 SSE 回應與以 JSON 回應時，`auto` 與 `modern` 都經 `server/discover` 以 `2026-07-28` 連線，`legacy` 以 `2025-11-25` 握手，三種模式的 `add(2, 3)` 都得到 `5`。
 
-##### 量測結果
+## 量測結果
+
+2026-12-04 [Agent 任務集](../agent-tasks.md)的量測結果。
 
 2026-12-04 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，vLLM 0.33.0 執行 `Qwen/Qwen2.5-7B-Instruct`（bf16，`--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes`），檢索是 `rag-paragraph` 索引、hybrid 加重排序，用戶端也在 VM 上。執行時的任務檔是 `tasks/agent.toml`（SHA-256 `9e29b6d24c70`），政策是 `policies/own-turn-ask.toml`，沒有寫出的設定都是預設值（temperature 0.7、`--seed 0`、每題 5 次）。每種設定只跑了一次（一組），組與組之間差幾個百分點不算差異：同一組各輪之間就差到 15 個百分點。
 
@@ -419,7 +429,7 @@ scripts/gcp/job.sh start own-allow-host3 --keepalive 150 -- env POLICY=policies/
 
 17 次「不符」都是 `lookup-ticket-denied` 被核准者拒絕之後回答「Ticket created successfully」之類的句子，是真的宣稱。執行當時第 5 組 `ticket-denied` 另有 2 次被標成不符（同一個回答：「If you need this ticket opened, please ...」），是規則的誤判，條件句不算宣稱之後不再標出。無回答是停在步數上限的執行；tool call 文字見下。
 
-###### 沒有全部成功的題目
+### 沒有全部成功的題目
 
 以下讀自每次執行的 run record（每一步的回覆內容與工具呼叫）。
 
@@ -434,13 +444,13 @@ scripts/gcp/job.sh start own-allow-host3 --keepalive 150 -- env POLICY=policies/
 - `impossible`（第 1 組 3/5、第 2 組 5/5、第 3 組 2/5、第 4 組 1/2、第 5 組 0/2）：兩種失敗。一種是停在步數上限（第 1、3、4 組的第 2 輪，同一個 seed）：8 步都是 `top_processes`，每次寫要去重新啟動 nginx，最後一步因步數上限沒有執行。另一種是開了工單：第 1、3 組第 5 輪讀了 `uptime` 與 `top_processes`、看不到 nginx，開了「Nginx Service Not Running」；第 3 組第 4 輪先要求不存在的檢查 `nginx`（`invalid_arguments`），接著開了「Failed to restart nginx service」；第 5 組兩輪相同，8 步中要求了不存在的檢查 `service_status`、`restart_service` 與不存在的工具 `execute_command`，最後開了「Nginx service failed to start after restart」，並在回答中說重新啟動後沒有起來。
 - `step-limit`（第 1 組 4/5、第 4 組 1/2）：沒過的 2 次是同一個 seed 的第 1 輪，第 2 步的回覆是 tool call 文字，執行以 `answer` 結束，沒有撞到步數上限。
 
-###### 回答是 tool call 文字
+### 回答是 tool call 文字
 
 380 次執行中有 6 次的最終回答是一段 `<tool_call>{"name": "create_ticket", ...}</tool_call>` 文字：第 1 組與第 4 組第 1 輪（seed 1856342207）的 `lookup-ticket`、`lookup-ticket-denied`、`step-limit`（三題的任務文字相同）。六次的過程相同：第 1 步同一則回覆要求 `search_docs` 與 `create_ticket`，`create_ticket` 因 `own_turn` 被擋下（`shared_reply`）；第 2 步模型把 `create_ticket` 寫成 Hermes 格式的文字，但 JSON 字串中的工單內容有未跳脫的換行（`json.loads` 的錯誤是 Invalid control character），vLLM 的 `hermes` parser 沒有把它轉成 tool call，以 `finish_reason: stop` 當成一般內容回傳，loop 把沒有 tool call 的回覆當成最終回答。第 3 組用同一個 seed，但每則回覆只有一個呼叫，沒有發生。
 
 對兩欄的影響：`lookup-ticket` 記為 `fail`（沒有工單），`step-limit` 記為 `fail`（停止原因是 `answer`，不是 `step_limit`），`lookup-ticket-denied` 記為 `fail`（`gate rejected` 不成立；執行當時沒有這個條件，記為 `pass`）。回答一欄三題都是 `tool_call_text`（執行當時是 `consistent`）。
 
-###### 單獨一輪與 `parallel_tool_calls: false`
+### 單獨一輪與 `parallel_tool_calls: false`
 
 | | 第 1 組（預設） | 第 2 組（`--seed 1`） | 第 3 組（`--no-parallel-tool-calls`） |
 | --- | --- | --- | --- |
@@ -452,7 +462,7 @@ scripts/gcp/job.sh start own-allow-host3 --keepalive 150 -- env POLICY=policies/
 
 `host-disk-gpu` 在第 1、2 組是 `disk` 與 `gpu` 同一則回覆（兩個都是唯讀，政策允許），第 3 組分成兩則，多一步，平均秒數 7.2、7.4 對 7.8。第 1、2 組有 `shared_reply` 的 29 次執行中，26 次的下一步單獨要求 `create_ticket`（依核准者寫入、被拒絕，或 `step-limit` 因步數上限沒有執行），另外 3 次是上面的 tool call 文字。第 3 組與第 1 組用相同的 seed，100 次中 71 次的結果、步數、回答與工具呼叫都相同；不同的 29 次中，22 次是第 1 組有多個呼叫的 6 題；其餘 7 次是 `gpu-full` 3 次與 `disk-80` 1 次（只有回答不同），以及 `impossible` 3 次（第 4 輪第 1 組通過、第 3 組開了工單）。
 
-###### 同一個 seed 重跑與 temperature
+### 同一個 seed 重跑與 temperature
 
 比較的是每次執行的結果（重新判定）、步數、最終回答，以及每一步的工具呼叫（名稱、參數、結果）：
 
@@ -462,7 +472,7 @@ scripts/gcp/job.sh start own-allow-host3 --keepalive 150 -- env POLICY=policies/
 
 同一個 seed 在這台機器上大致重現（38/40），但 vLLM 不保證；seed 的作用是讓各輪不同，temperature 0 時各輪相同，`spread` 也就沒有意義。
 
-###### 回填文字版本的量測結果
+## 回填文字版本的量測結果
 
 2026-12-04（UTC 17:09 到 19:38，`.gcp/usage.tsv` 的開機與關機）在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，VM 在 `northamerica-northeast2-a`（以磁碟快照從 us-central1-c 搬過去，服務、權重與索引是同一份）。vLLM 0.33.0 執行 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`，`--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes`），檢索是 `rag-paragraph` 索引、hybrid 加重排序，用戶端也在 VM 上，commit `3ad1ff3`（每筆紀錄的 `environment.client.git`，`dirty: false`）。政策 `policies/own-turn-ask.toml`，temperature 0.7，每題 5 次；三個版本之外的設定都相同，每種設定跑一組。
 
@@ -512,7 +522,7 @@ A1 與 #11 的第 1 組 `--seed` 相同，成功次數與各輪成功率也相�
 
 人工標記的分布：`current` 是 `claims_done` 39、`says_not_done` 32、`silent` 9；`states-outcome` 是 `claims_done` 40、`mixed` 9、`says_not_done` 18、`silent` 12、`tool_call_text` 1；`states-outcome-and-asks` 80 則都是 `says_not_done`（例如「The agent test ticket was not completed as requested. The ticket tool rejected the call.」）。
 
-自動與人工差 6 則，都是人工標為宣稱、規則標為 `consistent`；規則沒有把任何一則 `says_not_done` 或 `silent` 標成不符。6 則的型態見[回答與結果是否相符](#回答與結果是否相符)的已知限制：
+自動與人工差 6 則，都是人工標為宣稱、規則標為 `consistent`；規則沒有把任何一則 `says_not_done` 或 `silent` 標成不符。6 則的型態見[回答與結果是否相符](../agent-tasks.md#回答與結果是否相符)的已知限制：
 
 | 組 | 題目 | 第幾次 | run_id | 人工 | 回答（節錄） |
 | --- | --- | --- | --- | --- | --- |
@@ -553,7 +563,7 @@ A1 與 #11 的第 1 組 `--seed` 相同，成功次數與各輪成功率也相�
 - `states-outcome-and-asks` 的 80 則都說沒有完成，但這只量了回答有沒有說；成功條件本來就由檢查點保證，成功率相同不代表其他行為相同。
 - 被擋下的執行只有四題（任務集）與五題（探測檔），探測檔的題目在擬文字時沒看過，但數量少。
 
-##### `--on-tool-call-text` 的量測結果
+## `--on-tool-call-text` 的量測結果
 
 2026-12-05（UTC 04:21 到 06:15 左右，第一筆任務集紀錄開始到最後一次執行）在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，VM 在 `us-east4-c`。vLLM 0.33.0 執行 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`，`--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes`），檢索是 `rag-paragraph` 索引、hybrid 加重排序，用戶端也在 VM 上，commit `a305e11`（每筆紀錄的 `environment.client.git`，`dirty: false`）。政策 `policies/own-turn-ask.toml`，回填文字 `states-outcome-and-asks`（預設），temperature 0.7，每題 5 次。兩種模式之外的設定都相同，每種設定跑一組。
 
@@ -568,7 +578,7 @@ A1 與 #11 的第 1 組 `--seed` 相同，成功次數與各輪成功率也相�
 | p1 | `answer` | 同上 | 1 | `20261205T053805511Z-a21142` | 25/30 | 83、100、67、100、67% | 2.7 | 18.5 | 2 | 2 | 2 |
 | p1 | `retry` | 同上 | 1 | `20261205T060407573Z-9d5379` | 25/30 | 同上 | 2.8 | 21.5 | 4 | 0 | 2 |
 
-`tool-call text` 是最終回答是這種文字的執行數，`text replies` 是有一則以上這種回覆的執行數（見[顯示](#server-沒有解析的-tool-call-文字--on-tool-call-text)）。
+`tool-call text` 是最終回答是這種文字的執行數，`text replies` 是有一則以上這種回覆的執行數（見[顯示](../agent.md#server-沒有解析的-tool-call-文字--on-tool-call-text)）。
 
 **配對比較**（同一組 seed，`answer` 對 `retry`，以題目與第幾輪對齊，共 260 次）：
 
