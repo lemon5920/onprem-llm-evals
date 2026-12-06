@@ -1,3 +1,7 @@
+# Agent 的結果：任務集
+
+[Agent 任務集](../agent-tasks.md)的量測結果。條件寫在節的開頭。任務集紀錄是 `runs/<run_id>/` 的目錄名稱（`runs/` 不納入版控）；以 `uv run agent taskset recheck <run_id>` 與 `classify` 可從紀錄重算。
+
 ## 2026-12-04 任務集的量測結果
 
 任務集的用法見 [Agent 任務集](../agent-tasks.md)。

@@ -1,6 +1,6 @@
-# Agent 的結果
+# Agent 的結果：tool call 與 MCP
 
-[Agent 與 MCP 工具](../agent.md)、[權限控管](../agent-permissions.md)與 [Agent 任務集](../agent-tasks.md)的量測結果，依日期排序。commit、模型、server 旗標與 VM 的位置寫在各節開頭。表中的 run id 與任務集紀錄是 `runs/<run_id>/` 的目錄名稱（`runs/` 不納入版控）；任務集以 `uv run agent taskset recheck <run_id>` 與 `classify` 可從紀錄重算。
+[Agent 與 MCP 工具](../agent.md)的量測結果，依日期排序：在 VM 上第一次執行 agent、兩種 tool call 格式、MCP 的互通性檢查、`--on-tool-call-text`。commit、模型、server 旗標與 VM 的位置寫在各節開頭。表中的 run id 與任務集紀錄是 `runs/<run_id>/` 的目錄名稱（`runs/` 不納入版控）。工具政策與回填文字見 [Agent 的結果：權限控管](agent-policies.md)，任務集見 [Agent 的結果：任務集](agent-tasks.md)。
 
 ## 2026-12-02 在 VM 上執行 agent
 

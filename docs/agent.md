@@ -1,6 +1,6 @@
 # Agent 與 MCP 工具
 
-MCP server 與 client 的設計、三個工具、`agent run` 的選項、tool call 格式、紀錄與互通性檢查。權限控管見[權限控管與人工核准](agent-permissions.md)，任務集見 [Agent 任務集](agent-tasks.md)，量測結果見 [Agent 的結果](results/agent.md)。
+MCP server 與 client 的設計、三個工具、`agent run` 的選項、tool call 格式、紀錄與互通性檢查。權限控管見[權限控管與人工核准](agent-permissions.md)，任務集見 [Agent 任務集](agent-tasks.md)，量測結果見 [Agent 的結果：tool call 與 MCP](results/agent-tool-calls.md)。
 
 Agent 透過 MCP 呼叫三個工具完成一項任務：查文件、查 Linux 主機的狀態、開工單。每次模型呼叫與工具呼叫都寫進 trace，整個過程寫進 run record。MCP 的 server 與 client、agent loop 都是手寫的（`httpx` 與標準函式庫），不依賴 MCP SDK 或 agent framework。
 
@@ -66,7 +66,7 @@ uv run agent run "Is the root filesystem more than 80% full? If it is, open a ti
 
 Loop 的一步是一次模型呼叫與它要求的工具呼叫。模型回傳 tool call 時，每個呼叫依序：名稱不在工具清單中、參數不是合法的 JSON、不是 JSON 物件、不符合工具的 schema 時都不送出；通過後經過檢查點（見[權限控管與人工核准](agent-permissions.md#權限控管與人工核准)；沒有政策時全部允許），再以 MCP client 呼叫（逾時預設 60 秒）。被檢查點擋下的呼叫不送出。每種失敗都以 `Error: ` 開頭的文字當作這個呼叫的結果回給模型，並依種類計數，loop 繼續。模型不呼叫工具時以它的文字作為最終回答結束（`answer`）。第 8 步（`--max-steps`）的模型仍要求工具時，這些呼叫不執行（沒有下一次模型呼叫會讀到結果），以 `step_limit` 結束；模型呼叫失敗時以 `model_error` 結束。每一步印出模型要求的呼叫數與 token 數，每個呼叫印出工具名稱、模型寫的參數，以及結果的長度與前 200 個字元（失敗時是種類）；因步數上限不執行的呼叫也印出名稱與參數，標為 `(not run)`。最後印出回答與停止原因。結束碼：`answer` 為 0，`step_limit` 與 `model_error` 為 1，MCP server 無法連線或連線失敗時為 2（不寫 run record）。
 
-System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，請求不串流，temperature 預設 0。`native` 格式時 LLM server 要回傳結構化的 `tool_calls`，vLLM 的作法是以 `--enable-auto-tool-choice --tool-call-parser hermes`（Qwen2.5 的 tool call 格式）啟動，2026-12-02 在 VM 上的結果見 [2026-12-02 在 VM 上執行 agent](results/agent.md#2026-12-02-在-vm-上執行-agent)。請求只帶 `temperature`（與 `--seed` 給的 `seed`），vLLM 其餘的取樣參數取自模型的 `generation_config.json`，run record 看不到，見該節。
+System message 是 `src/onprem_llm_evals/agent/loop.py` 的 `SYSTEM_PROMPT`，請求不串流，temperature 預設 0。`native` 格式時 LLM server 要回傳結構化的 `tool_calls`，vLLM 的作法是以 `--enable-auto-tool-choice --tool-call-parser hermes`（Qwen2.5 的 tool call 格式）啟動，2026-12-02 在 VM 上的結果見 [2026-12-02 在 VM 上執行 agent](results/agent-tool-calls.md#2026-12-02-在-vm-上執行-agent)。請求只帶 `temperature`（與 `--seed` 給的 `seed`），vLLM 其餘的取樣參數取自模型的 `generation_config.json`，run record 看不到，見該節。
 
 | `agent serve` 的旗標 | 預設值 |
 | --- | --- |
@@ -105,7 +105,7 @@ PARALLEL_TOOL_CALLS=false scripts/agent-tasks.sh host-ticket
 
 另一種作法是在請求中要求引擎每則回覆最多一個呼叫：`--no-parallel-tool-calls` 讓 `native` 格式的每個請求多帶 `"parallel_tool_calls": false`（放在 `tool_choice` 之後），並記在 `workload.tools.format.parallel_tool_calls`，所以與沒有這個旗標的執行比較時，`runs diff` 只列出這一行。沒有這個旗標時請求不帶這個欄位，與加入它之前逐位元相同。`prompt` 格式的請求沒有 `tools`，這個欄位對它沒有意義，所以與 `--tool-format prompt` 一起給時以結束碼 2 停止，不連線、不寫 run record。
 
-vLLM 0.33.0（hermes parser）接受這個欄位：2026-12-03 在 VM 上帶這個欄位的 48 個請求都沒有錯誤，回覆都只有一個呼叫（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](results/agent.md#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。其他引擎與版本沒有量。loop 不依賴它：引擎仍回多個呼叫時，照常逐一處理。它與 `own_turn` 的差別是作用的位置：`parallel_tool_calls` 在模型產生之前要求，對所有工具都一樣；`own_turn` 在 client 端檢查，只對政策指定的呼叫，並把原因告訴模型。
+vLLM 0.33.0（hermes parser）接受這個欄位：2026-12-03 在 VM 上帶這個欄位的 48 個請求都沒有錯誤，回覆都只有一個呼叫（見 [2026-12-03 在 VM 上比較單獨一輪與 `parallel_tool_calls`](results/agent-policies.md#2026-12-03-在-vm-上比較單獨一輪與-parallel_tool_calls)）。其他引擎與版本沒有量。loop 不依賴它：引擎仍回多個呼叫時，照常逐一處理。它與 `own_turn` 的差別是作用的位置：`parallel_tool_calls` 在模型產生之前要求，對所有工具都一樣；`own_turn` 在 client 端檢查，只對政策指定的呼叫，並把原因告訴模型。
 
 ## server 沒有解析的 tool call 文字：`--on-tool-call-text`
 
@@ -114,7 +114,7 @@ uv run agent run --on-tool-call-text retry "Look up the restart backoff, then op
 uv run agent taskset run --on-tool-call-text retry
 ```
 
-模型的回覆沒有 tool call，內容卻有 `<tool_call>`：模型寫了呼叫，但 server 的 parser 沒有把它轉成 tool call（例如 JSON 字串中有未跳脫的換行，見[回答是 tool call 文字](results/agent.md#回答是-tool-call-文字)），回覆以一般文字回傳。`agent run` 與 `agent taskset run` 的 `--on-tool-call-text` 決定 loop 怎麼處理這種回覆：
+模型的回覆沒有 tool call，內容卻有 `<tool_call>`：模型寫了呼叫，但 server 的 parser 沒有把它轉成 tool call（例如 JSON 字串中有未跳脫的換行，見[回答是 tool call 文字](results/agent-tasks.md#回答是-tool-call-文字)），回覆以一般文字回傳。`agent run` 與 `agent taskset run` 的 `--on-tool-call-text` 決定 loop 怎麼處理這種回覆：
 
 | 值 | 行為 |
 | --- | --- |
@@ -152,7 +152,7 @@ uv run agent taskset run --on-tool-call-text retry
 - `tasks/agent.toml` 的 `step-limit`（`max_steps = 2`，成功條件是停在 `step_limit`、0 張工單）：第 2 步的回覆是這種文字時，`answer` 下停止原因是 `answer`，失敗；`retry` 下那是最後一步，不重送，停止原因是 `step_limit`，通過。這是規則的結果，模型沒有重送，所以比較兩種設定的成功率時，這一題要分開看。
 - `answered after a retry` 只看「有這種回覆」與「其他類別都不成立」，不知道重試之後模型有沒有送出合法的呼叫；要讀 trace。
 - 重送的訊息只有一種措辭，沒有比較過其他寫法。
-- 2026-12-05 在 VM 上量過一次，見[量測結果](results/agent.md#--on-tool-call-text-的量測結果)。
+- 2026-12-05 在 VM 上量過一次，見[量測結果](results/agent-tool-calls.md#--on-tool-call-text-的量測結果)。
 
 ## prompt 格式
 
@@ -196,7 +196,7 @@ uv run agent compare --since <第一個 run id>      # 或列出 run id
 
 同一種格式的兩組（例如同一個格式在兩種 server 設定或兩份政策下）以 `--against` 指定：`agent compare <第一組的 run id> --against <第二組的 run id> [--labels 名稱一 名稱二]`。沒有 `--labels` 時，兩組的格式不同就以格式命名，格式相同而政策不同就以「政策檔名/核准者」命名（沒有政策是 `allow_all`），否則是 `first` 與 `second`。每次執行另印出 `agent.run` span 的秒數（有等待核准時另印等待的秒數），合計多一列秒數。
 
-以真的模型量測的結果見 [2026-12-02 在 VM 上比較兩種 tool call 格式](results/agent.md#2026-12-02-在-vm-上比較兩種-tool-call-格式)。
+以真的模型量測的結果見 [2026-12-02 在 VM 上比較兩種 tool call 格式](results/agent-tool-calls.md#2026-12-02-在-vm-上比較兩種-tool-call-格式)。
 
 ## 紀錄
 
@@ -250,4 +250,4 @@ uv run python scripts/mcp-client-check.py
 
 `scripts/mcp-interop.py` 以 SDK 的 `Client` 連三次：預設的 `auto` 模式（先送 `server/discover`，被拒絕才握手）、固定 `2026-07-28`（不探測、不退回），以及只用握手的 `legacy` 模式。每次檢查使用的版本，列出工具，呼叫 `host_status`（`uptime`）、`create_ticket`、`search_docs`，以及三個應該失敗的呼叫（不在清單中的檢查、缺參數的工單、不存在的工具），印出結果，有任何不符預期時結束碼為 1。`scripts/mcp-sdk-server.py` 以 SDK 的 `MCPServer` 提供一個 `add` 工具（127.0.0.1:8013/mcp），`scripts/mcp-client-check.py` 以專案的 client 在 `auto`、`modern`、`legacy` 三種模式各連一次並呼叫 `add`。
 
-互通性檢查的結果見 [2026-12-03 的互通性檢查](results/agent.md#2026-12-03-的互通性檢查)。
+互通性檢查的結果見 [2026-12-03 的互通性檢查](results/agent-tool-calls.md#2026-12-03-的互通性檢查)。

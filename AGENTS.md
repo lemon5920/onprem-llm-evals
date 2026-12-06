@@ -24,7 +24,9 @@
 - 記錄量測結果時，寫進 `docs/results/` 對應主題的檔案，依日期排在檔尾，開頭寫明條件與紀錄 id，並在用法文件的對應處連結過去：
   - 檢索評測：`docs/results/retrieval.md`；
   - 生成評測與 LLM judge：`docs/results/generation.md`；
-  - agent、權限控管與任務集：`docs/results/agent.md`；
+  - agent 的 tool call、MCP 與 agent loop 的選項：`docs/results/agent-tool-calls.md`；
+  - 工具政策、核准與回填文字：`docs/results/agent-policies.md`；
+  - 任務集：`docs/results/agent-tasks.md`；
   - 引擎效能（`sweep`、`bench-cuda.sh`）：`docs/results/engine-performance.md`；
   - GCP 腳本在真的專案上的實測：`docs/results/gcp-operations.md`。
 - 量測之後的「已決定」「待決定」與「尚未完成」寫在 `docs/status.md`，不寫在結果檔或用法文件中。

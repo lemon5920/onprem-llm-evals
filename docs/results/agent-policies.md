@@ -1,3 +1,7 @@
+# Agent 的結果：權限控管
+
+[權限控管與人工核准](../agent-permissions.md)的量測結果，依日期排序：工具政策、單獨一輪與 `parallel_tool_calls`、回填文字的版本。commit、模型、server 旗標與 VM 的位置寫在各節開頭。表中的 run id 與任務集紀錄是 `runs/<run_id>/` 的目錄名稱（`runs/` 不納入版控）；任務集以 `uv run agent taskset recheck <run_id>` 可從紀錄重算。
+
 ## 2026-12-03 在 VM 上比較工具政策
 
 在 commit `cf7354b`（65 個 run record 的 `environment.client.git` 都是這個 commit，`dirty: false`）以 `Qwen/Qwen2.5-7B-Instruct`（bf16，revision `a09a354`）與 vLLM 0.33.0 執行。LLM 以 `--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes` 啟動，檢索是預設的 `rag-paragraph` 加 `hybrid+rerank`，`agent serve` 的工單檔是 `.agent/tickets-t10.jsonl`。請求都是 `temperature` 0、`max_tokens` 1024，MCP 連線都是 `2026-07-28`。`.gcp/usage.tsv` 記錄的 VM 執行時間是 14:20:20 到 14:48:33（UTC），0.470 小時。

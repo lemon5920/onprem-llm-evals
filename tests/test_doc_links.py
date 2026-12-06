@@ -73,7 +73,7 @@ def broken_links(path: Path) -> list[str]:
 
 def test_the_docs_are_covered():
     names = {p.relative_to(REPO).as_posix() for p in markdown_files()}
-    assert {"README.md", "AGENTS.md", "docs/status.md", "docs/results/agent.md"} <= names
+    assert {"README.md", "AGENTS.md", "docs/status.md", "docs/results/agent-tasks.md"} <= names
 
 
 @pytest.mark.parametrize("path", markdown_files(), ids=lambda p: p.relative_to(REPO).as_posix())
