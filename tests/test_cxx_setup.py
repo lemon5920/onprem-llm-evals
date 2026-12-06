@@ -118,3 +118,55 @@ def test_install_fails_when_apt_cannot_install(vm):
     result = vm.run("install-cxx.sh")
     assert result.returncode != 0
     assert vm.apt_calls() == ["install -y g++-12", "update", "install -y g++-12"] and not list(vm.links.iterdir())
+
+
+# Records its arguments in $CXX_LOG, then behaves like FAKE_CXX.
+LOGGED_CXX = """#!/usr/bin/env bash
+echo "$(basename "$0") $*" >> "$CXX_LOG"
+""" + FAKE_CXX.split("\n", 1)[1]
+
+
+@pytest.fixture
+def cuda(vm, tmp_path):
+    """The image with both compilers, and nvcc on PATH; every compiler call is logged."""
+    log = tmp_path / "cxx.log"
+    log.write_text("")
+    for name in ("g++", "c++", "nvcc"):
+        script(vm.system / name, LOGGED_CXX)
+    (vm.system / "basename").symlink_to(shutil.which("basename"))
+    vm.env = {"CXX_LOG": str(log)}
+    vm.calls = lambda: [line.split() for line in log.read_text().splitlines()]
+    return vm
+
+
+def run_with(vm, name, extra):
+    return subprocess.run(["bash", str(REPO / "scripts" / name)], capture_output=True, text=True, timeout=30,
+                          env={"PATH": os.pathsep.join(map(str, (vm.links, vm.system, vm.system.parent / "tools"))),
+                               "HOME": str(vm.system.parent), **extra})
+
+
+def test_check_compiles_as_cxx20_and_links_an_nvcc_object_with_cxx(cuda):
+    result = run_with(cuda, "check-cxx.sh", cuda.env)
+    assert result.returncode == 0, result.stderr
+    (probe, nvcc, link) = cuda.calls()
+    assert probe[:2] == ["c++", "-std=c++20"]
+    assert nvcc[:3] == ["nvcc", "-std=c++20", "-c"] and nvcc[-2] == "-o" and nvcc[-1].endswith("kernel.o")
+    assert link[0] == "c++" and link[1] == nvcc[-1]
+
+
+def test_check_fails_when_cxx_cannot_link_the_nvcc_object(cuda):
+    script(cuda.system / "c++", """#!/usr/bin/env bash
+echo "c++ $*" >> "$CXX_LOG"
+[[ "$1" == *.o ]] && { echo "/usr/bin/ld: kernel.o: relocation error" >&2; exit 1; }
+while [[ $# -gt 0 ]]; do [[ "$1" == -o ]] && : > "$2"; shift; done
+""")
+    result = run_with(cuda, "check-cxx.sh", cuda.env)
+    assert result.returncode == 1
+    assert "relocation error" in result.stderr and "cannot link what" in result.stderr
+
+
+def test_check_without_nvcc_stops_after_the_cxx_probe(cuda):
+    (cuda.system / "nvcc").unlink()
+    result = run_with(cuda, "check-cxx.sh", cuda.env)
+    assert result.returncode == 0, result.stderr
+    assert [call[0] for call in cuda.calls()] == ["c++"]

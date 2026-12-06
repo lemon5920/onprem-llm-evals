@@ -35,7 +35,7 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 - 一直沒有回應的 server 在逾時後被停止；
 - port 已被占用、引擎環境沒有安裝，或 SGLang 的 `c++` 無法連結時什麼都不啟動。
 
-`tests/test_cxx_setup.py` 在沒有真正編譯器的 `PATH` 上，以假的 `gcc`、`sudo`、`apt-get` 與編譯器檢查 `install-cxx.sh` 與 `check-cxx.sh`：映像檔的狀態（只有 `gcc`）下安裝 `g++-12` 並建立 `g++` 與 `c++` 兩個連結、套件清單過期時先 `apt-get update` 再裝、已有 `g++-12` 時不呼叫 `apt-get`、已有 `g++` 與 `c++` 時什麼都不改、`apt-get` 一直失敗時結束碼不為 0，以及 `check-cxx.sh` 對兩個指令都缺少與 `c++` 無法連結的訊息。
+`tests/test_cxx_setup.py` 在沒有真正編譯器的 `PATH` 上，以假的 `gcc`、`sudo`、`apt-get` 與編譯器檢查 `install-cxx.sh` 與 `check-cxx.sh`：映像檔的狀態（只有 `gcc`）下安裝 `g++-12` 並建立 `g++` 與 `c++` 兩個連結、套件清單過期時先 `apt-get update` 再裝、已有 `g++-12` 時不呼叫 `apt-get`、已有 `g++` 與 `c++` 時什麼都不改、`apt-get` 一直失敗時結束碼不為 0，以及 `check-cxx.sh` 對兩個指令都缺少與 `c++` 無法連結的訊息；有假的 `nvcc` 時，`check-cxx.sh` 以 `-std=c++20` 探測 `c++`、以 `nvcc -std=c++20 -c` 編譯，再以 `c++` 連結那個目的檔，`c++` 連結不了時失敗，沒有 `nvcc` 時只探測 `c++`。
 
 `tests/test_kv_cache.py` 檢查兩種引擎回報 KV 快取的解析，以及兩者都查不到時的 unknown。
 
