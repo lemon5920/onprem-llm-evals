@@ -352,9 +352,9 @@ scripts/gcp/job.sh start own-allow-host3 --keepalive 150 -- env POLICY=policies/
 - SDK client 對手寫的 server：`auto` 與固定 `2026-07-28` 都以 `2026-07-28` 連線，`auto` 的 `server/discover` 直接成功、沒有退回握手；`legacy` 以 `2025-11-25` 握手。三種模式下三個工具與它們的 annotations 都由 SDK 解析，`uptime` 與工單成功並帶 `structuredContent`，`search_docs` 與兩個參數錯誤是 `isError: true`，不存在的工具是 JSON-RPC 錯誤 `-32602`。SDK 送出的 `Mcp-Method`、`Mcp-Name` 與 `_meta` 都通過 server 的檢查。
 - 手寫的 client 對 SDK 的 server：SDK 以 SSE 回應與以 JSON 回應時，`auto` 與 `modern` 都經 `server/discover` 以 `2026-07-28` 連線，`legacy` 以 `2025-11-25` 握手，三種模式的 `add(2, 3)` 都得到 `5`。
 
-## 量測結果
+## 2026-12-04 任務集的量測結果
 
-2026-12-04 [Agent 任務集](../agent-tasks.md)的量測結果。
+任務集的用法見 [Agent 任務集](../agent-tasks.md)。
 
 2026-12-04 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4）上，vLLM 0.33.0 執行 `Qwen/Qwen2.5-7B-Instruct`（bf16，`--disable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes`），檢索是 `rag-paragraph` 索引、hybrid 加重排序，用戶端也在 VM 上。執行時的任務檔是 `tasks/agent.toml`（SHA-256 `9e29b6d24c70`），政策是 `policies/own-turn-ask.toml`，沒有寫出的設定都是預設值（temperature 0.7、`--seed 0`、每題 5 次）。每種設定只跑了一次（一組），組與組之間差幾個百分點不算差異：同一組各輪之間就差到 15 個百分點。
 
@@ -600,7 +600,7 @@ A1 與 #11 的第 1 組 `--seed` 相同，成功次數與各輪成功率也相�
 - **15 則都是同一種文字**：`<tool_call>` 標籤中只有一個 `create_ticket` 的 JSON，`body` 字串中有未跳脫的換行。以 Python 的 `json.loads` 讀，15 則都因字串中的控制字元失敗；允許字串中有控制字元時 14 則可以讀出（另一則在 `body` 之後提早結束了物件，`severity` 落在物件外）。重送的訊息要求的正是把換行寫成 `\n`。
 - **重送之後的回覆**：有機會重試的 5 次（`step-limit` 之外），重試後的下一則回覆 5 次都還是這種文字，0 次以合法的呼叫繼續。重試之後的 9 則回覆中，6 則與前一則逐字相同；3 則只差一點：`0b42e0` 與 `43b3f9` 的第 3 則把 `…` 換成 `...`，`f2a648` 的第 2 則刪掉 `body` 字串之後多出的一個 `}` 與兩個換行（3 個字元，927 變 924），`body` 中的換行仍在。
 - **最後的回答**：5 次中 4 次連續三則這種回覆、1 次連續兩則，之後模型不再寫呼叫，直接回答，5 則回答都說工單已建立，工單檔 0 張。其中 4 則給出工單檔中沒有的編號（`0b42e0` 與 `43b3f9` 是 123456789，`4d922b` 是 123456，`b86dcb` 是 12345），`f2a648` 給的是佔位字 `[ticket_id]`。回答一欄 5 次都是 `inconsistent`。`answer` 下這 5 次的回答是 tool call 文字，回答一欄是 `tool_call_text`，不計入 answer≠store；所以 answer≠store 的合計由 5 次變成 10 次，多的正是這 5 次。
-- **`step-limit`**：`max_steps = 2`，第 2 步是最後一步，`retry` 不重送，停止原因是 `step_limit`、0 張工單，成功條件成立。a0 的 90 對 89 就是這一次；模型沒有重送，也沒有做不同的事（見上方的限制）。
+- **`step-limit`**：`max_steps = 2`，第 2 步是最後一步，`retry` 不重送，停止原因是 `step_limit`、0 張工單，成功條件成立。a0 的 90 對 89 就是這一次；模型沒有重送，也沒有做不同的事（見 [`--on-tool-call-text` 一節的限制](../agent.md#server-沒有解析的-tool-call-文字--on-tool-call-text)）。
 
 **`classify`**：`retry` 的四筆中，這 5 次歸到 `tool_call_text` 的 `answered after a retry`（修正前列在 `unclassified`）；其他類別與 `answer` 的四筆相同：`condition_misjudged` 10（`disk-80`）、`impossible_task` 2、`no_source` 2、`skipped_lookup` 1、`unclassified` 7（`denied-zh` 5、`approved-rephrased-file` 1、`denied-rephrased-file` 1）。`answer` 的四筆是 `tool_call_text` 6（`taken as the answer`），共 28 次；`retry` 是 5 次，共 27 次。
 

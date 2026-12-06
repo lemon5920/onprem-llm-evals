@@ -173,7 +173,7 @@ Trace 中每次執行是 `agent.taskset` 下的一個 `agent.taskset.run` span�
 
 `scripts/agent-tasks.sh` 保留：它對 `agent serve` 與實際的主機執行十個任務，2026-12-02 與 2026-12-03 在 VM 上的結果是以它跑的，重跑那些量測要用它；它沒有成功條件，也不重設狀態。它的十個任務文字都收進了 `tasks/agent.toml`（`step-limit` 的文字與 `lookup-ticket` 相同）。
 
-量測結果見 [Agent 的結果](results/agent.md#量測結果)。
+量測結果見 [Agent 的結果](results/agent.md#2026-12-04-任務集的量測結果)。
 
 ## 失敗分類
 
@@ -203,7 +203,7 @@ uv run agent taskset classify RUN_ID [RUN_ID ...]
 - 每一類的代表案例：每個細分的第一次（依紀錄的順序），寫出題目、第幾次、seed、來自哪筆任務集紀錄、trace 的路徑，以及關鍵句。關鍵句是不成立的條件與細節、新增工單的標題與嚴重度，以及最終回答的前 160 個字元（從這次執行自己的 run record 讀；沒有回答時寫 `no final answer`）。`unclassified` 的執行全部列出。
 - 回答與工單檔不符（不計入成功率）：回答一欄是 `inconsistent` 的執行，不論結果是否通過。依題目列出不符的次數、有呼叫被擋下的次數（檢查點的結果是 `policy_deny`、`rejected`、`timeout`、`input_closed` 或 `no_terminal`）、其中不符的次數，與這題的執行次數，最後列出第一次不符的執行。
 
-對任務集[量測結果](results/agent.md#量測結果)的五筆重新判定紀錄執行的結果（排行表與不符的部分）：
+對任務集[量測結果](results/agent.md#2026-12-04-任務集的量測結果)的五筆重新判定紀錄執行的結果（排行表與不符的部分）：
 
 ```
 380 run(s) in 5 task-set record(s) (20261204T035853555Z-32522a, 20261204T035853761Z-28ee9e, 20261204T035853941Z-2deb1e, 20261204T035854120Z-dc15be, 20261204T035854278Z-9e0d8f); 37 did not pass; seeds are counted once across records

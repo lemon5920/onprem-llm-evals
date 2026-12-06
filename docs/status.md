@@ -8,7 +8,7 @@
 
 ### 已決定（#25，2026-12-05）
 
-- **`repetition_penalty`**：之後的評測在請求中明確送出 1.05。`rag ask`、`eval-generation` 與 `eval-judge` 的預設已改（見[取樣參數的預設值](runs.md#取樣參數的預設值)）。這一節的數字是改之前量的；送 1.05 的 D1 與這一節不送的 G1 回答 150/150 逐字相同（見[明確送 1.05 與不送](results/generation.md#明確送-105-與不送2026-12-05-量測)），所以 G1 的數字在改了預設之後仍然適用；AWQ（G3）沒有這樣量過。
+- **`repetition_penalty`**：之後的評測在請求中明確送出 1.05。`rag ask`、`eval-generation` 與 `eval-judge` 的預設已改（見[取樣參數的預設值](runs.md#取樣參數的預設值)）。[2026-12-05 在 VM 上比較取樣預設值與 AWQ](results/generation.md#2026-12-05-在-vm-上比較取樣預設值與-awq)的數字是改之前量的；送 1.05 的 D1 與那一節不送的 G1 回答 150/150 逐字相同（見[明確送 1.05 與不送](results/generation.md#明確送-105-與不送2026-12-05-量測)），所以 G1 的數字在改了預設之後仍然適用；AWQ（G3）沒有這樣量過。
 - **4-bit AWQ**：生成評測不換模型，維持 bf16，先前的評測結果繼續有效。之後若要改用 4-bit，先以 4-bit 完整重跑一次評測。
 - **檢索命中**：保留嚴格命中，另外並列寬鬆命中（見[寬鬆命中與四類歸因](results/generation.md#寬鬆命中與四類歸因2026-12-05-重算)）。
 - **逐題檢查的 11 題**：候選段落都只到間接相關，不補進題庫。
@@ -29,7 +29,7 @@
 
 ### 待決定
 
-任務集的依據見 [Agent 的結果](results/agent.md#量測結果)。
+任務集的依據見 [Agent 的結果](results/agent.md#2026-12-04-任務集的量測結果)。
 
 - 模型的回覆是 server 沒有解析的 tool call 文字時，loop 是否該把它當成錯誤、讓模型重試，而不是當成最終回答：#33 加了 `--on-tool-call-text retry`（見 [server 沒有解析的 tool call 文字](agent.md#server-沒有解析的-tool-call-文字--on-tool-call-text)）。2026-12-05 量過一次，重試後 5 次中 0 次改送合法的呼叫，預設維持 `answer`（見[量測結果](results/agent.md#--on-tool-call-text-的量測結果)）。
 - `disk-80` 是否保留為邊界題：19 次全部把 80% 當成超過 80%。
@@ -39,7 +39,7 @@
 
 回填文字的依據見[回填文字版本的量測結果](results/agent.md#回填文字版本的量測結果)。
 
-- 預設是否換成 `states-outcome-and-asks`：2026-12-05 換成 `states-outcome-and-asks`（#35），見[回填文字的版本](agent-permissions.md#回填文字的版本)。這一節的數字是換之前量的，不受影響。
+- 預設是否換成 `states-outcome-and-asks`：2026-12-05 換成 `states-outcome-and-asks`（#35），見[回填文字的版本](agent-permissions.md#回填文字的版本)。[回填文字版本的量測結果](results/agent.md#回填文字版本的量測結果)的數字是換之前量的，不受影響。
 
 ### 尚未完成
 

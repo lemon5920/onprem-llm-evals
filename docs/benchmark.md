@@ -168,7 +168,7 @@ environment.server.manifest.engine.name: "vllm" -> "sglang"
 
 路徑依字串排序，所以 `argv[10]` 排在 `argv[1]` 之前。
 
-## 量測
+## 在 GCP VM 上量測
 
 在 VM 內量測，排除網路延遲：
 

@@ -1,6 +1,6 @@
 # GCP G2
 
-在 GCP 的 VM 上執行引擎與評測：前置條件、VM 的規格、`scripts/gcp/` 的腳本、安裝與啟動引擎、執行 RAG 評測、計費與關機。在 VM 上量效能見[效能量測](benchmark.md#量測)。
+在 GCP 的 VM 上執行引擎與評測：前置條件、VM 的規格、`scripts/gcp/` 的腳本、安裝與啟動引擎、執行 RAG 評測、計費與關機。在 VM 上量效能見[效能量測](benchmark.md#在-gcp-vm-上量測)。
 
 在 GCP G2（`g2-standard-8`，一顆 NVIDIA L4，24 GB VRAM）上以 CUDA 執行 vLLM 與 SGLang。腳本在 `scripts/gcp/`，在 Mac 上執行；引擎的安裝與啟動腳本在 VM 上執行。
 
@@ -129,7 +129,7 @@ Manifest 在 CUDA 上記錄：`backend` 是 `cuda` 與 Torch 編譯時的 CUDA �
 | 重排序 | `serve-reranker-cuda.sh`（Infinity 0.0.80） | `BAAI/bge-reranker-v2-m3`，revision 與 `serve-reranker.sh` 相同，float16，batch 32 | 8002 | Torch 的 `set_per_process_memory_fraction(0.10)` |
 | Qdrant | `qdrant.sh`（VM 的映像檔沒有 Docker，所以是固定 SHA-256 的 1.20.2 執行檔） | | 6333 | |
 
-2026-12-02 在 L4（23,034 MiB）上量到的 `nvidia-smi` 每個行程的用量：LLM 16,176 到 17,396 MiB（權重 14.29 GiB，KV 快取 0.6 或 1.12 GiB，見[下面的生成評測](results/generation.md#2026-12-02-在-vm-上的生成評測)），embedding 1,612 到 1,756 MiB，重排序 2,450 到 2,460 MiB；四個一起時最多 21,631 MiB。份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載靜態連結的 `qdrant-x86_64-unknown-linux-musl.tar.gz`（glibc 版需要 glibc 2.38，Ubuntu 22.04 只有 2.35），比對 GitHub 列出的 SHA-256（`7c3e956b…`）後解到 `.engines/qdrant-v1.20.2-musl/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
+2026-12-02 在 L4（23,034 MiB）上量到的 `nvidia-smi` 每個行程的用量：LLM 16,176 到 17,396 MiB（權重 14.29 GiB，KV 快取 0.6 或 1.12 GiB，見[生成評測的結果](results/generation.md#2026-12-02-在-vm-上的生成評測)中的「2026-12-02 在 VM 上的生成評測」），embedding 1,612 到 1,756 MiB，重排序 2,450 到 2,460 MiB；四個一起時最多 21,631 MiB。份額可用環境變數 `CHAT_GPU_SHARE`、`EMBEDDING_GPU_SHARE`、`RERANKER_GPU_SHARE` 改變。Infinity 沒有限制記憶體的旗標，所以 `serve-reranker-cuda.sh` 設定 `TORCH_CUDA_MEMORY_FRACTION`，並把 `scripts/torch-memory-fraction/` 放上 `PYTHONPATH`：其中的 `sitecustomize.py` 在 Torch 初始化 CUDA 時呼叫 `torch.cuda.set_per_process_memory_fraction`，超過份額的配置會失敗，不會占用其他伺服器的記憶體；值不在 0 到 1 之間或無法匯入 Torch 時，伺服器不啟動。重排序伺服器的 manifest 記錄這個變數（引擎 `infinity-cuda`，backend `cuda`）。`install-infinity-cuda.sh` 以與 `install-infinity.sh` 相同的版本與解析日期把 Infinity 裝進 `.engines/infinity-cuda`。`qdrant.sh` 在使用者不能直接使用 Docker、但可以不輸入密碼執行 `sudo` 時改用 `sudo docker`。沒有安裝 Docker 的 Linux x86_64 主機（例如 VM 的映像檔）上，它改用 Qdrant 1.20.2 的官方執行檔：從 GitHub release 下載靜態連結的 `qdrant-x86_64-unknown-linux-musl.tar.gz`（glibc 版需要 glibc 2.38，Ubuntu 22.04 只有 2.35），比對 GitHub 列出的 SHA-256（`7c3e956b…`）後解到 `.engines/qdrant-v1.20.2-musl/`，資料、記錄與行程編號放在 `.qdrant/`（不納入版控）；同樣只聽 `127.0.0.1:6333`、關閉 telemetry，所有設定以環境變數指定。
 
 `setup-rag-cuda.sh` 在 VM 上安裝缺少的部分，不假設 VM 上已有任何東西（例如重建 VM 之後）：`check-cxx.sh` 不通過時執行 `install-cxx.sh`、`uv sync`、引擎環境無法匯入 vLLM 或 Infinity 時執行 `install-vllm-cuda.sh` 或 `install-infinity-cuda.sh`，最後確認 Docker 可用（直接或經 `sudo`）並印出版本與 GPU。
 
