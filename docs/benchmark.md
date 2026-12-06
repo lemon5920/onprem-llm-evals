@@ -50,7 +50,7 @@ ignore_eos = true
 text = "..."
 ```
 
-`[sampling]` 中 `temperature` 以外的欄位原樣放進請求內容。`ignore_eos` 是 vLLM 與 SGLang 都接受的擴充欄位，讓每個請求都產生剛好 `max_tokens` 個 token。`unique_prefix = true` 時，每個請求的 user message 前面加上一段隨機標籤，兩個請求共用的前綴只剩 chat template，所以 TTFT 量到的是完整的 prefill，而不是 prefix cache 命中。Worker `w` 的第 `k` 個量測請求使用第 `(w × 每個 worker 的請求數 + k) mod prompts 數` 個 prompt。
+`[sampling]` 中 `temperature` 以外的欄位原樣放進請求內容。`ignore_eos` 是 vLLM 與 SGLang 都接受的擴充欄位，讓每個請求都產生剛好 `max_tokens` 個 token。`unique_prefix = true` 時，每個請求的 user message 前面加上一段隨機標籤，兩個請求共用的前綴只剩 chat template，所以題目文字不會命中 prefix cache；固定的 chat template 開頭仍會命中（實測見[引擎效能的結果](results/engine-performance.md#2026-12-05-的結果14b-awq)），TTFT 量的是其餘部分的 prefill。Worker `w` 的第 `k` 個量測請求使用第 `(w × 每個 worker 的請求數 + k) mod prompts 數` 個 prompt。
 
 Run record 以 `workload.file`（路徑與檔案內容的 SHA-256）與 `workload.content`（解析後的內容）記錄 workload，以 `workload.load` 記錄負載模式、併發數、每個 worker 的請求數與暖機請求數。
 
