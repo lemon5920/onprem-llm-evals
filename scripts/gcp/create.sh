@@ -4,7 +4,9 @@
 # Usage: GCP_PROJECT=... GCP_ACCOUNT=... scripts/gcp/create.sh
 #
 # Does nothing when the instance already exists. Tries the zones in common.sh
-# in order (lowest price first) and moves on only when a zone has no capacity.
+# in order (lowest price first) and moves on only when a zone has no capacity
+# or does not offer the VM (those are listed at the end); any other failure
+# stops it.
 # The VM has no service account and no API scopes, and stops itself after
 # MAX_RUN_DURATION. block-project-ssh-keys keeps `gcloud compute ssh` from
 # adding keys to the project's metadata; it adds them to this instance's
@@ -31,12 +33,16 @@ for zone in "${ZONES[@]}"; do
       "${CREATE_FLAGS_AFTER_DISK[@]}" 2>&1)"; then
     echo "$output"
     log_event start "$zone" "$(instance_field "$zone" lastStartTimestamp)"
+    report_skipped
     exec "$(dirname "${BASH_SOURCE[0]}")/keepalive.sh" 120
   fi
   echo "$output" >&2
-  if ! is_stockout "$output"; then
-    exit 1
-  fi
+  case "$(zone_failure "$output")" in
+    stockout) ;;
+    unsupported) skip_zone "$zone" "$output" ;;
+    *) report_skipped; exit 1 ;;
+  esac
 done
+report_skipped
 echo "error: no L4 capacity in ${ZONES[*]}" >&2
 exit 1

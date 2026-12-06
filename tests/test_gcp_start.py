@@ -1,7 +1,7 @@
 """scripts/gcp/start.sh and the scripts around it against a stand-in gcloud (tests/fake_gcloud.py) that keeps
 VMs, disks, and snapshots in a file: the start in the VM's zone, the move to another zone by snapshot when
 that zone has no capacity, the wait and the next round, the stop on any other error, the convergence after an
-interruption, and the usage log. No real gcloud is run."""
+interruption, the zones that do not offer the VM, and the usage log. No real gcloud is run."""
 
 import json
 import os
@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import gcp_errors
 from onprem_llm_evals import gcp_usage
 
 REPO = Path(__file__).resolve().parent.parent
@@ -300,3 +301,70 @@ def test_pull_copies_the_bench_logs_without_overwriting(gcp, tmp_path):
     assert (here / "bench.txt").read_text() == "kept\n"
     assert (tmp_path / ".server" / "gcp-bench" / "20261206T110000Z-sglang-m" / "bench.txt").exists()
     assert "bench: 2 in" in result.stdout
+
+
+# How common.sh tells the three failures apart, on what gcloud printed on 2026-12-05 (tests/gcp_errors.py).
+UNSUPPORTED_MESSAGE = ("A g2-standard-8 VM instance with 1 nvidia-l4 accelerator(s) is not supported in the us-east1-d "
+                       "zone with your configuration.  Retry your request in a zone that supports the machine type "
+                       "and configuration you require. For more information, view the troubleshooting documentation.")
+
+
+def common(function, text):
+    script = f'source scripts/gcp/common.sh; {function} "$1"'
+    return subprocess.run(["bash", "-c", script, "bash", text], cwd=REPO, capture_output=True, text=True, check=True,
+                          env={**os.environ, "GCP_PROJECT": "p", "GCP_ACCOUNT": "a"}).stdout.strip()
+
+
+@pytest.mark.parametrize("output, kind", [
+    (gcp_errors.STOCKOUT_START, "stockout"),
+    (gcp_errors.STOCKOUT_PLAIN_CODE, "stockout"),
+    (gcp_errors.UNSUPPORTED_CREATE, "unsupported"),
+    ("ERROR: The zone 'us-east4-a' does not have enough resources available", "stockout"),
+    ("ERROR: Quota 'GPUS_ALL_REGIONS' exceeded. Limit: 1.0 globally.", "other"),
+])
+def test_a_failure_is_a_stockout_an_unsupported_zone_or_something_else(output, kind):
+    assert common("zone_failure", output) == kind
+
+
+def test_the_message_of_an_unsupported_zone_is_unwrapped_onto_one_line():
+    assert common("failure_message", gcp_errors.UNSUPPORTED_CREATE) == UNSUPPORTED_MESSAGE
+
+
+def test_a_zone_that_does_not_offer_the_vm_is_tried_once_per_run_and_listed_at_the_end(gcp):
+    stockout = {HOME: 1, **{zone: -1 for zone in OTHERS if zone != "us-east1-d"}}
+    errors = {"us-east1-d": gcp_errors.UNSUPPORTED_CREATE, "northamerica-northeast1-b": gcp_errors.STOCKOUT_PLAIN_CODE}
+    result = gcp("start.sh", state=stopped_vm(stockout=stockout, errors=errors))
+    assert result.returncode == 0, result.stderr
+    tried = [zone_of(c) for c in gcp.calls if c[1:3] in (["instances", "start"], ["instances", "create"])]
+    assert tried == [HOME, *OTHERS, HOME], "the unsupported zone is not tried in the second round"
+    assert "not a stockout" not in result.stderr
+    assert f"Skipped, not offered with this configuration:\n  us-east1-d: {UNSUPPORTED_MESSAGE}\n" in result.stderr
+    assert gcp.state["instances"][HOME]["status"] == "RUNNING"
+
+
+def test_a_later_round_skips_the_unsupported_zone_and_moves_on(gcp):
+    stockout = {HOME: 2, **{zone: -1 for zone in OTHERS if zone not in ("us-east1-d", "us-west1-a")}, "us-west1-a": 1}
+    result = gcp("start.sh", state=stopped_vm(stockout=stockout, errors={"us-east1-d": gcp_errors.UNSUPPORTED_CREATE}))
+    assert result.returncode == 0, result.stderr
+    tried = [zone_of(c) for c in gcp.calls if c[1:3] in (["instances", "start"], ["instances", "create"])]
+    second = OTHERS[:OTHERS.index("us-west1-a") + 1]
+    assert tried == [HOME, *OTHERS, HOME, *[z for z in second if z != "us-east1-d"]]
+    assert list(gcp.state["instances"]) == ["us-west1-a"] and "us-east1-d: A g2-standard-8" in result.stderr
+
+
+def test_here_stops_when_its_own_zone_does_not_offer_the_vm(gcp):
+    result = gcp("start.sh", "--here", state=stopped_vm(errors={HOME: gcp_errors.UNSUPPORTED_CREATE}))
+    assert result.returncode == 1
+    assert "no zone tried offers g2-standard-8" in result.stderr
+    assert len(gcp.did("compute", "instances", "start")) == 1
+
+
+def test_create_skips_a_zone_that_does_not_offer_the_vm_and_lists_it(gcp):
+    zones = OTHERS[:OTHERS.index("us-east1-d")]
+    state = {"instances": {}, "disks": {}, "snapshots": [], "stockout": {z: -1 for z in zones if z != HOME},
+             "errors": {HOME: gcp_errors.STOCKOUT_START, "us-east1-d": gcp_errors.UNSUPPORTED_CREATE}}
+    result = gcp("create.sh", state=state)
+    assert result.returncode == 0, result.stderr
+    created = [zone_of(c) for c in gcp.did("compute", "instances", "create")]
+    assert created[-2:] == ["us-east1-d", "us-west1-a"] and list(gcp.state["instances"]) == ["us-west1-a"]
+    assert f"  us-east1-d: {UNSUPPORTED_MESSAGE}" in result.stderr

@@ -14,7 +14,10 @@
 #    zone again, and go on from step 2, until a start works or --max-minutes
 #    have passed (no limit by default; 0 tries each zone once).
 #
-# Any failure other than a stockout (quota, policy, permission) stops at once.
+# A zone that answers that it does not offer this machine and accelerator
+# (reason configuration_availability) is skipped for the rest of the run and
+# listed at the end. Any other failure that is not a stockout (quota, policy,
+# permission) stops at once.
 # --here only ever starts the VM in its own zone, with the same waits.
 #
 # Rerunning converges after an interruption: with two VMs of the name, one
@@ -41,7 +44,7 @@ while [[ $# -gt 0 ]]; do
     --max-minutes)
       [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "error: --max-minutes takes a whole number" >&2; exit 2; }
       max_minutes="$2"; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -112,6 +115,7 @@ clean_up() {
 # move left behind. Exits.
 finish() {
   local zone="$1" status armed=0 cleaned=0
+  report_skipped
   log_event start "$zone" "$(instance_field "$zone" lastStartTimestamp)"
   gc compute instances list --filter="name=($INSTANCE)"
   "$SCRIPTS/keepalive.sh" 120 || armed=$?
@@ -127,13 +131,19 @@ finish() {
   exit 0
 }
 
-# A failure that is not a stockout ends the script.
-stop_unless_stockout() {
-  echo "$1" >&2
-  if ! is_stockout "$1"; then
-    echo "error: not a stockout; stopping.${snapshot:+ Snapshot $snapshot is kept.}" >&2
-    exit 1
-  fi
+# A failed start or create in zone $1 (gcloud's output in $2): a stockout goes
+# on, a zone that does not offer the VM is skipped from now on, anything else
+# ends the script.
+on_failure() {
+  echo "$2" >&2
+  case "$(zone_failure "$2")" in
+    stockout) ;;
+    unsupported) skip_zone "$1" "$2" ;;
+    *)
+      report_skipped
+      echo "error: not a stockout; stopping.${snapshot:+ Snapshot $snapshot is kept.}" >&2
+      exit 1 ;;
+  esac
 }
 
 try_start() {
@@ -143,7 +153,7 @@ try_start() {
     echo "$output"
     return 0
   fi
-  stop_unless_stockout "$output"
+  on_failure "$1" "$output"
   return 1
 }
 
@@ -173,7 +183,7 @@ try_create() {
       "${CREATE_FLAGS_BEFORE_DISK[@]}" \
       --create-disk="name=$INSTANCE,boot=yes,auto-delete=no,size=${disk_gb}GB,type=$BOOT_DISK_TYPE,source-snapshot=projects/$GCP_PROJECT/global/snapshots/$snapshot" \
       "${CREATE_FLAGS_AFTER_DISK[@]}" 2>&1)"; then
-    stop_unless_stockout "$output"
+    on_failure "$zone" "$output"
     return 1
   fi
   echo "$output"
@@ -203,20 +213,36 @@ fi
 
 home="$(cut -f1 <<<"$listed")"
 log_pending_stop "$home"
+# Whether every zone this run may try has said it does not offer the VM.
+all_skipped() {
+  local zone
+  is_skipped "$home" || return 1
+  $here && return 0
+  for zone in "${ZONES[@]}"; do
+    is_skipped "$zone" || return 1
+  done
+}
+
 while true; do
-  if try_start "$home"; then
+  if ! is_skipped "$home" && try_start "$home"; then
     finish "$home"
   fi
   if ! $here; then
     take_snapshot "$home"
     for zone in "${ZONES[@]}"; do
-      [[ "$zone" != "$home" ]] || continue
+      [[ "$zone" != "$home" ]] && ! is_skipped "$zone" || continue
       if try_create "$zone"; then
         finish "$zone"
       fi
     done
   fi
+  if all_skipped; then
+    report_skipped
+    echo "error: no zone tried offers $MACHINE_TYPE with this configuration.${snapshot:+ Snapshot $snapshot is kept.}" >&2
+    exit 1
+  fi
   if out_of_time; then
+    report_skipped
     echo "error: no capacity within --max-minutes $max_minutes.${snapshot:+ Snapshot $snapshot is kept; the next start.sh reuses it while the VM has not booted.}" >&2
     exit 1
   fi

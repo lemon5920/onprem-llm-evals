@@ -19,6 +19,10 @@ ACCELERATOR="type=nvidia-l4,count=1"
 #   northamerica-northeast1, northamerica-northeast2 0.939925708; us-west4 0.96143698.
 # Zones of one price keep their earlier order. The project's exception to
 # constraints/compute.vmExternalIpAccess names this instance in these zones.
+# us-east1-d answered both creates of 2026-12-05 with "not supported in the
+# us-east1-d zone with your configuration" (reason configuration_availability);
+# it stays listed, since that may not last, and start.sh and create.sh skip a
+# zone that answers so (zone_failure below).
 ZONES=(
   us-east4-a us-east4-c
   us-central1-a us-central1-b us-central1-c
@@ -49,9 +53,13 @@ CREATE_FLAGS_BEFORE_DISK=(
   --instance-termination-action=STOP
 )
 CREATE_FLAGS_AFTER_DISK=(--no-service-account --no-scopes --metadata=block-project-ssh-keys=TRUE)
-# What GCP says when a zone has no capacity. Any other failure (quota, policy,
-# permission) stops create.sh and start.sh instead of moving on.
+# What GCP says when a zone has no capacity. A zone that does not offer the
+# machine and accelerator at all answers with the same code and top message, so
+# zone_failure looks at the errorInfo reason first.
 STOCKOUT="ZONE_RESOURCE_POOL_EXHAUSTED|does not have enough resources|stockout"
+UNSUPPORTED="reason: configuration_availability"
+# Zones skipped in this run as `<zone>: <GCP's message>`, listed by report_skipped.
+SKIPPED=()
 
 GCP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/.gcp"
 # One line per start and stop, read by `python -m onprem_llm_evals.gcp_usage`.
@@ -61,8 +69,48 @@ gc() {
   gcloud --project="$GCP_PROJECT" --account="$GCP_ACCOUNT" --quiet "$@"
 }
 
-is_stockout() {
-  grep -qE "$STOCKOUT" <<<"$1"
+# How a start or create failed, from gcloud's output in $1:
+#   unsupported  the zone does not offer this machine and accelerator
+#                (errorInfo reason configuration_availability): skip the zone;
+#   stockout     no capacity now (reason resource_availability, or the older
+#                messages in STOCKOUT): try the next zone, and later rounds;
+#   other        anything else (quota, policy, permission): stop.
+zone_failure() {
+  if grep -qE "$UNSUPPORTED" <<<"$1"; then
+    echo unsupported
+  elif grep -qE "$STOCKOUT" <<<"$1"; then
+    echo stockout
+  else
+    echo other
+  fi
+}
+
+# GCP's message in gcloud's output: the localizedMessage, unwrapped onto one line.
+failure_message() {
+  awk '/^- localizedMessage:/ {inside = 1; next}
+       inside && /^    message: / {sub(/^    message: /, ""); text = $0; open = 1; next}
+       open && /^      / {sub(/^ +/, ""); text = text " " $0; next}
+       open {print text; exit}' <<<"$1"
+}
+
+# Remember that zone $1 does not offer this VM (gcloud's output in $2).
+skip_zone() {
+  SKIPPED+=("$1: $(failure_message "$2")")
+  echo "=== $1 does not offer $MACHINE_TYPE with this configuration; not trying it again in this run" >&2
+}
+
+is_skipped() {
+  local entry
+  for entry in "${SKIPPED[@]+"${SKIPPED[@]}"}"; do
+    [[ "$entry" == "$1: "* ]] && return 0
+  done
+  return 1
+}
+
+report_skipped() {
+  (( ${#SKIPPED[@]} )) || return 0
+  echo "Skipped, not offered with this configuration:" >&2
+  printf '  %s\n' "${SKIPPED[@]}" >&2
 }
 
 # `<zone>\t<status>` per VM named $INSTANCE. There are two only while start.sh

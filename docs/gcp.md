@@ -73,7 +73,11 @@ scripts/gcp/delete.sh     # 刪除 VM 與開機磁碟；已不存在時什麼都
 
 其他行為：
 
-- **非缺貨的錯誤**：缺貨以 GCP 的錯誤訊息判斷（`ZONE_RESOURCE_POOL_EXHAUSTED`、`does not have enough resources`、`stockout`，與 `create.sh` 相同）。配額、組織政策、權限等其他錯誤立刻停止並印出訊息，不會當成缺貨繼續試；這時什麼都不刪，已拍的快照保留。
+- **三種失敗**（`common.sh` 的 `zone_failure`，`create.sh` 相同）：
+  - **這個 zone 不提供這個機型與 GPU 的組合**：錯誤的 `errorInfo` 中 `reason` 是 `configuration_availability`，訊息是「is not supported in the … zone with your configuration」。錯誤代碼與上層訊息和缺貨相同（`ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS`、`does not have enough resources`），所以先看 `reason`。這個 zone 在本次執行之後的各輪不再試，結束時（成功或失敗）列出被跳過的 zone 與 GCP 的訊息；每個可試的 zone 都被跳過時以結束碼 1 停止（`--here` 時是 VM 所在的 zone）。
+  - **缺貨**：`reason` 是 `resource_availability`，或訊息符合 `ZONE_RESOURCE_POOL_EXHAUSTED`、`does not have enough resources`、`stockout`（代碼有沒有 `_WITH_DETAILS` 都算）。換下一個 zone，之後的各輪照常再試。
+  - **其他錯誤**：配額、組織政策、權限等立刻停止並印出訊息，不會當成缺貨繼續試；這時什麼都不刪，已拍的快照保留。
+  - `us-east1-d` 在 2026-12-05 的兩次建立（兩次 `start.sh` 各一次）都回報不提供 `g2-standard-8` 加一顆 L4。它仍留在 `ZONES` 中：它在核准清單與組織政策的例外中，而且這可能不是長期的狀態。
 - **`--here`**：只在目前的 zone 啟動，不拍快照也不搬，缺貨時同樣等十分鐘再試。
 - **中斷後重跑**：同名的 VM 可能同時存在於兩個 zone（新的 `RUNNING`、舊的 `TERMINATED`）。`start.sh` 以 `RUNNING` 的為準，刪除另一台、它的磁碟與快照；兩台都不是 `RUNNING` 時報錯，不猜，要人處理。
 - **其他腳本遇到兩台同名的 VM 時**（`stop.sh`、`ssh.sh`、`job.sh`、`keepalive.sh`、`push.sh`、`pull.sh`、`create.sh`）：用不是 `TERMINATED` 的那一台；不是剛好一台時報錯，請先跑 `start.sh` 收斂。`delete.sh` 刪除每一台。
