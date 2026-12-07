@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from onprem_llm_evals.rag import judge
-from onprem_llm_evals.rag.generation_eval import read_generation_run
+from onprem_llm_evals.rag.generation_eval import read_generation_run, source_label_name
 from onprem_llm_evals.server_manifest import describe_weights
 
 # How many differing question ids to print before "and N more".
@@ -34,6 +34,8 @@ def describe(record: dict[str, Any]) -> list[str]:
     return [
         f"model {request['model']}; weights {weights}",
         "request " + ", ".join(f"{k}={v}" for k, v in sent.items()),
+        f"prompt template {record['workload'].get('prompt', {}).get('template_sha256', 'unrecorded')[:12]}; "
+        f"source label {source_label_name(record)}",
         "server sampling defaults " + (
             "not recorded (the server applied its own defaults; manifest without generation_config)"
             if defaults is None else str(defaults)),

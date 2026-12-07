@@ -215,13 +215,14 @@ uv run rag ask "如何限制容器可以使用的 CPU 與記憶體？" --corpus 
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
 | `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](runs.md#取樣參數的預設值) |
+| `--source-label` | `start`：每個來源的標籤是段落開頭所在的標題階層，與加入這個選項之前相同；`covered` 另列出段落內開始的小節，見[段落的標籤](generation-eval.md#段落的標籤) |
 | `--server-manifest` | `.server/manifest.json` |
 
 檢索與 `rag eval-retrieval` 共用同一個 `Retriever`，策略旗標（`--rerank-top`、`--rrf-k`、`--bm25-k1`、`--bm25-b`、`--reranker-base-url`、`--reranker-model`、`--reranker-manifest`、`--rerank-cache`、`--no-rerank-cache`）的意思見[「檢索策略」](retrieval-eval.md#檢索策略)。重排序開啟時需要重排序伺服器（port 8002）；`--strategy dense --no-rerank` 是原本的行為（Qdrant 精確搜尋）。其餘的 `--embedding-*`、`--qdrant-url`、`--rag-dir`、`--runs-dir` 與 `rag index` 相同。LLM 是 `scripts/serve-vllm-metal.sh` 或 `scripts/serve-sglang.sh` 以預設值在 port 8000 啟動的 server，`rag ask` 只用 OpenAI 相容 API，不在意是哪個引擎。
 
 Dense 的搜尋是精確搜尋（`"params": {"exact": true}`），以 cosine 相似度掃過全部向量，不經過 HNSW 索引。問題原樣送去 embedding：bge-m3 的模型卡說明 dense 檢索的問題與段落都不需要加指令前綴。
 
-Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板，system message 依問題的語言二選一：問題含任何中日韓文字時用繁體中文寫的那一則，否則用英文那一則。兩則都要求只根據編號的來源回答、在每個論點後以 `[1]`、`[2][3]` 引用；英文那一則要求以英文回答，中文那一則要求以台灣使用的繁體中文回答、不要用簡體中文。來源沒有答案時，兩則都要求只回一句固定的話，英文是 `The sources do not contain the answer.`，中文是 `資料來源中沒有答案。`，程式以完全相同的字串判斷模型是否放棄回答。只用一則英文 system message、在其中寫出中文規則時，Qwen2.5-7B 連英文問題也以中文回答，所以分成兩則。User message 依序列出 `[n] <語料>: <路徑> > <標題階層>` 與段落文字，最後是問題。回答中的 `[n]`、`[n][m]`、`[n, m]` 都算引用，但程式碼區塊、行內程式碼，以及緊接在英文字母、底線、`]` 或 `)` 之後的方括號（例如 `deep[0]`、`a[0][1]`、`fn()[0]`）不算；緊接在數字之後的算（`預設是 5[1]`）。引用了不存在的編號時另外列出。兩則 system message、來源與 user message 的模板合起來計算 SHA-256，寫進 run record。
+Prompt 是 `src/onprem_llm_evals/rag/prompt.py` 中手寫的模板，system message 依問題的語言二選一：問題含任何中日韓文字時用繁體中文寫的那一則，否則用英文那一則。兩則都要求只根據編號的來源回答、在每個論點後以 `[1]`、`[2][3]` 引用；英文那一則要求以英文回答，中文那一則要求以台灣使用的繁體中文回答、不要用簡體中文。來源沒有答案時，兩則都要求只回一句固定的話，英文是 `The sources do not contain the answer.`，中文是 `資料來源中沒有答案。`，程式以完全相同的字串判斷模型是否放棄回答。只用一則英文 system message、在其中寫出中文規則時，Qwen2.5-7B 連英文問題也以中文回答，所以分成兩則。User message 依序列出 `[n] <語料>: <路徑> > <標題階層>` 與段落文字，最後是問題；`--source-label covered` 時標籤另有段落內開始的小節（見[段落的標籤](generation-eval.md#段落的標籤)）。回答中的 `[n]`、`[n][m]`、`[n, m]` 都算引用，但程式碼區塊、行內程式碼，以及緊接在英文字母、底線、`]` 或 `)` 之後的方括號（例如 `deep[0]`、`a[0][1]`、`fn()[0]`）不算；緊接在數字之後的算（`預設是 5[1]`）。引用了不存在的編號時另外列出。兩則 system message、來源與 user message 的模板合起來計算 SHA-256，寫進 run record。
 
 開始前，`rag ask` 確認三件事，不符合時結束碼為 2：embedding server 提供的模型與建立索引時相同，兩邊 manifest 的模型 revision 相同，Qdrant 的 point 數等於 `index.json` 記錄的數目。使用 BM25 時另外確認從 Qdrant 讀回的 point 數相同；重排序時確認重排序伺服器提供該模型。
 
@@ -263,7 +264,7 @@ Trace 的根是 `rag.index`，每份語料一個 `rag.corpus`，底下是 `rag.p
 | `workload.question` | 問題 |
 | `workload.index` | `index.json` 中會影響結果的部分：建立索引的 `index_run_id`、語料與 commit、解析器、切塊設定、embedding 設定、distance 與維度、文件數、chunk 數與 point 數（`counts`，不含建立索引的耗時），以及建立索引時的 embedding server manifest |
 | `workload.retrieval` | `k`、`corpus`、`depth`、distance、搜尋參數（`exact: true`）、問題的前綴、策略與它全部的設定（`strategy`，與 `eval-retrieval` 相同）；重排序時另有 `rerank_cache`（`on` 或 `off`），因為快取命中會改變記錄的耗時 |
-| `workload.prompt` | 模板全文與 SHA-256、兩句放棄回答的句子（`abstention`）、選擇 system message 的規則 |
+| `workload.prompt` | 模板全文與 SHA-256、兩句放棄回答的句子（`abstention`）、選擇 system message 的規則，以及標籤的方式（`source_label`：名稱與意思；沒有這個欄位的舊紀錄是 `start`） |
 | `workload.request` | LLM 請求的參數，與 `chat` 相同 |
 | `results.retrieved[]` | 每個來源的名次（`rank`，即 prompt 中的編號）、point ID、分數、語料、`doc_id`、`start`、`end`、標題階層與 token 數；重排序時另有 `first_stage_rank` 與 `first_stage_score` |
 | `results.answer`、`results.cited`、`results.cited_unknown` | 回答、引用的編號、引用了但不存在的編號 |

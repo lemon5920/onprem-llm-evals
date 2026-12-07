@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -24,6 +25,8 @@ from onprem_llm_evals.rag.strategies import fuse
 from onprem_llm_evals.rag.verify import brute_force_top_k, compare
 
 LLM_MODEL = "org/llm-4bit"
+# The prompt template hash of every generation record before --source-label (start).
+E7FAFAC = "e7fafac03c8f146901c6a9079c8d843af9ba2fff1b267830c791c936a98a12fd"
 EMBED_MODEL = "BAAI/bge-m3"
 RERANK_MODEL = "BAAI/bge-reranker-v2-m3"
 DIMENSIONS = 16
@@ -1263,4 +1266,33 @@ def test_eval_generation_sends_1_05_by_default_and_server_sends_none_as_before(w
     assert code == 0
     assert record["workload"]["request"]["repetition_penalty"] == 1.0
     assert servers.chat_bodies and all(body["repetition_penalty"] == 1.0 for body in servers.chat_bodies)
+    capsys.readouterr()
+
+
+def test_eval_generation_labels_by_start_unless_told_and_records_the_rule(workspace, capsys):
+    servers = Servers()
+    servers.answer = GENERATED.__getitem__
+    build_index(workspace, servers)
+    resolved_bank(workspace)
+
+    _, default, _ = eval_generation(workspace, servers, "-k", "2")
+    sent_default = list(servers.chat_bodies)
+    servers.chat_bodies.clear()
+    _, start, _ = eval_generation(workspace, servers, "-k", "2", "--source-label", "start")
+    # `start` is the prompt of every record before the choice: same requests, same template and hash.
+    assert servers.chat_bodies == sent_default
+    for record in (default, start):
+        assert record["workload"]["prompt"]["template_sha256"] == E7FAFAC
+        assert record["workload"]["prompt"]["source_label"]["name"] == "start"
+    servers.chat_bodies.clear()
+
+    _, covered, _ = eval_generation(workspace, servers, "-k", "2", "--source-label", "covered")
+    described = covered["workload"]["prompt"]
+    assert described["source_label"]["name"] == "covered" and described["template_sha256"] != E7FAFAC
+    assert described["template"].startswith(start["workload"]["prompt"]["template"] + "\n\n---\n\nSource label:")
+    labels = [line for body in servers.chat_bodies for line in body["messages"][1]["content"].splitlines()
+              if re.match(r"\[\d+\] ", line)]
+    assert labels and any(" | then: " in line for line in labels), labels
+    report = generation_eval.report(covered)
+    assert "source_label=covered" in report[0]
     capsys.readouterr()

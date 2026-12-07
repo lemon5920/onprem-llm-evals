@@ -18,10 +18,12 @@ from onprem_llm_evals.rag import (
     generation_compare,
     generation_eval,
     judge,
+    prompt,
     qdrant,
     questions,
     rerank,
     retrieval_eval,
+    source_labels,
 )
 from onprem_llm_evals.rag.strategies import FIRST_STAGES, RRF_K, Strategy
 from onprem_llm_evals.rag.ask import (
@@ -136,6 +138,11 @@ def _add_generation_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-tokens", type=int, default=generation_eval.DEFAULT_MAX_TOKENS)
     parser.add_argument("--temperature", type=float, default=0.0)
     _add_repetition_penalty_flag(parser)
+    parser.add_argument(
+        "--source-label", choices=list(prompt.SOURCE_LABELS), default=prompt.DEFAULT_SOURCE_LABEL,
+        help="each source's label line: 'start', the heading path where the passage starts (the default, as "
+             "before the choice); 'covered', that path then the sections that begin inside the passage",
+    )
     parser.add_argument("--server-manifest", type=Path, default=server_manifest.DEFAULT_PATH)
     parser.add_argument(
         "--depth", type=int, default=PIPELINE_DEPTH,
@@ -305,6 +312,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--wording", action="store_true",
         help="also list, per zh-TW question, the Simplified characters and mainland terms each table finds",
     )
+    labels_parser = commands.add_parser(
+        "eval-labels",
+        help="offline: whether each source label names the section its answer is in, and what --source-label "
+             "covered would change, for a generation run",
+    )
+    labels_parser.add_argument("run_id")
+    labels_parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    labels_parser.add_argument("--rag-dir", type=Path, default=DEFAULT_RAG_DIR)
+    labels_parser.add_argument("--examples", type=int, default=0, help="show this many mismatches per corpus")
+    labels_parser.add_argument("--list", choices=list(source_labels.RULES), help="list the mismatched question ids by this rule")
     generation_compare_parser = commands.add_parser(
         "eval-generation-compare",
         help="two generation runs of the same bank side by side: answers, judged outcomes, decode time",
@@ -381,6 +398,16 @@ def main(argv: list[str] | None = None, transport: httpx.AsyncBaseTransport | No
             )
         if args.command == "eval-generation-compare":
             return generation_compare.print_compare(args.runs_dir, args.run_a, args.run_b, args.judge_a, args.judge_b)
+        if args.command == "eval-labels":
+            record = generation_eval.read_generation_run(args.runs_dir, args.run_id)
+            documents = questions.load_documents(args.rag_dir, record["workload"]["index"]["collection"])
+            print(f"run {args.run_id}: source label {generation_eval.source_label_name(record)}")
+            for line in source_labels.report(record, documents, args.examples):
+                print(line)
+            if args.list:
+                print(f"\nmismatched questions ({args.list}): " +
+                      ", ".join(source_labels.mismatch_ids(record, documents, args.list)))
+            return 0
         if args.command == "eval-generation-report":
             return generation_eval.print_report(args.runs_dir, args.run_id, args.wording)
         if args.command == "eval-answers":
@@ -531,7 +558,7 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                             question=args.question, k=args.k, corpus=args.corpus, rag_dir=args.rag_dir,
                             collection=args.collection, model=args.model, max_tokens=args.max_tokens,
                             temperature=args.temperature, strategy=strategy, depth=args.depth,
-                            repetition_penalty=args.repetition_penalty,
+                            repetition_penalty=args.repetition_penalty, source_label=args.source_label,
                         )
                         return await ask(
                             settings, llm_client, embed_client, qdrant_client,
@@ -541,7 +568,7 @@ async def _async_main(args: argparse.Namespace, transport: httpx.AsyncBaseTransp
                         bank=args.bank, rag_dir=args.rag_dir, collection=args.collection, model=args.model,
                         strategy=strategy, k=args.k, scope=args.scope, depth=args.depth,
                         max_tokens=args.max_tokens, temperature=args.temperature,
-                        repetition_penalty=args.repetition_penalty,
+                        repetition_penalty=args.repetition_penalty, source_label=args.source_label,
                     )
                     return await generation_eval.evaluate(
                         settings, llm_client, embed_client, qdrant_client,

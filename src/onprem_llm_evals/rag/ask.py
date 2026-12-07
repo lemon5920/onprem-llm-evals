@@ -19,6 +19,8 @@ import httpx
 from onprem_llm_evals.chat import ChatRequest, call, describe_server, sampling_options, request_result
 from onprem_llm_evals.rag import embed, prompt, qdrant, rerank, stages
 from onprem_llm_evals.rag.index import read_index
+from onprem_llm_evals.rag.parse import Heading
+from onprem_llm_evals.rag.questions import load_documents
 from onprem_llm_evals.rag.strategies import POINT_FIELDS, Retriever, Strategy
 from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, write_run
 from onprem_llm_evals.trace import Tracer
@@ -49,6 +51,7 @@ class AskSettings:
     strategy: Strategy = Strategy()
     depth: int = DEFAULT_DEPTH
     repetition_penalty: float | None = None  # sent only when given
+    source_label: str = prompt.DEFAULT_SOURCE_LABEL
 
 
 def check_embedding_server(index: dict[str, Any], server: dict[str, Any]) -> None:
@@ -179,14 +182,30 @@ def ranked_passages(hits: list[qdrant.Hit]) -> list[dict[str, Any]]:
     ]
 
 
-def sources(hits: list[qdrant.Hit]) -> list[prompt.Source]:
+def document_headings(rag_dir: Path, collection: str, source_label: str) -> dict[str, tuple[Heading, ...]] | None:
+    """Every document's headings, which the `covered` label needs; None for `start`, which reads none."""
+    if source_label == "start":
+        return None
+    return {doc_id: document.headings for doc_id, document in load_documents(rag_dir, collection).items()}
+
+
+def label(hit: qdrant.Hit, source_label: str = prompt.DEFAULT_SOURCE_LABEL,
+          headings: dict[str, tuple[Heading, ...]] | None = None) -> str:
+    """The label line of one source, by the named rule (prompt.SOURCE_LABELS)."""
+    where = (hit.payload["corpus"], hit.payload["path"], hit.payload["headings"])
+    if source_label == "start":
+        return prompt.source_label(*where)
+    if source_label != "covered" or headings is None:
+        raise ValueError(f"source label {source_label!r} needs the documents' headings")
+    opened = prompt.opened_sections(headings[hit.payload["doc_id"]], hit.payload["start"], hit.payload["end"])
+    return prompt.covered_label(*where, opened)
+
+
+def sources(hits: list[qdrant.Hit], source_label: str = prompt.DEFAULT_SOURCE_LABEL,
+            headings: dict[str, tuple[Heading, ...]] | None = None) -> list[prompt.Source]:
     """The prompt's numbered sources, in rank order."""
     return [
-        prompt.Source(
-            number=rank,
-            label=prompt.source_label(hit.payload["corpus"], hit.payload["path"], hit.payload["headings"]),
-            text=hit.payload["text"],
-        )
+        prompt.Source(number=rank, label=label(hit, source_label, headings), text=hit.payload["text"])
         for rank, hit in enumerate(hits, start=1)
     ]
 
@@ -228,6 +247,7 @@ async def ask(
         raise IndexMismatch(f"corpus {settings.corpus!r} is not in the index; it has {corpora}")
     embedding = embed.EmbeddingSettings.for_model(index["embedding"]["model"])
     scope = "all" if settings.corpus is None else "corpus"
+    headings = document_headings(settings.rag_dir, settings.collection, settings.source_label)
 
     tracer = Tracer()
     server, warning = await describe_server(llm_client, server_manifest)
@@ -254,7 +274,7 @@ async def ask(
         _print_retrieved(settings, hits)
         request = ChatRequest(
             model=settings.model,
-            messages=prompt.messages(settings.question, sources(hits)),
+            messages=prompt.messages(settings.question, sources(hits, settings.source_label, headings)),
             max_tokens=settings.max_tokens,
             temperature=settings.temperature,
             stream=True,
@@ -294,7 +314,7 @@ async def ask(
                 **retrieval_workload(settings.strategy, settings.depth, embedding),
                 **({"rerank_cache": "on" if retriever.cache else "off"} if settings.strategy.reranker else {}),
             },
-            "prompt": prompt.describe(),
+            "prompt": prompt.describe(settings.source_label),
             "request": request.parameters(),
         },
         "results": {

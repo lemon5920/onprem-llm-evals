@@ -9,6 +9,7 @@ rag eval-generation         每題：embedding → 檢索策略 → 一種範圍
 rag eval-generation-report  確定性檢查、檢索命中表與階段耗時表（離線）
 rag eval-answers            列出某一格的題目、回答、段落與 trace（離線）
 rag eval-generation-compare 並列同一題庫的兩次生成執行：回答、judge 的結果、decode 耗時（離線）
+rag eval-labels             每個答案段落的標籤是否指到答案所在的小節，與 covered 標籤的預覽（離線）
 ```
 
 ## 執行
@@ -30,6 +31,7 @@ uv run rag eval-generation --scope all -k 8
 | `--max-tokens` | 512 |
 | `--temperature` | 0.0 |
 | `--repetition-penalty` | 1.05（2026-12-05 起；之前不送）；給了數字就在每個請求帶這個值，`server` 不送（套用 server 的預設，與之前相同），見[取樣參數的預設值](runs.md#取樣參數的預設值) |
+| `--source-label` | `start`：每個來源的標籤是段落開頭所在的標題階層，與加入這個選項之前相同；`covered` 另列出段落內開始的小節，見[段落的標籤](#段落的標籤) |
 | `--bank` | `questions/retrieval.jsonl` |
 
 其餘旗標與 `rag ask` 相同。`--no-rerank-cache` 讓每一對都送給重排序伺服器；量耗時的執行要用它，因為快取命中的時間不是重排序的時間。
@@ -151,11 +153,46 @@ uv run rag eval-generation-compare <run_a> <run_b> --judge-a <run_a 的 judge_ru
 
 `rag eval-generation-compare` 並列同一題庫（SHA-256 相同）的兩次 `eval-generation`，用在只差一項設定的兩次執行，例如換了權重或送了不同的取樣欄位。它只讀紀錄，不呼叫模型。印出的內容依序是：
 
-- 每次執行的模型與權重（manifest 的 `quantization` 與 `torch_dtype`；沒有 manifest 時記為 unknown）、請求送出的欄位（含 `repetition_penalty`），以及 manifest 記下的 server 取樣預設值（沒有記錄時寫明）。
+- 每次執行的模型與權重（manifest 的 `quantization` 與 `torch_dtype`；沒有 manifest 時記為 unknown）、請求送出的欄位（含 `repetition_penalty`）、prompt 模板的雜湊與標籤方式，以及 manifest 記下的 server 取樣預設值（沒有記錄時寫明）。
 - 輸入模型的內容是否相同：前 k 段（每段的名次、文件、起訖位置）相同的題數，以及 prompt token 數相同的題數；不同時列出題目 ID。
 - 回答逐字相同的題數，以及不同的題目 ID（前 30 個）。
 - 兩邊都給了 judge 執行時：兩邊各類結果（`correct`、`wrong`、`abstained`、`unjudged`、`no_answer`）的題數，以及結果改變的題目，依「A 的結果 → B 的結果」分組。每個 judge 執行必須是判斷對應那次生成執行的；只給一邊時拒絕執行。
 - 每題的 decode 毫秒（平均與中位數）、completion token 數的平均、每個 token 的 decode 毫秒的中位數（decode 時間除以 completion token 數減 1：decode 從第一個文字 chunk 算到最後一個），以及每題總時間的平均。
+
+## 段落的標籤
+
+每個交給模型的段落前有一行標籤，以 `rag ask` 與 `rag eval-generation` 的 `--source-label` 選擇：
+
+| `--source-label` | 標籤 | 例子 |
+| --- | --- | --- |
+| `start`（預設） | `<語料>: <路徑> > <段落開頭所在的標題階層>`，與加入這個選項之前相同 | `lodash: doc/README.md > … > _.create(prototype, [properties]) > Example` |
+| `covered` | `start` 的標籤，再加上 ` \| then: ` 與段落內開始的小節 | 上例再加 ` \| then: _.defaults(object, [sources]) \| _.defaultsDeep(object, [sources])` |
+
+`covered` 的規則：
+
+- **列哪些小節**：標題在段落內開始（在段落的第一個字之後），而且不在另一個這樣的小節之內。段落開頭就是一個標題時，那個標題已在開頭的標題階層中，不再列。在段落內進入上一層的小節時（例如從一個函式的 `Example` 進到下一個函式，或從 `Usage` 進到 `Troubleshooting`），列的是那個上層小節的標題，它底下的小節不列。
+- **太多時**：最多列 4 個，其餘寫成 `+N more`。超過 4 個時留下層級最高（`#` 最少）的，同層級時留前面的，留下的依文件順序列出；所以一個函式自己的 `Since`、`Arguments`、`Returns` 不會把下一個函式擠掉。
+- **雜湊**：`start` 的模板與雜湊與之前逐位元組相同。`covered` 的模板在原本的模板之後加上一段標籤規則的說明，所以雜湊不同，`eval-generation-compare` 看得出兩次執行的標籤不同。
+- **紀錄**：`workload.prompt.source_label` 記名稱與意思；`eval-generation-report` 的第一行與 `eval-generation-compare` 都印出它。
+
+段落文字本身含有段落內的標題行（canonical text 保留 Markdown 的標題），所以模型看得到段落中間開始的小節；`covered` 改的只是標籤那一行。
+
+### 標籤是否指到答案
+
+```bash
+uv run rag eval-labels <generation_run>
+uv run rag eval-labels <generation_run> --examples 3 --list all
+```
+
+`rag eval-labels` 只讀一次 `eval-generation` 的紀錄與 `.rag/<collection>/documents/` 的標題，不呼叫模型：
+
+- **對象**：交給模型的段落中有 `direct` 答案、有回答（`answered`）而且沒有放棄的題目。
+- **答案段落**：與某個 `direct` 答案段落重疊的那幾段。答案的位置是答案段落在這一段內的第一個字。
+- **不符**：答案所在的標題階層中，有標題是在這一段內才開始的，也就是 `start` 標籤沒有寫到答案所在的小節。一段含有多個 `direct` 答案時，只要有一個在標籤寫到的小節內就不算不符。
+- **一題有多個答案段落時**，三種算法：`all`（每一段都不符）、`top`（名次最前的答案段落不符）、`any`（至少一段不符）。
+- **引用**：回答引用了這一題的任一個答案段落。
+
+印出每種算法下，不符與其餘兩組各自「有引用／題數」，全部與各語料；接著是 `covered` 標籤的離線預覽：多少段落的標籤會改變、prompt 增加多少字元（字元數，不是 token 數），以及不符的答案段落中，`covered` 標籤寫到「段落內開始的最外層小節」與「答案本身所在的小節」的各有幾段。`--examples N` 每個語料列出 N 個不符的段落與前後兩種標籤，`--list <算法>` 列出那種算法下不符的題目。
 
 ## 判斷答案是否正確（LLM judge）
 

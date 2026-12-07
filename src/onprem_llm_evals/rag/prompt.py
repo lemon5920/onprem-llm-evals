@@ -7,9 +7,11 @@ comparable only when the hashes match.
 
 import hashlib
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from onprem_llm_evals.chat import Message
+from onprem_llm_evals.rag.parse import Heading
 
 # The reply when the sources lack the answer, one fixed sentence per language
 # of the question, so code can tell an abstention from an answer exactly.
@@ -59,6 +61,34 @@ Question: {question}"""
 TEMPLATE = "\n\n---\n\n".join((SYSTEM["en"], SYSTEM["zh-TW"], SOURCE, USER))
 TEMPLATE_SHA256 = hashlib.sha256(TEMPLATE.encode()).hexdigest()
 
+# How a source's label line is made. `start` is the heading path where the
+# passage starts. `covered` adds the sections that begin inside the passage, so
+# a passage that runs into the next function names it too. Each rule other than
+# `start` is part of the template text, so its hash tells the rules apart, and
+# `start` keeps the template and hash as they were before there was a choice.
+SOURCE_LABELS = {
+    "start": "the heading path where the passage starts",
+    "covered": "the heading path where the passage starts, then the sections that begin inside the passage and "
+               "are not inside another such section, in order; past four, the outermost ones are kept",
+}
+DEFAULT_SOURCE_LABEL = "start"
+# At most this many sections after "then:", then "+N more". When there are more,
+# the outermost (lowest heading level) are kept, earlier first among equals, so a
+# function's own Since / Arguments / Returns do not crowd out the next function.
+COVERED_SHOWN = 4
+COVERED_RULE = f"""\
+Source label: {{corpus}}: {{path}} > {{heading path at the passage start}} | then: {{section}} | ... \
+(at most {COVERED_SHOWN} sections, the outermost kept, then +N more)"""
+
+
+def template(source_label: str = DEFAULT_SOURCE_LABEL) -> str:
+    """The template text; for `start` exactly TEMPLATE."""
+    if source_label == "start":
+        return TEMPLATE
+    if source_label == "covered":
+        return "\n\n---\n\n".join((TEMPLATE, COVERED_RULE))
+    raise ValueError(f"unknown source label {source_label!r}; known: {list(SOURCE_LABELS)}")
+
 # A run of `[1]`, `[1][2]` or `[1, 2]` not attached to a preceding name or
 # bracket, so `items[0]`, `deep[0][1]` and `fn()[0]` in prose are not
 # citations. A digit may precede one: `the default is 5[1]` cites [1].
@@ -78,6 +108,44 @@ def source_label(corpus: str, path: str, headings: list[str]) -> str:
     """`corpus: path > heading > subheading`, so the model sees where a passage sits."""
     trail = " > ".join(headings)
     return f"{corpus}: {path}" + (f" > {trail}" if trail else "")
+
+
+def opened_sections(headings: Sequence[Heading], start: int, end: int) -> list[Heading]:
+    """The headings that begin inside [start, end) after its first character and are not
+    inside another heading that does: the sections the passage runs into.
+
+    A heading at `start` itself is already in the start heading path."""
+    opened: list[Heading] = []
+    stack: list[tuple[Heading, bool]] = []  # each open heading, and whether it began inside
+    for heading in headings:
+        if heading.start >= end:
+            break
+        while stack and stack[-1][0].level >= heading.level:
+            stack.pop()
+        inside = heading.start > start
+        if inside and not any(began for _, began in stack):
+            opened.append(heading)
+        stack.append((heading, inside))
+    return opened
+
+
+def shown_sections(opened: Sequence[Heading]) -> list[Heading]:
+    """The opened sections a `covered` label names: all of them up to COVERED_SHOWN, else the
+    outermost ones, earlier first among equals, kept in document order."""
+    if len(opened) <= COVERED_SHOWN:
+        return list(opened)
+    kept = sorted(range(len(opened)), key=lambda i: (opened[i].level, i))[:COVERED_SHOWN]
+    return [opened[i] for i in sorted(kept)]
+
+
+def covered_label(corpus: str, path: str, headings: list[str], opened: Sequence[Heading]) -> str:
+    """`source_label`, then `| then: A | B`, the sections that begin inside the passage."""
+    label = source_label(corpus, path, headings)
+    if not opened:
+        return label
+    shown = shown_sections(opened)
+    more = len(opened) - len(shown)
+    return f"{label} | then: " + " | ".join(h.title for h in shown) + (f" | +{more} more" if more else "")
 
 
 def messages(question: str, sources: list[Source]) -> list[Message]:
@@ -103,13 +171,15 @@ def cited_numbers(answer: str) -> list[int]:
     return seen
 
 
-def describe() -> dict[str, object]:
-    """What a run record keeps about the prompt."""
+def describe(source_label: str = DEFAULT_SOURCE_LABEL) -> dict[str, object]:
+    """What a run record keeps about the prompt. A record without `source_label` used `start`."""
+    text = template(source_label)
     return {
-        "template_sha256": TEMPLATE_SHA256,
-        "template": TEMPLATE,
+        "template_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "template": text,
         "abstention": ABSTENTION,
         "system_by_language": "zh-TW when the question has any CJK character, else en",
+        "source_label": {"name": source_label, "definition": SOURCE_LABELS[source_label]},
     }
 
 

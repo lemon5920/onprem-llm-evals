@@ -31,6 +31,7 @@ from onprem_llm_evals.rag.ask import (
     DEFAULT_DEPTH,
     DEFAULT_STRATEGY,
     describe_retrieval,
+    document_headings,
     index_workload,
     open_retriever,
     ranked_passages,
@@ -38,6 +39,7 @@ from onprem_llm_evals.rag.ask import (
     sources,
 )
 from onprem_llm_evals.rag.index import read_index
+from onprem_llm_evals.rag.parse import Heading
 from onprem_llm_evals.rag.retrieval_eval import GOLD, SCOPES, load_valid_bank, passages, table
 from onprem_llm_evals.rag.strategies import Retriever, Strategy
 from onprem_llm_evals.run_record import SCHEMA_VERSION, describe_client, new_run_dir, read_run, write_run
@@ -84,6 +86,7 @@ class GenerationSettings:
     max_tokens: int = DEFAULT_MAX_TOKENS
     temperature: float = 0.0
     repetition_penalty: float | None = None  # sent only when given
+    source_label: str = prompt.DEFAULT_SOURCE_LABEL
 
 
 def _host() -> dict[str, Any]:
@@ -152,12 +155,13 @@ async def evaluate(
         model=settings.model, messages=[], max_tokens=settings.max_tokens,
         temperature=settings.temperature, stream=True, options=sampling_options(settings.repetition_penalty),
     )
+    headings = document_headings(settings.rag_dir, settings.collection, settings.source_label)
     results, roots = [], []
     for number, entry in enumerate(entries, start=1):
         attributes = {"id": entry["id"], "corpus": entry["corpus"], "language": entry["language"]}
         with tracer.span("rag.question", attributes=attributes) as root:
             results.append(await _answer(entry, settings, request, embedding, retriever, root, tracer,
-                                         llm_client, embed_client))
+                                         llm_client, embed_client, headings))
         roots.append(root.span_id)
         if number % SAMPLE_EVERY == 0 or number == len(entries):
             samples.append({"question": number, **_host()})
@@ -189,7 +193,7 @@ async def evaluate(
                 "scope": {"name": settings.scope, "definition": SCOPES[settings.scope]},
                 **({"rerank_cache": "on" if retriever.cache else "off"} if settings.strategy.reranker else {}),
             },
-            "prompt": prompt.describe(),
+            "prompt": prompt.describe(settings.source_label),
             "request": request.parameters(),
             "concurrency": 1,
             "scoring": {"gold_in_passages": GOLD_IN_PASSAGES, "gold": GOLD, "checks": CHECKS,
@@ -227,6 +231,7 @@ async def _answer(
     tracer: Tracer,
     llm_client: httpx.AsyncClient,
     embed_client: httpx.AsyncClient,
+    headings: dict[str, tuple[Heading, ...]] | None = None,
 ) -> dict[str, Any]:
     """One question's record entry: retrieve, generate, and what came back."""
     question = {
@@ -248,7 +253,7 @@ async def _answer(
                 "answer": "", "cited": [], "error": failure, "finish_reason": None,
                 "prompt_tokens": None, "completion_tokens": None, "chunks": None}
     hits = rankings[settings.scope][: settings.k]
-    asked = replace(request, messages=prompt.messages(entry["question"], sources(hits)))
+    asked = replace(request, messages=prompt.messages(entry["question"], sources(hits, settings.source_label, headings)))
     result = await call(llm_client, asked, tracer, parent=root)
     given = ranked_passages(hits)
     outcome = request_result(result)
@@ -379,12 +384,18 @@ def stage_rows(results: list[dict[str, Any]]) -> list[list[str]]:
     return [header, *body]
 
 
+def source_label_name(record: dict[str, Any]) -> str:
+    """How the run labeled its sources; records from before the choice used `start`."""
+    return record["workload"].get("prompt", {}).get("source_label", {}).get("name", "start")
+
+
 def report(record: dict[str, Any]) -> list[str]:
     results = record["results"]["questions"]
     retrieval = record["workload"]["retrieval"]
     lines = [
         f"strategy={retrieval['strategy']['name']} k={retrieval['k']} scope={retrieval['scope']['name']} "
-        f"template={record['workload']['prompt']['template_sha256'][:12]} questions={len(results)}",
+        f"template={record['workload']['prompt']['template_sha256'][:12]} "
+        f"source_label={source_label_name(record)} questions={len(results)}",
         "",
         "-- deterministic checks: passed / applicable (" + "; ".join(f"{k}: {v}" for k, v in CHECKS.items()) + ")",
         *table(check_rows(results)),

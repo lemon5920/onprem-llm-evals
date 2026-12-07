@@ -25,6 +25,8 @@ RAG 的測試不需要 server、Docker 或網路：`tests/test_rag_parse.py` 以
 
 `tests/test_rag_generation.py` 以手寫的紀錄與 span 樹檢查確定性檢查（嚴格命中只算被引用且在 1 到 k 之間的段落、`indirect` 段落不算）、中文與簡體字的判斷（程式碼不算）、寬字表包含舊表與已知漏掉的字而不含台灣也寫的字、大陸用語兩種寫法都認且阻擋詞擋住跨詞的子字串、題庫的繁體中文題與 system message 沒有寬字表的字也沒有明確用語、system message 依問題語言的選擇、從 span 樹讀出的各階段耗時與階段表各列相加等於總時間，以及關鍵事實檔的每一種錯誤。`tests/test_rag_pipeline.py` 另外以假的 server 端到端跑 `eval-generation`、`eval-generation-report` 與 `eval-answers`：每題一棵 trace、紀錄的段落與回答、以快取重跑時 `runs diff` 沒有差異。
 
+`tests/test_source_label.py` 檢查段落標籤：`covered` 列出的小節是段落內開始、而且不在另一個這樣的小節內的標題（段落開頭的標題不列，上一層的小節列它自己），超過 4 個時留下層級最高的；`start` 的模板與雜湊與之前的紀錄相同（`e7fafac0…`）；`eval-labels` 的不符、三種算法與表格以一份手寫的文件與紀錄檢查。`tests/test_rag_pipeline.py` 另外以假的伺服器檢查：不給 `--source-label` 與給 `start` 送出的請求逐字相同、模板雜湊與之前相同，`covered` 的紀錄記下標籤方式、雜湊不同、標籤中出現 `| then:`。
+
 `tests/test_rag_judge.py` 檢查 judge 回覆的嚴格解析（只有剛好兩行的格式通過）、由各事實的判斷推得回答結果（含只有放棄句子、生成失敗與 `malformed`）、Cohen's kappa、標註集的每一類錯誤、以標註評分時略過程式判斷的放棄回答並拒絕回答不同的 judge 執行，並以假的 judge server 跑過 `eval-judge`：每個事實問一次、不問只有放棄句子的回答、繁體中文題用原題的英文事實、`malformed` 的原始回覆照樣記錄、以及 `--against` 比較同一次執行時判斷全部相同。
 
 `tests/test_bench_cuda.py` 以假的引擎（`tests/fake_engine_server.py`，回應 OpenAI 相容的 API 與 vLLM 或 SGLang 回報 KV 快取的方式，並印出引擎啟動時的記錄行）、假的 serve 腳本、假的 `uv` 與假的 `nvidia-smi` 檢查 `scripts/bench-cuda.sh`：
