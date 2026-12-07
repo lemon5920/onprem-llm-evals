@@ -15,6 +15,7 @@
 
 ### 待決定（#25）
 
+- 預設的段落標籤是否改為 `covered`（見[段落的標籤](generation-eval.md#段落的標籤)）。量測結果不支持更換：標籤不符的 33 題中有引用答案段落的由 15 題變成 16 題，整體正確數相同（130），放棄由 6 題變成 9 題，prompt 與回答都變長（見[2026-12-07 在 VM 上比較段落的標籤](results/generation.md#2026-12-07-在-vm-上比較段落的標籤)）。預設目前仍是 `start`。
 - vLLM 的 `--generation-config` 是否改為 `vllm`（不讀模型的 `generation_config.json`）。
 - agent 的指令（`agent run` 與任務集）是否也在請求中明確送出整組取樣參數。現在取樣參數只送 `temperature`（給了 seed 時另送 `seed`），其他由 server 的預設決定；任務集以 temperature 0.7 執行，所以 `top_p`、`top_k` 與 `repetition_penalty` 都會作用，而且不在紀錄的請求中（見[取樣參數的預設值](runs.md#取樣參數的預設值)）。
 

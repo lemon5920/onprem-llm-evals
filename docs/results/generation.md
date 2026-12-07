@@ -282,6 +282,7 @@ AWQ 的 decode 每個 token 約為 bf16 的三分之一，prefill 反而多約 5
   這次的資料不能證實差異來自主機。
 - **G6 的紀錄 `git.dirty` 是 true**：VM 上 checkout 舊 commit 時，工作目錄有未追蹤或被 `uv sync` 改動的檔案，沒有查是哪些。所以 G6 的程式不能確定與 `6f0b059` 完全相同。
 - **G6 的 manifest 沒有 `generation_config`**：這是舊程式寫的 manifest。server 是同一個引擎與模型，依 vLLM 的行為套用的也是 1.05，但紀錄本身沒有記下。
+- **之後的紀錄**：2026-12-07 在 `northamerica-northeast2-a` 的 A（commit `ee354cb`）對 D1（2026-12-05，`us-central1-c`）回答也是 150/150 逐字相同（見[比較段落的標籤](#2026-12-07-在-vm-上比較段落的標籤)）。12-05 以後換日期、換 zone 都重現了；12-02 的基準對 12-05 的 82/150 仍未查明。
 
 **限制**：
 
@@ -405,3 +406,197 @@ D1 是第一筆在請求中帶 1.05 的評測紀錄（`workload.request.repetiti
 - 只比了兩次執行與一位讀者。
 - 有爭議的清單與手動放回的字是我判斷的，沒有以台灣的標準字表或語料核對。
 - 工具看不到用錯的詞（例如把「引數」用在不對的地方）、不通的句子，也看不到與資料來源不符的說法。
+
+## 2026-12-07 在 VM 上比較段落的標籤
+
+#25 的失敗分類發現，答案所在的小節從段落中間才開始時，標籤只寫段落開頭的標題，而模型較少引用那一段。這一節以 `--source-label start` 與 `covered`（定義見[段落的標籤](../generation-eval.md#段落的標籤)）各跑一次，看改標籤能不能提高那些題目的引用率。
+
+**條件**：
+
+- **硬體與位置**：2026-12-07（UTC），GCP G2（一顆 NVIDIA L4），VM 在 `northamerica-northeast2-a`。`.gcp/usage.tsv` 記 04:06:18 啟動、05:02:36 停止。
+- **程式**：commit `ee354cb`（四筆紀錄的 `environment.client.git`，`dirty: false`），用戶端在 VM 上。
+- **LLM server**：vLLM 0.33.0，`Qwen/Qwen2.5-7B-Instruct` bf16（revision `a09a354`），`--max-model-len 8192 --gpu-memory-utilization 0.75 --disable-prefix-caching`。
+  - A 與 B 是同一個 server（manifest 的 `started_at` 都是 04:09:36）。
+  - 啟動順序是其他伺服器先、LLM 最後（embedding 04:07:36、重排序 04:09:06）。
+  - KV 快取 20,928 個 token 是執行者讀 vLLM 的啟動輸出記下的，不在紀錄中，這裡沒有核對。
+- **評測設定**：`rag-paragraph` 索引（`20261203T183018671Z-11230e`），hybrid 加重排序，前 5 段，150 題，temperature 0，`max_tokens` 512，`repetition_penalty` 1.05，加 `--no-rerank-cache`。兩次只差 `--source-label`。
+- **judge**：`Qwen/Qwen2.5-14B-Instruct-AWQ`（revision `5395358`），單獨啟動（`--max-model-len 4096 --gpu-memory-utilization 0.92 --disable-prefix-caching`），兩次 judge 是同一個 server，不帶 `--control`。
+- **順序與次數**：依下表順序，每種設定一次。
+
+| 代號 | 標籤 | 模板雜湊 | 生成執行 | judge 執行 |
+| --- | --- | --- | --- | --- |
+| A | `start`（預設） | `e7fafac03c8f` | `20261207T041207075Z-d0a42b` | `20261207T045036497Z-13bbd9` |
+| B | `covered` | `aaf66b6cb874` | `20261207T042934787Z-9a46cb` | `20261207T045526720Z-a16f68` |
+
+以下數字都可從紀錄重算：`rag eval-labels`（A、B 各一次）、`rag eval-generation-compare`（A 對 D1；A 對 B 加上兩次 judge）與 `rag eval-judge-report`。逐題的表是以 `source_labels.answer_passages` 讀兩筆紀錄算的。
+
+### 量測前定義的讀法
+
+執行之前定好：
+
+- **主要指標**：`all` 規則下標籤不符的 33 題（2026-12-05 D1 與 G1 的分析），A 與 B 各有幾題引用了答案段落。
+- **次要指標**：命中但錯、命中卻放棄、整體正確數，以及逐題的進出。
+- **確認只改了一件事**：A 應與 D1 逐字相同；A 與 B 取到的段落應相同。標籤沒變的題目不能當對照，因為預覽時只有 2/150 題的 prompt 不變。
+
+### 只改了一件事的檢查
+
+| 比較 | 段落相同 | prompt token 數相同 | 回答逐字相同 |
+| --- | --- | --- | --- |
+| D1 `20261205T163339228Z-bc359c`（2026-12-05，`us-central1-c`）對 A | 150/150 | 150/150 | 150/150 |
+| A 對 B | 150/150 | 2/150 | 21/150 |
+
+- **A 重現了 D1**：不同日期、不同 zone 的主機，回答 150/150 逐字相同。
+- **prompt 不變的 2 題**：`react-018` 與 `react-016-zh`，與離線預覽相同。這兩題的回答也逐字相同。
+- **回答逐字相同的 21 題**：其餘 19 題的 prompt 都變了，回答沒變。
+
+### 主要指標：不符的題目有沒有引用答案段落
+
+`rag eval-labels` 對 A 與 B 的輸出（定義見[標籤是否指到答案](../generation-eval.md#標籤是否指到答案)）。每格是「有引用的題數／題數」：
+
+| 規則 | 不符，A | 不符，B | 其餘，A | 其餘，B |
+| --- | --- | --- | --- | --- |
+| `all` | 15/33 | 16/33 | 88/95 | 85/94 |
+| `top` | 24/43 | 25/43 | 79/85 | 76/84 |
+| `any` | 39/58 | 39/58 | 64/70 | 62/69 |
+
+- **對象不完全相同**：分析的對象是段落中有 `direct` 答案、有回答而且沒有放棄的題目，A 是 128 題、B 是 127 題。
+  - B 少了 `react-hook-form-025`（放棄）與 `react-hook-form-009`（答完之後接上放棄的句子，算放棄）。
+  - B 多了 `react-033`：A 停在 512 token 上限，B 正常結束。
+  - `all` 與 `top` 的不符題目在 A 與 B 完全相同。`any` 的 58 題中，A 有 `react-hook-form-025`、B 有 `react-033`。
+
+`all` 規則依語料：
+
+| 語料 | 不符，A | 不符，B | 其餘，A | 其餘，B |
+| --- | --- | --- | --- | --- |
+| lodash | 5/21 | 7/21 | 18/18 | 17/18 |
+| react | 3/4 | 4/4 | 34/36 | 34/37 |
+| react-hook-form | 6/6 | 5/6 | 26/30 | 24/28 |
+| kubernetes | 1/2 | 0/2 | 10/11 | 10/11 |
+
+**不符的 33 題逐題**：
+
+- 「標籤寫到答案的小節」：B 的 `covered` 標籤是否寫到答案本身所在的小節（離線預覽的 29/33 那個分類）。
+- 「答案所在的小節」取第一個答案段落的。
+- judge 欄是 A 與 B 的 judge 結果，不同時寫成「A→B」。
+
+| 題目 | 答案所在的小節 | 標籤寫到答案的小節 | A 引用 | B 引用 | 變化 | judge |
+| --- | --- | --- | --- | --- | --- | --- |
+| `lodash-001` | _.chunk(array, [size=1]) | 否 | 是 | 是 |  | 正確 |
+| `lodash-004` | _.defaults(object, [sources]) | 是 | 否 | 否 |  | 錯 |
+| `lodash-005` | _.assignIn(object, [sources]) | 是 | 否 | 是 | **無→有** | 正確 |
+| `lodash-006` | Arguments | 是 | 否 | 否 |  | 正確 |
+| `lodash-008` | _.attempt(func, [args]) | 否 | 否 | 否 |  | 正確 |
+| `lodash-009` | _.get(object, path, [defaultValue]) | 是 | 否 | 否 |  | 正確 |
+| `lodash-010` | _.isEmpty(value) | 是 | 否 | 是 | **無→有** | 正確 |
+| `lodash-011` | _.uniqBy(array, [iteratee=_.identity]) | 是 | 否 | 否 |  | 正確 |
+| `lodash-014` | _.cloneDeep(value) | 是 | 是 | 是 |  | 正確 |
+| `lodash-015` | _.flattenDepth(array, [depth=1]) | 是 | 否 | 否 |  | 正確→錯 |
+| `lodash-017` | _.max(array) | 是 | 否 | 否 |  | 正確 |
+| `lodash-021` | _.sortBy(collection, [iteratees=[_.identity]]) | 是 | 否 | 否 |  | 正確 |
+| `lodash-023` | _.memoize(func, [resolver]) | 是 | 否 | 否 |  | 正確 |
+| `lodash-026` | _.isNaN(value) | 是 | 否 | 否 |  | 正確 |
+| `lodash-031` | Arguments | 是 | 是 | 是 |  | 正確 |
+| `lodash-032` | _.escape([string='']) | 是 | 否 | 否 |  | 正確 |
+| `lodash-033` | _.inRange(number, [start=0], end) | 是 | 否 | 否 |  | 正確 |
+| `lodash-001-zh` | _.chunk(array, [size=1]) | 否 | 是 | 是 |  | 正確 |
+| `lodash-006-zh` | Arguments | 是 | 否 | 是 | **無→有** | 正確 |
+| `lodash-009-zh` | _.get(object, path, [defaultValue]) | 是 | 否 | 否 |  | 正確 |
+| `lodash-021-zh` | _.sortBy(collection, [iteratees=[_.identity]]) | 是 | 是 | 否 | **有→無** | 正確 |
+| `react-015` | Returns | 是 | 是 | 是 |  | 正確 |
+| `react-021` | My `lazy` component's state gets reset unexpectedly | 否 | 是 | 是 |  | 正確 |
+| `react-026` | Caveats | 是 | 是 | 是 |  | 正確 |
+| `react-032` | Storing information from previous renders | 是 | 否 | 是 | **無→有** | 錯→正確 |
+| `react-hook-form-013` | `control:`（標題原文含一個連結，這裡省略） | 是 | 是 | 是 |  | 正確 |
+| `react-hook-form-014` | How do I use Zod, Yup, or another schema library? | 是 | 是 | 是 |  | 正確 |
+| `react-hook-form-020` | Show every failed rule | 是 | 是 | 否 | **有→無** | 正確 |
+| `react-hook-form-021` | Why are my validation errors not showing? | 是 | 是 | 是 |  | 正確 |
+| `react-hook-form-024` | Hidden fields: keep, remove, or skip | 是 | 是 | 是 |  | 正確 |
+| `react-hook-form-021-zh` | Why are my validation errors not showing? | 是 | 是 | 是 |  | 正確 |
+| `kubernetes-002` | Protect slow starting containers with startup probes | 是 | 是 | 否 | **有→無** | 正確 |
+| `kubernetes-006` | SSH authentication Secrets | 是 | 否 | 否 |  | 正確 |
+
+- **進出**：兩次都有引用 12 題，兩次都沒有 14 題，由沒有變有 4 題（`lodash-005`、`lodash-010`、`lodash-006-zh`、`react-032`），由有變沒有 3 題（`lodash-021-zh`、`react-hook-form-020`、`kubernetes-002`）。
+- **與標籤是否寫到答案的小節對照**：
+  - 進的 4 題與出的 3 題，`covered` 標籤都寫到了答案的小節。
+  - 寫到答案小節的 29 題，引用由 12 題變成 13 題；仍有 13 題兩次都沒有引用，雖然 B 的標籤已經寫出答案所在的函式或小節。
+  - 沒寫到的 4 題（`lodash-001`、`lodash-001-zh`、`lodash-008`、`react-021`），兩次的引用都相同（3 題有、`lodash-008` 沒有）。
+- **沒有引用不等於答錯**：A 沒有引用的 18 題中 16 題 judge 判正確，B 沒有引用的 17 題中 15 題判正確。這些題的回答多半是對的，只是引用標在別的段落。
+
+### judge 的結果
+
+| 執行 | 正確 | 錯 | 放棄 |
+| --- | --- | --- | --- |
+| A | 130 | 14 | 6 |
+| B | 130 | 11 | 9 |
+
+嚴格命中的四類歸因（`eval-judge-report`）：
+
+| 執行 | 命中且正確 | 命中但錯 | 未命中且錯 | 未命中但正確 | 命中而放棄 | 未命中而放棄 | 答完之後接上放棄 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 118 | 11 | 3 | 12 | 3 | 3 | 0 |
+| B | 121 | 7 | 4 | 9 | 4 | 5 | 1 |
+
+錯的回答中，與事實矛盾的 A 2 題、B 1 題，漏說事實的 A 12 題、B 10 題。
+
+**結果改變的 10 題**：
+
+- 「組」：`eval-labels` 在 A 的分組。「未命中」是段落中沒有 `direct` 答案，不在分析的對象內。
+- 「一位讀者的分類」：取自 2026-12-05 一位讀者逐題閱讀 G1 的失敗分類，是那位讀者的判讀，不是工具算的。G1、D1 與 A 的回答 150/150 逐字相同，所以那份分類適用於 A 的回答。那份分類只看「命中但錯」與「命中卻放棄」，A 判正確的題目不在其中。
+
+| 題目 | A→B | 組 | 引用 A／B | 一位讀者的分類（A 的回答） | B 的回答有什麼不同 |
+| --- | --- | --- | --- | --- | --- |
+| `react-013` | 錯→正確 | `any` 不符 | 有／有 | judge 誤判：回答其實是對的 | 明說不能把 `use` 包在 try/catch 中，judge 這次判兩項事實都說到了 |
+| `lodash-018` | 錯→正確 | 其餘 | 有／有 | 讀錯來源、自相矛盾 | 結論改為會倒數，不再說回傳空陣列 |
+| `react-022` | 錯→正確 | 其餘 | 無／無 | 選了相鄰的 API 或段落 | |
+| `react-032` | 錯→正確 | `all` 不符 | 無／有 | 選了相鄰的 API 或段落 | |
+| `react-hook-form-034` | 錯→正確 | 其餘 | 有／有 | 結論對、機制錯 | |
+| `lodash-015` | 正確→錯 | `all` 不符 | 無／無 | （A 判正確，不在分類中） | 改用 `_.flatMapDepth`，A 用的是 `_.flattenDepth` |
+| `react-hook-form-025` | 正確→放棄 | `any` 不符 | 有／無 | （同上） | 只回答來源中沒有答案 |
+| `kubernetes-015` | 正確→錯 | 未命中 | — | （同上） | 沒有說到網路外掛必須支援 NetworkPolicy |
+| `kubernetes-008` | 正確→放棄 | 未命中 | — | （同上） | 只回答來源中沒有答案 |
+| `lodash-019-zh` | 正確→放棄 | 未命中 | — | （同上）；那份分類另外記下 A 是從 `_.remove` 推測的 | 只回答來源中沒有答案 |
+
+- **依組分**：`all` 不符 2 題（1 進 1 出），只在 `any` 不符 2 題（1 進 1 出），其餘 3 題（都是進），未命中 3 題（都是出）。
+- **改善的 5 題**：
+  - 只有 `react-032` 屬於 `all` 不符，而且引用由沒有變有。
+  - 3 題在其餘組，標籤本來就寫到答案所在的小節。
+  - `react-013` 依那位讀者的判讀，A 的回答已經是對的；B 變成正確是 judge 對新措辭的判斷不同，不是回答由錯變對。
+- **變差的 5 題**：3 題是未命中的題目，A 原本從其他段落答對，B 有 2 題改成放棄。
+
+### 長度與時間
+
+| 每題平均 | A | B |
+| --- | --- | --- |
+| prompt token | 1374.1 | 1418.6 |
+| completion token | 106.8 | 113.0 |
+| 總時間（ms） | 6901 | 7273 |
+
+- **prompt**：每題多 44.5 個 token（中位數 31，最多 134）。離線預覽以字元估計的是 40 到 45 個 token。
+- **停在 `length`**：各 1 題，A 是 `react-033`，B 是 `react-hook-form-017`。
+
+### 結論
+
+- **主要指標幾乎沒有動**：`all` 規則下不符的 33 題，有引用的由 15 題變成 16 題；`top` 多 1 題，`any` 相同。其餘組反而少了 3 題（88/95 對 85/94）。
+- **整體正確數相同**（130 對 130）。換來的是：
+  - 10 題的結果有進有出（5 進 5 出），其中 1 題的「進」依一位讀者的判讀是 judge 誤判的修正；
+  - 放棄由 6 題變成 9 題，並出現 1 題答完之後接上放棄的句子；
+  - prompt 與回答都變長，每題總時間多約 5%。
+- **標籤寫錯小節不是不符組引用率低的主因**，至少這種改法沒有改善它：B 的標籤已寫到答案小節的 29 題中，仍有 13 題兩次都沒有引用答案段落。
+- **預設不改**：量測結果不支持把預設改為 `covered`（列在[待決定](../status.md#待決定25)）。
+
+### 限制
+
+- **各一次執行**。
+- **分不出標籤的效果與擾動**：改標籤同時改了 148 題的 prompt，回答只有 21 題逐字相同。逐題的進出有多少是標籤造成的、多少是 prompt 措辭改變之後 temperature 0 的回答跟著變動，這次的設計分不出來。結果改變的 10 題中有 6 題不在 `all` 不符的組（其餘 3 題、未命中 3 題），這些題的答案段落標籤本來就寫對，或者根本沒有答案段落，比較像是擾動。
+- **只有一個 judge**（14B AWQ），judge 的誤差見 [2026-12-02 的評選](#2026-12-02-在-vm-上評選-judge-與歸因)。`react-013` 就是一例。
+- **「引用」只看標號**：回答標了答案段落的編號就算有引用，不看那一句是否真的出自那一段。
+
+### 能分辨的下一步（提案，沒有做）
+
+- **只對不符的段落換標籤**：其餘段落維持 `start`。
+  - 沒有不符段落的題目 prompt 逐位元組不變，回答應與 A 逐字相同，可以直接當對照；不符的題目的變化才歸給標籤。
+  - 這需要知道答案段落在哪裡，只能當診斷，不能當預設。
+- **標籤改動但資訊量不變的對照**：在 `start` 的標籤後面加上與 `covered` 長度相近、但不帶任何新資訊的文字（例如重複段落開頭的標題路徑）。
+  - 這個對照與 A 之間的進出題數，是「prompt 改了」本身造成的擾動。
+  - `covered` 的進出要明顯多於這個擾動，才能說是標籤的效果。
+  - 用兩三種不同的中性文字各跑一次，可以看出擾動的範圍。

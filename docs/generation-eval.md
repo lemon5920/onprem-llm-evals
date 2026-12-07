@@ -177,6 +177,8 @@ uv run rag eval-generation-compare <run_a> <run_b> --judge-a <run_a 的 judge_ru
 
 段落文字本身含有段落內的標題行（canonical text 保留 Markdown 的標題），所以模型看得到段落中間開始的小節；`covered` 改的只是標籤那一行。
 
+兩種標籤在 VM 上的比較見 [2026-12-07 在 VM 上比較段落的標籤](results/generation.md#2026-12-07-在-vm-上比較段落的標籤)：標籤不符的題目，引用率幾乎沒有改變。
+
 ### 標籤是否指到答案
 
 ```bash
